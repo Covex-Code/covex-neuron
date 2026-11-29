@@ -702,3 +702,69 @@ def test_bench_windows_isolates_result_subdirs_without_overwriting(tmp_path: Pat
     assert fo_file.is_file() and w1_file.is_file()
     assert json.loads(fo_file.read_text())["output_throughput"] == 550.0
     assert json.loads(w1_file.read_text())["output_throughput"] == 575.0
+
+
+def test_clean_neuron_env_isolates_nki_and_native_caches_without_clobbering_cc_flags(tmp_path: Path, monkeypatch):
+    import os
+
+    runner = _load_runner()
+    monkeypatch.setenv("NEURON_CC_FLAGS", "--model-type=transformer")
+    monkeypatch.setenv("TORCH_CACHING_PRECOMPILE", "1")
+    monkeypatch.setenv("NKI_TRACE_CACHE_URL", "/global/shared_nki")
+    monkeypatch.setenv("TORCH_NEURONX_HLO_CACHE_DIR", "/global/hlo")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/global/inductor")
+
+    src_a = tmp_path / "src_a"
+    src_b = tmp_path / "src_b"
+    src_a.mkdir()
+    src_b.mkdir()
+    cache = tmp_path / "arm_cache"
+
+    env = runner._clean_neuron_env(
+        python_path_entries=[src_a, src_b],
+        cache_dir=cache,
+        cores="0-7",
+        extra_env={"NKI_DISABLE_TRACE_CACHE": "1"},
+    )
+
+    assert env["NEURON_CC_FLAGS"] == "--model-type=transformer"
+    assert "--cache_dir" not in env["NEURON_CC_FLAGS"]
+    assert env["NKI_DISABLE_TRACE_CACHE"] == "1"
+    assert env["TORCH_CACHING_PRECOMPILE"] == "0"
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["NKI_TRACE_CACHE_URL"] == str(cache / "nki_trace_cache")
+    assert env["NKI_TRACE_CACHE_ROOTS"] == f"{src_a.resolve()}{os.pathsep}{src_b.resolve()}"
+    assert env["TORCH_NEURONX_HLO_CACHE_DIR"] == str(cache / "hlo")
+    assert env["TORCH_NEURONX_NEFF_CACHE_DIR"] == str(cache / "neff")
+    assert env["TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR"] == str(cache / "neff_local")
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == str(cache / "torchinductor")
+    assert env["NEURON_COMPILE_CACHE_URL"] == str(cache / "neuron_compile_cache")
+    assert env["TMPDIR"] == str(cache / "tmp")
+    assert env["XDG_CACHE_HOME"] == str(cache / "xdg_cache")
+    assert (cache / "nki_trace_cache").is_dir()
+    assert (cache / "hlo").is_dir()
+    assert (cache / "neff_local").is_dir()
+
+
+def test_collect_and_verify_distinct_stage_a_artifacts(tmp_path: Path):
+    runner = _load_runner()
+    c_old = tmp_path / "old"
+    c_fixed = tmp_path / "fixed"
+    (c_old / "neff").mkdir(parents=True)
+    (c_fixed / "neff").mkdir(parents=True)
+    (c_old / "tmp").mkdir(parents=True)
+    (c_old / "tmp" / "ignored.neff").write_bytes(b"TMP")
+
+    # Identical NEFF bytes must be rejected to catch cross-process cache collisions.
+    (c_old / "neff" / "g.neff").write_bytes(b"SAME_BINARY")
+    (c_fixed / "neff" / "g.neff").write_bytes(b"SAME_BINARY")
+    old_art = runner.collect_compiled_artifacts(c_old)
+    fixed_art = runner.collect_compiled_artifacts(c_fixed)
+    assert len(old_art["files"]) == 1
+    with pytest.raises(RuntimeError, match="identical NEFF hashes"):
+        runner.verify_distinct_stage_a_artifacts(old_art, fixed_art)
+
+    # Distinct NEFF bytes pass cleanly.
+    (c_fixed / "neff" / "g.neff").write_bytes(b"DIFFERENT_BINARY")
+    fixed_art2 = runner.collect_compiled_artifacts(c_fixed)
+    runner.verify_distinct_stage_a_artifacts(old_art, fixed_art2)

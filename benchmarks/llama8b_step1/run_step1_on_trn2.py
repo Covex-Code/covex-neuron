@@ -102,23 +102,47 @@ def _clean_neuron_env(
     cores: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    stripped_exact = {
+        "NKILIB_FORCE_BUNDLED_LIBRARY",
+        "NEURON_LIBTORCH_REMOTE_CACHE",
+        "PYTHONPATH",
+        "NEURON_VISIBLE_DEVICES",
+        "NEURON_RT_VISIBLE_CORES",
+        "NKI_DISABLE_TRACE_CACHE",
+        "NKI_TRACE_CACHE_URL",
+        "NKI_TRACE_CACHE_ROOTS",
+        "TORCH_NEURONX_HLO_CACHE_DIR",
+        "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
+        "TORCH_NEURONX_NEFF_CACHE_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "NEURON_COMPILE_CACHE_URL",
+        "TORCH_CACHING_PRECOMPILE",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+    }
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("COVEX_")
-        and k
-        not in (
-            "NKILIB_FORCE_BUNDLED_LIBRARY",
-            "NEURON_LIBTORCH_REMOTE_CACHE",
-            "PYTHONPATH",
-            "NEURON_VISIBLE_DEVICES",
-            "NEURON_RT_VISIBLE_CORES",
-        )
+        if not k.startswith("COVEX_") and k not in stripped_exact
     }
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    for sub in (
+        "",
+        "vllm",
+        "neff",
+        "neff_local",
+        "hlo",
+        "torchinductor",
+        "neuron_compile_cache",
+        "nki_trace_cache",
+        "tmp",
+        "xdg_cache",
+    ):
+        (cache_dir / sub if sub else cache_dir).mkdir(parents=True, exist_ok=True)
+    resolved_roots = os.pathsep.join(str(p.resolve()) for p in python_path_entries)
     env.update(
         {
             "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
             "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
             "NEURON_SKIP_EFA_AFFINITY": "1",
             "VLLM_NEURON_COMPILATION_TIMEOUT": "3600",
@@ -126,7 +150,16 @@ def _clean_neuron_env(
             "NEURON_LIBTORCH_CACHE_ROOT": str(cache_dir),
             "VLLM_CACHE_ROOT": str(cache_dir / "vllm"),
             "TORCH_NEURONX_NEFF_CACHE_DIR": str(cache_dir / "neff"),
-            "PYTHONPATH": os.pathsep.join(str(p.resolve()) for p in python_path_entries),
+            "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR": str(cache_dir / "neff_local"),
+            "TORCH_NEURONX_HLO_CACHE_DIR": str(cache_dir / "hlo"),
+            "TORCHINDUCTOR_CACHE_DIR": str(cache_dir / "torchinductor"),
+            "NEURON_COMPILE_CACHE_URL": str(cache_dir / "neuron_compile_cache"),
+            "NKI_TRACE_CACHE_URL": str(cache_dir / "nki_trace_cache"),
+            "NKI_TRACE_CACHE_ROOTS": resolved_roots,
+            "TORCH_CACHING_PRECOMPILE": "0",
+            "TMPDIR": str(cache_dir / "tmp"),
+            "XDG_CACHE_HOME": str(cache_dir / "xdg_cache"),
+            "PYTHONPATH": resolved_roots,
         }
     )
     if cores is not None:
@@ -134,6 +167,55 @@ def _clean_neuron_env(
     if extra_env:
         env.update(extra_env)
     return env
+
+
+def collect_compiled_artifacts(cache_dir: Path) -> dict[str, Any]:
+    """Inventory compiled artifacts (.neff, .hlo, .pb, .nki, .json) under an isolated cache root."""
+    exts = {".neff", ".hlo", ".pb", ".nki", ".json"}
+    files: list[dict[str, Any]] = []
+    neff_hashes: set[str] = set()
+    hlo_hashes: set[str] = set()
+    if cache_dir.exists():
+        for path in sorted(cache_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in exts:
+                continue
+            rel = path.relative_to(cache_dir)
+            if rel.parts and rel.parts[0] == "tmp":
+                continue
+            size = path.stat().st_size
+            digest = _sha256(path)
+            files.append({"path": str(rel), "size": size, "sha256": digest, "ext": path.suffix.lower()})
+            if path.suffix.lower() == ".neff" and size > 0:
+                neff_hashes.add(digest)
+            elif path.suffix.lower() in {".hlo", ".pb"} and size > 0:
+                hlo_hashes.add(digest)
+    return {
+        "cache_dir": str(cache_dir),
+        "neff_sha256": sorted(neff_hashes),
+        "hlo_sha256": sorted(hlo_hashes),
+        "files": files,
+    }
+
+
+def verify_distinct_stage_a_artifacts(old_art: dict[str, Any], fixed_art: dict[str, Any]) -> None:
+    """Ensure Stage A old and fixed runs produced non-empty, distinct compiled executable hashes."""
+    old_neffs = set(old_art.get("neff_sha256") or [])
+    fixed_neffs = set(fixed_art.get("neff_sha256") or [])
+    old_hlos = set(old_art.get("hlo_sha256") or [])
+    fixed_hlos = set(fixed_art.get("hlo_sha256") or [])
+    if not (old_neffs or old_hlos):
+        raise RuntimeError(f"Stage A old kernel produced no compiled artifacts under {old_art.get('cache_dir')}")
+    if not (fixed_neffs or fixed_hlos):
+        raise RuntimeError(f"Stage A fixed kernel produced no compiled artifacts under {fixed_art.get('cache_dir')}")
+    if old_neffs and fixed_neffs:
+        if old_neffs == fixed_neffs:
+            raise RuntimeError(
+                f"Stage A old and fixed produced identical NEFF hashes ({sorted(old_neffs)}); possible stale cache reuse"
+            )
+    elif old_hlos == fixed_hlos:
+        raise RuntimeError(
+            f"Stage A old and fixed produced identical HLO hashes ({sorted(old_hlos)}); possible stale cache reuse"
+        )
 
 
 def verify_provenance(
@@ -451,6 +533,8 @@ def run_boundary_proof(
             "NEURON_LOGICAL_NC_CONFIG": "2",
             "NEURON_RT_ROOT_COMM_ID": f"127.0.0.1:{61500 + core_idx}",
             "COVEX_NKILIB_FA_TILE_SIZE": tile,
+            "NKI_DISABLE_TRACE_CACHE": "1",
+            "TORCH_CACHING_PRECOMPILE": "0",
         }
         env = _clean_neuron_env(
             python_path_entries=[nki_repo / "src" / "nkilib_src", nki_repo / "src", covex_repo],
@@ -475,8 +559,21 @@ def run_boundary_proof(
                 "compare_old": compare_old,
                 "smoke_only": smoke_only,
                 "core": core_idx,
+                "cache_dir": str(cache),
             },
         }
+
+    def _record_stage_artifacts(stage_res: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        arts: dict[str, dict[str, Any]] = {}
+        for item in stage_res:
+            name = item["name"]
+            art = collect_compiled_artifacts(Path(item["cache_dir"]))
+            _write_json(log_dir / f"{name}_artifacts.json", art)
+            item["neff_sha256"] = art["neff_sha256"]
+            item["hlo_sha256"] = art["hlo_sha256"]
+            item["artifact_count"] = len(art["files"])
+            arts[name] = art
+        return arts
 
     results: list[dict[str, Any]] = []
     # Stage 0: fast H2D/device input-transfer smoke check before parallel compiles.
@@ -488,30 +585,34 @@ def run_boundary_proof(
         )
     )
     # Stage A: fail-fast negative control vs baseline 8192 fixed proof in parallel.
-    results.extend(
-        run_boundary_stage(
-            "stageA_control",
-            [
-                _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
-                _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
-            ],
-            log_dir,
-        )
+    stage_a_res = run_boundary_stage(
+        "stageA_control",
+        [
+            _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
+            _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
+        ],
+        log_dir,
     )
+    stage_a_arts = _record_stage_artifacts(stage_a_res)
+    verify_distinct_stage_a_artifacts(
+        stage_a_arts["old_726c501_t8192_32k_b8_compare_old"],
+        stage_a_arts["fixed_t8192_32k_b8"],
+    )
+    results.extend(stage_a_res)
     # Stage B: remaining 5 fixed tile/context/batch cases in parallel on cores 2..6.
-    results.extend(
-        run_boundary_stage(
-            "stageB_matrix",
-            [
-                _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
-                _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
-                _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
-                _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
-                _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
-            ],
-            log_dir,
-        )
+    stage_b_res = run_boundary_stage(
+        "stageB_matrix",
+        [
+            _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
+            _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
+            _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
+            _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
+            _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
+        ],
+        log_dir,
     )
+    _record_stage_artifacts(stage_b_res)
+    results.extend(stage_b_res)
     return {"all_passed": True, "cases": results}
 
 
@@ -581,11 +682,15 @@ def _start_server(
 ) -> ServerHandle:
     cwd.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(f"/tmp/cache_step1/{name}")
+    merged_extra = dict(extra_env) if extra_env else {}
+    if "COVEX_NKILIB_FA_TILE_SIZE" in merged_extra and "NKI_DISABLE_TRACE_CACHE" not in merged_extra:
+        # Env-selected tile sizes can bypass NKI trace cache keys when PYTHONPATH is reused.
+        merged_extra["NKI_DISABLE_TRACE_CACHE"] = "1"
     env = _clean_neuron_env(
         python_path_entries=[nki_repo / "src" / "nkilib_src", nki_repo / "src", vllm_repo],
         cache_dir=cache_dir,
         cores=cores,
-        extra_env=extra_env,
+        extra_env=merged_extra or None,
     )
     neuron_cfg: dict[str, Any] = {
         "num_batched_tokens_buckets": [1024, 8192],
