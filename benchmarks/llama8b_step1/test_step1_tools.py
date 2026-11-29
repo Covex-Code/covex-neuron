@@ -934,6 +934,7 @@ def test_run_boundary_proof_schedules_resize_control_and_32k_b32_matrix(tmp_path
             "fixed_t2048_32k_b32",
             "fixed_t4096_16k_b8",
             "fixed_t4096_16k_b32",
+            "fixed_t4096_32k_b8",
             "fixed_t4096_32k_b32",
         }
         cmp_data = json.loads((out_dir / "boundary_logs" / "stageA_artifact_comparison.json").read_text())
@@ -944,3 +945,26 @@ def test_run_boundary_proof_schedules_resize_control_and_32k_b32_matrix(tmp_path
     finally:
         for cache_dir in created_caches:
             shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def test_runner_provenance_detector_classifies_three_pinned_attention_tkg_sources():
+    """Classify the actual 726c501, 1a26d68, and working-tree attention_tkg.py sources via AST."""
+    import subprocess
+
+    runner = _load_runner()
+    nki_root = STEP1_DIR.parents[2] / "nki-library"
+    rel_path = "src/nkilib_src/nkilib/core/attention/attention_tkg.py"
+    src_726 = subprocess.check_output(
+        ["git", "-C", str(nki_root), "show", f"726c50120dbf03eed3202e541501d851b2ebd156:{rel_path}"],
+        text=True,
+    )
+    src_1a2 = subprocess.check_output(
+        ["git", "-C", str(nki_root), "show", f"1a26d689cb071f5b15355db7dbbcfd69e296e8a6:{rel_path}"],
+        text=True,
+    )
+    src_fixed = (nki_root / rel_path).read_text()
+
+    assert runner.inspect_attention_tkg_fixes(src_726) == {"has_add1": False, "has_dynamic_resize_fix": False}
+    assert runner.inspect_attention_tkg_fixes(src_1a2) == {"has_add1": True, "has_dynamic_resize_fix": False}
+    assert runner.inspect_attention_tkg_fixes(src_fixed) == {"has_add1": True, "has_dynamic_resize_fix": True}
+

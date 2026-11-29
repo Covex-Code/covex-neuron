@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -309,6 +310,60 @@ def verify_distinct_stage_a_artifacts(old_art: dict[str, Any], fixed_art: dict[s
     return cmp_summary
 
 
+def inspect_attention_tkg_fixes(src_text: str) -> dict[str, bool]:
+    """Structurally inspect `attention_tkg.py` AST for the add-1 and resized-block dynamic fixes."""
+    tree = ast.parse(src_text)
+    has_add1 = False
+    has_resize_fix = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Attribute) and node.test.attr == "interleaved_fa_tiles":
+            calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
+            saw_add1 = any(
+                any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "add" for k in c.keywords)
+                and any(k.arg == "operand0" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                for c in calls
+            )
+            saw_rshift1 = any(
+                any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "right_shift" for k in c.keywords)
+                and any(k.arg == "operand0" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                for c in calls
+            )
+            if saw_add1 and saw_rshift1:
+                has_add1 = True
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_and_reshape_active_blk_table":
+            for stmt in ast.walk(node):
+                if (
+                    isinstance(stmt, ast.If)
+                    and isinstance(stmt.test, ast.Compare)
+                    and isinstance(stmt.test.left, ast.Name)
+                    and stmt.test.left.id == "resize_factor"
+                    and len(stmt.test.ops) == 1
+                    and isinstance(stmt.test.ops[0], ast.Eq)
+                    and len(stmt.test.comparators) == 1
+                    and isinstance(stmt.test.comparators[0], ast.Constant)
+                    and stmt.test.comparators[0].value == 1
+                ):
+                    orelse_mod = ast.Module(body=stmt.orelse, type_ignores=[])
+                    calls = [n for n in ast.walk(orelse_mod) if isinstance(n, ast.Call)]
+                    saw_offset_mul = any(
+                        isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "tensor_scalar"
+                        and any(k.arg == "dst" and isinstance(k.value, ast.Name) and k.value.id == "dynamic_orig_blk_offset" for k in c.keywords)
+                        and any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "multiply" for k in c.keywords)
+                        for c in calls
+                    )
+                    saw_ap_dim1 = any(
+                        isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "ap"
+                        and any(k.arg == "scalar_offset" and isinstance(k.value, ast.Name) and k.value.id == "dynamic_orig_blk_offset" for k in c.keywords)
+                        and any(k.arg == "indirect_dim" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                        for c in calls
+                    )
+                    if saw_offset_mul and saw_ap_dim1:
+                        has_resize_fix = True
+    return {"has_add1": has_add1, "has_dynamic_resize_fix": has_resize_fix}
+
+
 def verify_provenance(
     *,
     out_dir: Path,
@@ -382,23 +437,14 @@ def verify_provenance(
         )
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         code = (
-            "import json, pathlib, sys; "
+            "import json, pathlib; "
             "import vllm_neuron, nkilib; "
             "from nkilib.core.attention import attention_tkg, attention_tkg_utils; "
-            "src = pathlib.Path(attention_tkg.__file__).read_text(); "
-            "idx = src.find('if atp.interleaved_fa_tiles:'); "
-            "snip = src[idx:idx+450] if idx != -1 else ''; "
-            "has_add1 = ('op0=nl.add, operand0=1' in snip and 'op0=nl.right_shift, operand0=1' in snip); "
-            "ridx = src.find('orig_blk_start = fold_start * TC.p_max // resize_factor'); "
-            "rsnip = src[ridx:ridx+1800] if ridx != -1 else ''; "
-            "has_resize_fix = ('dynamic_orig_blk_offset' in rsnip and 'indirect_dim=1' in rsnip); "
             "print(json.dumps({"
             "'vllm_neuron': str(pathlib.Path(vllm_neuron.__file__).resolve()), "
             "'nkilib': str(pathlib.Path(nkilib.__file__).resolve()), "
             "'attention_tkg': str(pathlib.Path(attention_tkg.__file__).resolve()), "
-            "'fa_tile_size': int(attention_tkg_utils._FA_TILE_SIZE), "
-            "'has_add1': bool(has_add1), "
-            "'has_dynamic_resize_fix': bool(has_resize_fix)"
+            "'fa_tile_size': int(attention_tkg_utils._FA_TILE_SIZE)"
             "}))"
         )
         proc = subprocess.run(
@@ -410,6 +456,7 @@ def verify_provenance(
             check=True,
         )
         info = json.loads(proc.stdout.strip().splitlines()[-1])
+        info.update(inspect_attention_tkg_fixes(Path(info["attention_tkg"]).read_text()))
         if not info["vllm_neuron"].startswith(str(vllm_repo.resolve())):
             raise RuntimeError(f"{label}: wrong vllm_neuron import {info['vllm_neuron']} vs {vllm_repo}")
         if not info["nkilib"].startswith(str((nki_repo / "src" / "nkilib_src").resolve())):
@@ -801,6 +848,7 @@ def run_boundary_proof(
             ("fixed_t2048_32k_b32", "2048", 32768, 32),
             ("fixed_t4096_16k_b8", "4096", 16384, 8),
             ("fixed_t4096_16k_b32", "4096", 16384, 32),
+            ("fixed_t4096_32k_b8", "4096", 32768, 8),
             ("fixed_t4096_32k_b32", "4096", 32768, 32),
         ]
     )
