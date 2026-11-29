@@ -26,6 +26,12 @@ from transformers import PretrainedConfig
 from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
+from vllm_neuron import envs
+from vllm_neuron.functional.attention.dynamic_fa_utils import (
+    resolve_dynamic_fa_tile_size,
+    should_enable_dynamic_fa,
+)
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from nkilib.core.utils.common_types import NormType
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
@@ -439,19 +445,37 @@ class Qwen3Attention(nn.Module):
             .to(self.dtype)
         )
 
+        dyn_fa_pos_ids = None
+        dyn_fa_max_ctx = None
         if attention_mask is None:
             # Positions are required to construct the causal attention mask.
             assert positions is not None
-            pos_ids = positions.view(1, B * S_decode)
-            attention_mask = NF.gen_attention_decode_mask(
-                pos_ids=pos_ids.to(torch.float32),
-                bs=B,
-                q_head=self.num_attention_heads_per_rank,
-                s_active=S_decode,
-                s_prior=S_ctx,
-                start_pos=None,
-                block_len=block_size,
-            )
+            if (
+                envs.COVEX_DECODE_DYNAMIC_FA
+                and self.k_cache.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and should_enable_dynamic_fa(
+                    B,
+                    self.num_attention_heads_per_rank,
+                    S_decode,
+                    S_ctx,
+                    resolve_dynamic_fa_tile_size(),
+                    lnc=get_logical_nc_config(),
+                )
+            ):
+                pos_bs = positions.view(B, S_decode).to(torch.int32)
+                dyn_fa_pos_ids = pos_bs.to(torch.float32)
+                dyn_fa_max_ctx = (pos_bs[:, 0].max() + S_decode).to(torch.int32).view(1)
+            else:
+                pos_ids = positions.view(1, B * S_decode)
+                attention_mask = NF.gen_attention_decode_mask(
+                    pos_ids=pos_ids.to(torch.float32),
+                    bs=B,
+                    q_head=self.num_attention_heads_per_rank,
+                    s_active=S_decode,
+                    s_prior=S_ctx,
+                    start_pos=None,
+                    block_len=block_size,
+                )
 
         # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head 32B model) reaches the fused
         # decode megakernel only via a per-head 3D block table + the 4D cache
@@ -495,6 +519,8 @@ class Qwen3Attention(nn.Module):
                 attention_dp_group=None,
                 attention_dp_rank=0,
                 kv_needs_a2a=False,
+                pos_ids=dyn_fa_pos_ids,
+                max_context_len=dyn_fa_max_ctx,
             )
 
             scatter_new_kv(
@@ -556,6 +582,8 @@ class Qwen3Attention(nn.Module):
             attention_dp_group=None,
             attention_dp_rank=0,
             kv_needs_a2a=False,
+            pos_ids=dyn_fa_pos_ids,
+            max_context_len=dyn_fa_max_ctx,
         )
 
         # Manual KV cache update

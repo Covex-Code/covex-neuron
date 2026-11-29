@@ -12,6 +12,7 @@ from nkilib.experimental.transformer.attention_block_tkg_sharding import (
 # [B, kv_heads, num_blocks]; a 2D-table GQA request routes to the torch fallback
 # (see _can_use_attention_block_kernel).
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -69,6 +70,21 @@ def _maybe_enable_pv_swap_mm2():
 
 
 _maybe_enable_pv_swap_mm2()
+
+from vllm_neuron.functional.attention.dynamic_fa_utils import (
+    resolve_dynamic_fa_tile_size,
+    should_enable_dynamic_fa,
+)
+
+if envs.COVEX_DECODE_DYNAMIC_FA and "COVEX_NKILIB_FA_TILE_SIZE" in os.environ:
+    from nkilib.core.attention.attention_tkg_utils import _FA_TILE_SIZE
+
+    _requested_tile = resolve_dynamic_fa_tile_size()
+    if _FA_TILE_SIZE != _requested_tile:
+        raise ValueError(
+            f"The loaded NKI attention kernel has _FA_TILE_SIZE={_FA_TILE_SIZE}, "
+            f"which does not match COVEX_NKILIB_FA_TILE_SIZE={_requested_tile}"
+        )
 
 from vllm_neuron.functional.attention.attention_decode_mask import (
     _resize_block_len as _mask_resize_block_len,
@@ -210,6 +226,7 @@ def _torch_compatible_attention_block_tkg_kernel(
     #    attention_mask carries only the active-only portion)
     pos_ids: Tensor = None,
     swa_start_pos_ids: Tensor = None,
+    max_context_len: Tensor = None,
     # -- KV cache update
     update_cache: bool = False,
     kv_cache_update_idx: Tensor = None,
@@ -294,6 +311,7 @@ def _torch_compatible_attention_block_tkg_kernel(
         KVDP_replica_group=None,
         pos_ids=pos_ids,
         swa_start_pos_ids=swa_start_pos_ids,
+        max_context_len=max_context_len,
         S_ctx=None,
     )
 
@@ -1410,6 +1428,7 @@ def attention_decode(
     # -- in-kernel mask generation (fused path)
     pos_ids: Optional[Tensor] = None,
     swa_start_pos_ids: Optional[Tensor] = None,
+    max_context_len: Optional[Tensor] = None,
     # -- KV cache update
     update_cache: bool = False,
     # With update_cache=True, also return the UPDATED K/V CACHE tensors.
@@ -1676,6 +1695,7 @@ def attention_decode(
             )
             pos_ids = None
             swa_start_pos_ids = None
+            max_context_len = None
         elif attention_mask is None:
             # DCP gathers Q heads; the owner gate prevents active-token duplication
             # in the CP LSE combine.
@@ -1835,6 +1855,7 @@ def attention_decode(
                 KVDP=attention_dp,
                 pos_ids=pos_ids,
                 swa_start_pos_ids=swa_start_pos_ids,
+                max_context_len=max_context_len if pos_ids is not None else None,
             )
         # The NKI kernel always returns (output, K, V). When update_cache=True
         # the K/V outputs are the in-place-written caches (kept live so the FX

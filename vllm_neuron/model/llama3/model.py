@@ -28,10 +28,16 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
+from vllm_neuron import envs
 from vllm_neuron.functional.attention.attention_decode import (
     _swizzle_packed_k,
     _unswizzle_packed_k,
 )
+from vllm_neuron.functional.attention.dynamic_fa_utils import (
+    resolve_dynamic_fa_tile_size,
+    should_enable_dynamic_fa,
+)
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -886,23 +892,47 @@ class LlamaAttention(nn.Module):
             owner = torch.div(remaining, block_size, rounding_mode="trunc") % W
             dcp_active_mask = (owner == R).float()
 
-        pos_ids = positions.view(1, B_local * S_decode)
-        # Layer-invariant here too: mask_q_heads/local_filled/dcp_active_mask are
-        # __init__ constants + per-request positions. Cache/reuse (see key def).
-        attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
-        if attention_mask is None:
-            attention_mask = NF.gen_attention_decode_mask(
-                pos_ids=pos_ids.to(torch.float32),
-                bs=B_local,
-                q_head=mask_q_heads,
-                s_active=S_decode,
-                s_prior=S_ctx,
-                start_pos=None,
-                block_len=block_size,
-                local_filled_slots=local_filled,
-                dcp_active_mask=dcp_active_mask if dcp_decode_active else None,
+        dyn_fa_pos_ids = None
+        dyn_fa_max_ctx = None
+        use_dynamic_fa = (
+            envs.COVEX_DECODE_DYNAMIC_FA
+            and not dcp_decode_active
+            and self.attention_dp_size == 1
+            and not self.fp8_packed
+            and self.k_cache.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and positions is not None
+            and should_enable_dynamic_fa(
+                B_local,
+                mask_q_heads,
+                S_decode,
+                S_ctx,
+                resolve_dynamic_fa_tile_size(),
+                lnc=get_logical_nc_config(),
             )
-            attn_metadata[_DECODE_MASK_CACHE_KEY] = attention_mask
+        )
+        if use_dynamic_fa:
+            pos_bs = positions.view(B_local, S_decode).to(torch.int32)
+            dyn_fa_pos_ids = pos_bs.to(torch.float32)
+            dyn_fa_max_ctx = (pos_bs[:, 0].max() + S_decode).to(torch.int32).view(1)
+            attention_mask = None
+        else:
+            pos_ids = positions.view(1, B_local * S_decode)
+            # Layer-invariant here too: mask_q_heads/local_filled/dcp_active_mask are
+            # __init__ constants + per-request positions. Cache/reuse (see key def).
+            attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
+            if attention_mask is None:
+                attention_mask = NF.gen_attention_decode_mask(
+                    pos_ids=pos_ids.to(torch.float32),
+                    bs=B_local,
+                    q_head=mask_q_heads,
+                    s_active=S_decode,
+                    s_prior=S_ctx,
+                    start_pos=None,
+                    block_len=block_size,
+                    local_filled_slots=local_filled,
+                    dcp_active_mask=dcp_active_mask if dcp_decode_active else None,
+                )
+                attn_metadata[_DECODE_MASK_CACHE_KEY] = attention_mask
 
         active_blocks_table = block_table
 
@@ -966,6 +996,8 @@ class LlamaAttention(nn.Module):
             kv_needs_a2a=self.kv_needs_a2a,
             dcp_size=self.dcp_size if dcp_decode_active else 1,
             dcp_group=self.dcp_group if dcp_decode_active else None,
+            pos_ids=dyn_fa_pos_ids,
+            max_context_len=dyn_fa_max_ctx,
         )
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp supergroup <<<
@@ -1291,6 +1323,21 @@ class LlamaDecoderLayer(nn.Module):
                 attn_metadata=attn_metadata,
             )
         # Attention outputs at attn_dp (supergroup all-reduce, stays gathered)
+
+        if (
+            envs.COVEX_LLAMA_FUSE_POST_ATTN_NORM
+            and self._mlp_scheme is QuantScheme.NONE
+            and self.attn_dp == 1
+            and self.mlp_dp == 1
+        ):
+            mlp_out, fused_residual = self.mlp(
+                hidden_states,
+                is_prefill=False,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+                fused_add_tensor=residual,
+            )
+            return fused_residual + mlp_out
 
         # Residual add at attn_dp, then transition once to mlp_dp
         hidden_states = residual + hidden_states

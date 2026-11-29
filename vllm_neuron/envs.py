@@ -82,6 +82,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_TAIL_FLAT_ROW_GATHER: bool = False
     VLLM_NEURON_ATTN_MASK_TORCH: bool = False
     VLLM_NEURON_ATTN_PV_SWAP: bool = False
+    COVEX_DECODE_DYNAMIC_FA: bool = False
+    COVEX_LLAMA_FUSE_POST_ATTN_NORM: bool = False
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -281,6 +283,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Admit the packed-PV (P-stationary) MM2 attention path at d_head 128. Off by default.
     "VLLM_NEURON_ATTN_PV_SWAP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_PV_SWAP")) or False
+    ),
+    # COVEX: opt-in dynamic FA early exit during decode (off by default).
+    "COVEX_DECODE_DYNAMIC_FA": lambda: (
+        maybe_convert_bool(os.getenv("COVEX_DECODE_DYNAMIC_FA")) or False
+    ),
+    # COVEX: opt-in Llama BF16 post-attention RMSNorm + residual fusion into NF.mlp (off by default).
+    "COVEX_LLAMA_FUSE_POST_ATTN_NORM": lambda: (
+        maybe_convert_bool(os.getenv("COVEX_LLAMA_FUSE_POST_ATTN_NORM")) or False
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (
