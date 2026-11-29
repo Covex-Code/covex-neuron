@@ -18,6 +18,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tarfile
 import time
 from typing import Any
 import urllib.error
@@ -109,11 +110,16 @@ def _clean_neuron_env(
         "NEURON_VISIBLE_DEVICES",
         "NEURON_RT_VISIBLE_CORES",
         "NKI_DISABLE_TRACE_CACHE",
+        "NKI_ENABLE_TRACE_CACHE",
         "NKI_TRACE_CACHE_URL",
         "NKI_TRACE_CACHE_ROOTS",
+        "NKI_TRACE_CACHE_VERBOSE",
+        "NKI_TRACE_CACHE_DEBUG",
         "TORCH_NEURONX_HLO_CACHE_DIR",
         "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
         "TORCH_NEURONX_NEFF_CACHE_DIR",
+        "TORCH_NEURONX_DEBUG_DIR",
+        "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS",
         "TORCHINDUCTOR_CACHE_DIR",
         "NEURON_COMPILE_CACHE_URL",
         "TORCH_CACHING_PRECOMPILE",
@@ -131,6 +137,7 @@ def _clean_neuron_env(
         "neff",
         "neff_local",
         "hlo",
+        "debug_dir",
         "torchinductor",
         "neuron_compile_cache",
         "nki_trace_cache",
@@ -152,10 +159,13 @@ def _clean_neuron_env(
             "TORCH_NEURONX_NEFF_CACHE_DIR": str(cache_dir / "neff"),
             "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR": str(cache_dir / "neff_local"),
             "TORCH_NEURONX_HLO_CACHE_DIR": str(cache_dir / "hlo"),
+            "TORCH_NEURONX_DEBUG_DIR": str(cache_dir / "debug_dir"),
             "TORCHINDUCTOR_CACHE_DIR": str(cache_dir / "torchinductor"),
             "NEURON_COMPILE_CACHE_URL": str(cache_dir / "neuron_compile_cache"),
             "NKI_TRACE_CACHE_URL": str(cache_dir / "nki_trace_cache"),
             "NKI_TRACE_CACHE_ROOTS": resolved_roots,
+            "NKI_TRACE_CACHE_VERBOSE": "1",
+            "NKI_TRACE_CACHE_DEBUG": "1",
             "TORCH_CACHING_PRECOMPILE": "0",
             "TMPDIR": str(cache_dir / "tmp"),
             "XDG_CACHE_HOME": str(cache_dir / "xdg_cache"),
@@ -169,12 +179,43 @@ def _clean_neuron_env(
     return env
 
 
-def collect_compiled_artifacts(cache_dir: Path) -> dict[str, Any]:
-    """Inventory compiled artifacts (.neff, .hlo, .pb, .nki, .json) under an isolated cache root."""
-    exts = {".neff", ".hlo", ".pb", ".nki", ".json"}
+_CACHE_DIAGNOSTIC_TOKENS = (
+    "[trn2-cache-env]",
+    "[trn2-boundary]",
+    "[trn2-path]",
+    "nki_trace_cache",
+    "trace cache",
+    "cache hit",
+    "cache miss",
+    "cache store",
+    "hlo_cache",
+    "neff_cache",
+    "untracked",
+)
+
+
+def extract_cache_diagnostics(log_path: Path, max_lines: int = 200) -> list[str]:
+    """Extract cache hit/miss and provenance lines from a boundary job log."""
+    if not log_path.is_file():
+        return []
+    matched: list[str] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        lowered = line.lower()
+        if any(tok in lowered for tok in _CACHE_DIAGNOSTIC_TOKENS):
+            matched.append(line)
+            if len(matched) >= max_lines:
+                break
+    return matched
+
+
+def collect_compiled_artifacts(cache_dir: Path, log_path: Path | None = None) -> dict[str, Any]:
+    """Inventory compiled artifacts and IR files under an isolated cache root."""
+    exts = {".neff", ".hlo", ".pb", ".nki", ".mlir", ".ir", ".txt", ".json"}
+    ir_exts = {".hlo", ".mlir", ".ir", ".nki", ".txt"}
     files: list[dict[str, Any]] = []
     neff_hashes: set[str] = set()
     hlo_hashes: set[str] = set()
+    ir_files: list[str] = []
     if cache_dir.exists():
         for path in sorted(cache_dir.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in exts:
@@ -184,38 +225,87 @@ def collect_compiled_artifacts(cache_dir: Path) -> dict[str, Any]:
                 continue
             size = path.stat().st_size
             digest = _sha256(path)
-            files.append({"path": str(rel), "size": size, "sha256": digest, "ext": path.suffix.lower()})
-            if path.suffix.lower() == ".neff" and size > 0:
+            ext = path.suffix.lower()
+            files.append({"path": str(rel), "size": size, "sha256": digest, "ext": ext})
+            if ext == ".neff" and size > 0:
                 neff_hashes.add(digest)
-            elif path.suffix.lower() in {".hlo", ".pb"} and size > 0:
+            elif ext in {".hlo", ".pb"} and size > 0:
                 hlo_hashes.add(digest)
+            if ext in ir_exts and size > 0:
+                ir_files.append(str(rel))
     return {
         "cache_dir": str(cache_dir),
         "neff_sha256": sorted(neff_hashes),
         "hlo_sha256": sorted(hlo_hashes),
+        "ir_files": ir_files,
+        "cache_diagnostics": extract_cache_diagnostics(log_path) if log_path else [],
         "files": files,
     }
 
 
-def verify_distinct_stage_a_artifacts(old_art: dict[str, Any], fixed_art: dict[str, Any]) -> None:
+def archive_compiler_ir(
+    cache_dir: Path,
+    dest_tar_gz: Path,
+    max_file_bytes: int = 16 * 1024 * 1024,
+) -> list[str]:
+    """Archive small compiler IR/metadata files under `cache_dir` (excluding tmp/ and .neff)."""
+    ir_exts = {".mlir", ".hlo", ".ir", ".nki", ".txt", ".json", ".pb"}
+    entries: list[tuple[Path, str]] = []
+    if cache_dir.exists():
+        for path in sorted(cache_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ir_exts:
+                continue
+            rel = path.relative_to(cache_dir)
+            if rel.parts and rel.parts[0] == "tmp":
+                continue
+            size = path.stat().st_size
+            if 0 < size <= max_file_bytes:
+                entries.append((path, str(rel)))
+    if not entries:
+        return []
+    dest_tar_gz.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(dest_tar_gz, "w:gz") as tar:
+        for path, arcname in entries:
+            tar.add(path, arcname=arcname)
+    return [arcname for _, arcname in entries]
+
+
+def _compare_stage_a_artifacts(old_art: dict[str, Any], fixed_art: dict[str, Any]) -> dict[str, Any]:
+    old_neffs = set(old_art.get("neff_sha256") or [])
+    fixed_neffs = set(fixed_art.get("neff_sha256") or [])
+    old_hlos = set(old_art.get("hlo_sha256") or [])
+    fixed_hlos = set(fixed_art.get("hlo_sha256") or [])
+    return {
+        "shared_neff_sha256": sorted(old_neffs & fixed_neffs),
+        "old_only_neff_sha256": sorted(old_neffs - fixed_neffs),
+        "fixed_only_neff_sha256": sorted(fixed_neffs - old_neffs),
+        "shared_hlo_sha256": sorted(old_hlos & fixed_hlos),
+        "old_only_hlo_sha256": sorted(old_hlos - fixed_hlos),
+        "fixed_only_hlo_sha256": sorted(fixed_hlos - old_hlos),
+    }
+
+
+def verify_distinct_stage_a_artifacts(old_art: dict[str, Any], fixed_art: dict[str, Any]) -> dict[str, Any]:
     """Ensure Stage A old and fixed runs produced non-empty, distinct compiled executable hashes."""
     old_neffs = set(old_art.get("neff_sha256") or [])
     fixed_neffs = set(fixed_art.get("neff_sha256") or [])
     old_hlos = set(old_art.get("hlo_sha256") or [])
     fixed_hlos = set(fixed_art.get("hlo_sha256") or [])
+    cmp_summary = _compare_stage_a_artifacts(old_art, fixed_art)
     if not (old_neffs or old_hlos):
         raise RuntimeError(f"Stage A old kernel produced no compiled artifacts under {old_art.get('cache_dir')}")
     if not (fixed_neffs or fixed_hlos):
         raise RuntimeError(f"Stage A fixed kernel produced no compiled artifacts under {fixed_art.get('cache_dir')}")
     if old_neffs and fixed_neffs:
-        if old_neffs == fixed_neffs:
+        if old_neffs == fixed_neffs or not cmp_summary["old_only_neff_sha256"] or not cmp_summary["fixed_only_neff_sha256"]:
             raise RuntimeError(
-                f"Stage A old and fixed produced identical NEFF hashes ({sorted(old_neffs)}); possible stale cache reuse"
+                f"Stage A old and fixed produced identical NEFF hashes ({sorted(old_neffs)} vs {sorted(fixed_neffs)}); possible stale cache reuse"
             )
-    elif old_hlos == fixed_hlos:
+    elif old_hlos == fixed_hlos or not cmp_summary["old_only_hlo_sha256"] or not cmp_summary["fixed_only_hlo_sha256"]:
         raise RuntimeError(
-            f"Stage A old and fixed produced identical HLO hashes ({sorted(old_hlos)}); possible stale cache reuse"
+            f"Stage A old and fixed produced identical HLO hashes ({sorted(old_hlos)} vs {sorted(fixed_hlos)}); possible stale cache reuse"
         )
+    return cmp_summary
 
 
 def verify_provenance(
@@ -536,6 +626,8 @@ def run_boundary_proof(
             "NKI_DISABLE_TRACE_CACHE": "1",
             "TORCH_CACHING_PRECOMPILE": "0",
         }
+        if not smoke_only:
+            extra["TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS"] = "1"
         env = _clean_neuron_env(
             python_path_entries=[nki_repo / "src" / "nkilib_src", nki_repo / "src", covex_repo],
             cache_dir=cache,
@@ -563,16 +655,31 @@ def run_boundary_proof(
             },
         }
 
-    def _record_stage_artifacts(stage_res: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _record_stage_artifacts(
+        stage_jobs: list[dict[str, Any]],
+        stage_res: list[dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         arts: dict[str, dict[str, Any]] = {}
-        for item in stage_res:
-            name = item["name"]
-            art = collect_compiled_artifacts(Path(item["cache_dir"]))
-            _write_json(log_dir / f"{name}_artifacts.json", art)
-            item["neff_sha256"] = art["neff_sha256"]
-            item["hlo_sha256"] = art["hlo_sha256"]
-            item["artifact_count"] = len(art["files"])
-            arts[name] = art
+        res_by_name = {item["name"]: item for item in (stage_res or [])}
+        for job in stage_jobs:
+            name = str(job["name"])
+            cache_dir = Path(job["meta"]["cache_dir"])
+            log_path = log_dir / f"{name}.log"
+            ir_tar = log_dir / f"{name}_ir.tar.gz"
+            try:
+                art = collect_compiled_artifacts(cache_dir, log_path=log_path)
+                archived_ir = archive_compiler_ir(cache_dir, ir_tar)
+                art["ir_archive"] = ir_tar.name if archived_ir else None
+                art["ir_archive_count"] = len(archived_ir)
+                _write_json(log_dir / f"{name}_artifacts.json", art)
+                arts[name] = art
+                if name in res_by_name:
+                    res_by_name[name]["neff_sha256"] = art["neff_sha256"]
+                    res_by_name[name]["hlo_sha256"] = art["hlo_sha256"]
+                    res_by_name[name]["artifact_count"] = len(art["files"])
+                    res_by_name[name]["ir_archive_count"] = art["ir_archive_count"]
+            except Exception as exc:
+                print(f"[boundary] warning: failed recording artifacts for {name}: {exc}", flush=True)
         return arts
 
     results: list[dict[str, Any]] = []
@@ -585,33 +692,46 @@ def run_boundary_proof(
         )
     )
     # Stage A: fail-fast negative control vs baseline 8192 fixed proof in parallel.
-    stage_a_res = run_boundary_stage(
-        "stageA_control",
-        [
-            _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
-            _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
-        ],
-        log_dir,
-    )
-    stage_a_arts = _record_stage_artifacts(stage_a_res)
+    stage_a_jobs = [
+        _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
+        _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
+    ]
+    stage_a_res: list[dict[str, Any]] | None = None
+    stage_a_arts: dict[str, dict[str, Any]] = {}
+    try:
+        stage_a_res = run_boundary_stage("stageA_control", stage_a_jobs, log_dir)
+    finally:
+        stage_a_arts = _record_stage_artifacts(stage_a_jobs, stage_a_res)
+        old_art = stage_a_arts.get("old_726c501_t8192_32k_b8_compare_old")
+        fixed_art = stage_a_arts.get("fixed_t8192_32k_b8")
+        if old_art is not None and fixed_art is not None:
+            try:
+                _write_json(
+                    log_dir / "stageA_artifact_comparison.json",
+                    _compare_stage_a_artifacts(old_art, fixed_art),
+                )
+            except Exception as exc:
+                print(f"[boundary] warning: failed writing stageA comparison: {exc}", flush=True)
     verify_distinct_stage_a_artifacts(
         stage_a_arts["old_726c501_t8192_32k_b8_compare_old"],
         stage_a_arts["fixed_t8192_32k_b8"],
     )
+    assert stage_a_res is not None
     results.extend(stage_a_res)
     # Stage B: remaining 5 fixed tile/context/batch cases in parallel on cores 2..6.
-    stage_b_res = run_boundary_stage(
-        "stageB_matrix",
-        [
-            _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
-            _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
-            _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
-            _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
-            _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
-        ],
-        log_dir,
-    )
-    _record_stage_artifacts(stage_b_res)
+    stage_b_jobs = [
+        _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
+        _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
+        _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
+        _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
+        _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
+    ]
+    stage_b_res: list[dict[str, Any]] | None = None
+    try:
+        stage_b_res = run_boundary_stage("stageB_matrix", stage_b_jobs, log_dir)
+    finally:
+        _record_stage_artifacts(stage_b_jobs, stage_b_res)
+    assert stage_b_res is not None
     results.extend(stage_b_res)
     return {"all_passed": True, "cases": results}
 

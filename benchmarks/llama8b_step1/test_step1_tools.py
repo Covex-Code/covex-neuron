@@ -710,8 +710,11 @@ def test_clean_neuron_env_isolates_nki_and_native_caches_without_clobbering_cc_f
     runner = _load_runner()
     monkeypatch.setenv("NEURON_CC_FLAGS", "--model-type=transformer")
     monkeypatch.setenv("TORCH_CACHING_PRECOMPILE", "1")
+    monkeypatch.setenv("NKI_ENABLE_TRACE_CACHE", "1")
     monkeypatch.setenv("NKI_TRACE_CACHE_URL", "/global/shared_nki")
     monkeypatch.setenv("TORCH_NEURONX_HLO_CACHE_DIR", "/global/hlo")
+    monkeypatch.setenv("TORCH_NEURONX_DEBUG_DIR", "/global/debug")
+    monkeypatch.setenv("TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS", "1")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/global/inductor")
 
     src_a = tmp_path / "src_a"
@@ -730,13 +733,18 @@ def test_clean_neuron_env_isolates_nki_and_native_caches_without_clobbering_cc_f
     assert env["NEURON_CC_FLAGS"] == "--model-type=transformer"
     assert "--cache_dir" not in env["NEURON_CC_FLAGS"]
     assert env["NKI_DISABLE_TRACE_CACHE"] == "1"
+    assert "NKI_ENABLE_TRACE_CACHE" not in env
+    assert "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS" not in env
     assert env["TORCH_CACHING_PRECOMPILE"] == "0"
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert env["NKI_TRACE_CACHE_URL"] == str(cache / "nki_trace_cache")
     assert env["NKI_TRACE_CACHE_ROOTS"] == f"{src_a.resolve()}{os.pathsep}{src_b.resolve()}"
+    assert env["NKI_TRACE_CACHE_VERBOSE"] == "1"
+    assert env["NKI_TRACE_CACHE_DEBUG"] == "1"
     assert env["TORCH_NEURONX_HLO_CACHE_DIR"] == str(cache / "hlo")
     assert env["TORCH_NEURONX_NEFF_CACHE_DIR"] == str(cache / "neff")
     assert env["TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR"] == str(cache / "neff_local")
+    assert env["TORCH_NEURONX_DEBUG_DIR"] == str(cache / "debug_dir")
     assert env["TORCHINDUCTOR_CACHE_DIR"] == str(cache / "torchinductor")
     assert env["NEURON_COMPILE_CACHE_URL"] == str(cache / "neuron_compile_cache")
     assert env["TMPDIR"] == str(cache / "tmp")
@@ -744,27 +752,128 @@ def test_clean_neuron_env_isolates_nki_and_native_caches_without_clobbering_cc_f
     assert (cache / "nki_trace_cache").is_dir()
     assert (cache / "hlo").is_dir()
     assert (cache / "neff_local").is_dir()
+    assert (cache / "debug_dir").is_dir()
 
 
 def test_collect_and_verify_distinct_stage_a_artifacts(tmp_path: Path):
+    import tarfile
+
     runner = _load_runner()
     c_old = tmp_path / "old"
     c_fixed = tmp_path / "fixed"
-    (c_old / "neff").mkdir(parents=True)
-    (c_fixed / "neff").mkdir(parents=True)
-    (c_old / "tmp").mkdir(parents=True)
+    for root in (c_old, c_fixed):
+        (root / "neff").mkdir(parents=True)
+        (root / "debug_dir").mkdir(parents=True)
+        (root / "hlo").mkdir(parents=True)
+        (root / "tmp").mkdir(parents=True)
     (c_old / "tmp" / "ignored.neff").write_bytes(b"TMP")
+    (c_old / "tmp" / "ignored.mlir").write_text("ignored")
+    (c_old / "debug_dir" / "graph.mlir").write_text("module @old { func @f() {} }")
+    (c_old / "hlo" / "prog.hlo").write_text("HloModule old")
+    log_old = tmp_path / "old.log"
+    log_old.write_text(
+        "[trn2-cache-env] {'NKI_DISABLE_TRACE_CACHE': '1'}\n"
+        "unrelated stderr line\n"
+        "NKI_TRACE_CACHE hit=False miss=True untracked=none\n"
+    )
 
     # Identical NEFF bytes must be rejected to catch cross-process cache collisions.
     (c_old / "neff" / "g.neff").write_bytes(b"SAME_BINARY")
     (c_fixed / "neff" / "g.neff").write_bytes(b"SAME_BINARY")
-    old_art = runner.collect_compiled_artifacts(c_old)
+    old_art = runner.collect_compiled_artifacts(c_old, log_path=log_old)
     fixed_art = runner.collect_compiled_artifacts(c_fixed)
-    assert len(old_art["files"]) == 1
+    assert len(old_art["files"]) == 3
+    assert set(old_art["ir_files"]) == {"debug_dir/graph.mlir", "hlo/prog.hlo"}
+    assert len(old_art["cache_diagnostics"]) == 2
     with pytest.raises(RuntimeError, match="identical NEFF hashes"):
         runner.verify_distinct_stage_a_artifacts(old_art, fixed_art)
 
-    # Distinct NEFF bytes pass cleanly.
+    # Subset collision (fixed shares old's NEFF plus an extra) must also be rejected.
+    (c_fixed / "neff" / "extra.neff").write_bytes(b"EXTRA_BINARY")
+    fixed_subset = runner.collect_compiled_artifacts(c_fixed)
+    with pytest.raises(RuntimeError, match="identical NEFF hashes"):
+        runner.verify_distinct_stage_a_artifacts(old_art, fixed_subset)
+
+    # IR tarball archives compiler IR/metadata and excludes tmp/ and .neff binaries.
+    ir_tar = tmp_path / "old_ir.tar.gz"
+    archived = runner.archive_compiler_ir(c_old, ir_tar)
+    assert set(archived) == {"debug_dir/graph.mlir", "hlo/prog.hlo"}
+    with tarfile.open(ir_tar, "r:gz") as tf:
+        assert set(tf.getnames()) == {"debug_dir/graph.mlir", "hlo/prog.hlo"}
+
+    # Distinct NEFF bytes pass cleanly and return structured comparison.
     (c_fixed / "neff" / "g.neff").write_bytes(b"DIFFERENT_BINARY")
     fixed_art2 = runner.collect_compiled_artifacts(c_fixed)
-    runner.verify_distinct_stage_a_artifacts(old_art, fixed_art2)
+    cmp_res = runner.verify_distinct_stage_a_artifacts(old_art, fixed_art2)
+    assert cmp_res["shared_neff_sha256"] == []
+    assert len(cmp_res["old_only_neff_sha256"]) == 1
+    assert len(cmp_res["fixed_only_neff_sha256"]) == 2
+
+
+def test_run_boundary_proof_preserves_artifacts_and_ir_on_stage_a_failure(tmp_path: Path, monkeypatch):
+    import json
+    import shutil
+    import tarfile
+
+    runner = _load_runner()
+    out_dir = tmp_path / "out"
+    covex_repo = tmp_path / "covex"
+    nki_old = tmp_path / "nki_old"
+    nki_fixed = tmp_path / "nki_fixed"
+    for repo in (covex_repo, nki_old, nki_fixed):
+        repo.mkdir()
+    created_caches: list[Path] = []
+
+    def _fake_stage(stage_name: str, jobs: list[dict], log_dir: Path, **kwargs):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        if stage_name == "stage0_smoke":
+            return [{"name": jobs[0]["name"], "returncode": 0, "passed": True}]
+        if stage_name == "stageA_control":
+            for idx, job in enumerate(jobs):
+                cache_dir = Path(job["meta"]["cache_dir"])
+                created_caches.append(cache_dir)
+                (cache_dir / "neff").mkdir(parents=True, exist_ok=True)
+                (cache_dir / "debug_dir").mkdir(parents=True, exist_ok=True)
+                (cache_dir / "neff" / "attn.neff").write_bytes(f"NEFF_{idx}".encode())
+                (cache_dir / "debug_dir" / "attn.mlir").write_text(f"module @{job['name']} {{}}")
+                (log_dir / f"{job['name']}.log").write_text(
+                    f"[trn2-cache-env] {{'NKI_DISABLE_TRACE_CACHE': '1'}}\nNKI_TRACE_CACHE miss job={job['name']}\n"
+                )
+            raise RuntimeError("Stage A failed")
+        raise AssertionError(f"Unexpected stage {stage_name}")
+
+    monkeypatch.setattr(runner, "run_boundary_stage", _fake_stage)
+    try:
+        with pytest.raises(RuntimeError, match="Stage A failed"):
+            runner.run_boundary_proof(
+                out_dir=out_dir,
+                covex_py=tmp_path / "python",
+                covex_repo=covex_repo,
+                nki_old=nki_old,
+                nki_fixed=nki_fixed,
+            )
+
+        log_dir = out_dir / "boundary_logs"
+        old_name = "old_726c501_t8192_32k_b8_compare_old"
+        fixed_name = "fixed_t8192_32k_b8"
+        for name in (old_name, fixed_name):
+            art_file = log_dir / f"{name}_artifacts.json"
+            ir_file = log_dir / f"{name}_ir.tar.gz"
+            assert art_file.is_file()
+            assert ir_file.is_file()
+            art = json.loads(art_file.read_text())
+            assert len(art["neff_sha256"]) == 1
+            assert "debug_dir/attn.mlir" in art["ir_files"]
+            assert len(art["cache_diagnostics"]) == 2
+            with tarfile.open(ir_file, "r:gz") as tf:
+                assert "debug_dir/attn.mlir" in tf.getnames()
+
+        cmp_file = log_dir / "stageA_artifact_comparison.json"
+        assert cmp_file.is_file()
+        cmp_data = json.loads(cmp_file.read_text())
+        assert cmp_data["shared_neff_sha256"] == []
+        assert len(cmp_data["old_only_neff_sha256"]) == 1
+        assert len(cmp_data["fixed_only_neff_sha256"]) == 1
+    finally:
+        for cache_dir in created_caches:
+            shutil.rmtree(cache_dir, ignore_errors=True)
