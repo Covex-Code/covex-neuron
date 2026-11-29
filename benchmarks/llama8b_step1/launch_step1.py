@@ -126,6 +126,7 @@ printf '%s\n%s\n%s\n' "$stage/nki_fixed/src/nkilib_src" "$stage/nki_fixed/src" "
 printf '%s\n' "$base_site" > "$covex_site/99_neuron_base.pth"
 
 "$stage/venv-covex/bin/python" -m pip install -q httpx pyarrow prometheus-client huggingface_hub || true
+"$stage/venv-covex/bin/python" -c 'import httpx, pyarrow, prometheus_client, huggingface_hub'
 
 model_dir="$HOME/models/Llama-3.1-8B-Instruct"
 mkdir -p "$model_dir"

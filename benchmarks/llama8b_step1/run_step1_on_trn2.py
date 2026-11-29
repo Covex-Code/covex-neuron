@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -264,22 +265,22 @@ def run_boundary_proof(
     log_dir = out_dir / "boundary_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    cases = [
-        ("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True),
-        ("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False),
-        ("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False),
-        ("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False),
-        ("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False),
-        ("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False),
-        ("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False),
-    ]
-    results = []
-    for name, nki_repo, tile, s_ctx, batch, compare_old in cases:
+    def _run_case(
+        name: str,
+        nki_repo: Path,
+        tile: str,
+        s_ctx: int,
+        batch: int,
+        compare_old: bool,
+        core_idx: int,
+        smoke_only: bool = False,
+    ) -> dict[str, Any]:
         cache = Path(f"/tmp/cache_step1/boundary_{name}")
         extra = {
-            "NEURON_RT_VISIBLE_CORES": "0",
+            "NEURON_RT_VISIBLE_CORES": str(core_idx),
             "NEURON_RT_NUM_CORES": "1",
             "NEURON_LOGICAL_NC_CONFIG": "2",
+            "NEURON_RT_ROOT_COMM_ID": f"127.0.0.1:{61500 + core_idx}",
             "COVEX_NKILIB_FA_TILE_SIZE": tile,
         }
         env = _clean_neuron_env(
@@ -287,27 +288,76 @@ def run_boundary_proof(
             cache_dir=cache,
             extra_env=extra,
         )
-        cmd = [str(covex_py), str(test_script), "--s-ctx", str(s_ctx), "--batch", str(batch)]
-        if compare_old:
-            cmd.append("--compare-old")
+        if smoke_only:
+            cmd = [str(covex_py), str(test_script), "--smoke-inputs-only"]
+        else:
+            cmd = [str(covex_py), str(test_script), "--s-ctx", str(s_ctx), "--batch", str(batch)]
+            if compare_old:
+                cmd.append("--compare-old")
         t0 = time.monotonic()
         proc = subprocess.run(cmd, env=env, cwd="/tmp", capture_output=True, text=True, timeout=600)
         dt = round(time.monotonic() - t0, 2)
-        (log_dir / f"{name}.log").write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr)
-        item = {
+        combined = proc.stdout + "\n--- STDERR ---\n" + proc.stderr
+        log_path = log_dir / f"{name}.log"
+        log_path.write_text(combined)
+        print(f"[boundary] {name} (core={core_idx}): rc={proc.returncode} ({dt}s)", flush=True)
+        return {
             "name": name,
             "tile": int(tile),
             "s_ctx": s_ctx,
             "batch": batch,
             "compare_old": compare_old,
+            "smoke_only": smoke_only,
+            "core": core_idx,
             "returncode": proc.returncode,
             "elapsed_s": dt,
             "passed": proc.returncode == 0,
+            "log_path": str(log_path),
+            "log_tail": "\n".join(combined.splitlines()[-40:]),
         }
-        results.append(item)
-        print(f"[boundary] {name}: rc={proc.returncode} ({dt}s)", flush=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Boundary check {name} failed (rc={proc.returncode}); see {log_dir / (name + '.log')}")
+
+    def _run_stage(stage_name: str, specs: list[tuple[str, Path, str, int, int, bool, int, bool]]) -> list[dict[str, Any]]:
+        if len(specs) == 1:
+            stage_results = [_run_case(*specs[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+                futs = [pool.submit(_run_case, *spec) for spec in specs]
+                stage_results = [f.result() for f in futs]
+        failures = [r for r in stage_results if not r["passed"]]
+        if failures:
+            details = "; ".join(f"{r['name']} rc={r['returncode']} ({r['log_path']})" for r in failures)
+            first_tail = failures[0]["log_tail"]
+            raise RuntimeError(f"Boundary stage {stage_name} failed: {details}\n{first_tail}")
+        for r in stage_results:
+            r.pop("log_tail", None)
+        return stage_results
+
+    results: list[dict[str, Any]] = []
+    # Stage 0: fast H2D/device input-transfer smoke check before parallel compiles.
+    results.extend(_run_stage("stage0_smoke", [("smoke_inputs_only", nki_fixed, "8192", 32768, 8, False, 0, True)]))
+    # Stage A: fail-fast negative control vs baseline 8192 fixed proof in parallel.
+    results.extend(
+        _run_stage(
+            "stageA_control",
+            [
+                ("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
+                ("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
+            ],
+        )
+    )
+    # Stage B: remaining 5 fixed tile/context/batch cases in parallel on cores 2..6.
+    results.extend(
+        _run_stage(
+            "stageB_matrix",
+            [
+                ("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
+                ("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
+                ("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
+                ("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
+                ("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
+            ],
+        )
+    )
     return {"all_passed": True, "cases": results}
 
 
@@ -489,7 +539,7 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
     if set(pids) != set(range(8)):
         raise RuntimeError(f"Expected TP0..TP7 PIDs in {handle.log_path}, found {sorted(pids)}")
 
-    backups = _preserve_neffs(Path(f"/tmp/cache_step1/{handle.name}/neff"), handle.cwd / "saved-neffs")
+    backups = _preserve_neffs(Path(f"/tmp/cache_step1/{handle.name}"), handle.cwd / "saved-neffs")
     if not backups:
         backups = {str(p.name): p for p in prof_root.rglob("*.neff") if p.stat().st_size}
 
@@ -565,6 +615,14 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
     return json.loads(analysis_out.read_text())
 
 
+def client_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a clean client env with Neuron visibility vars stripped and backend autoload disabled."""
+    src = os.environ if base_env is None else base_env
+    env = {k: v for k, v in src.items() if k not in ("NEURON_VISIBLE_DEVICES", "NEURON_RT_VISIBLE_CORES")}
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    return env
+
+
 def run_stock_profile_phase(
     *,
     out_dir: Path,
@@ -573,6 +631,7 @@ def run_stock_profile_phase(
     stock_repo: Path,
     nki_old: Path,
     model_dir: Path,
+    client_py: Path | None = None,
 ) -> dict[str, Any]:
     spec = {
         "name": "stock_profile",
@@ -588,17 +647,18 @@ def run_stock_profile_phase(
         "num_seqs_buckets": [1, 2, 4, 8],
         "profile": True,
     }
+    bench_py = client_py or stock_py
     with _managed_servers([spec]) as servers:
         h = servers["stock_profile"]
-        _preserve_neffs(Path(f"/tmp/cache_step1/{h.name}/neff"), h.cwd / "saved-neffs")
+        _preserve_neffs(Path(f"/tmp/cache_step1/{h.name}"), h.cwd / "saved-neffs")
         _http_post_json(f"{h.url()}/start_profile", None, timeout=60)
-        prof_env = os.environ.copy()
+        prof_env = client_subprocess_env()
         subprocess.run(
             [
                 "taskset",
                 "-c",
                 "24-35",
-                str(stock_py),
+                str(bench_py),
                 "-m",
                 "vllm.entrypoints.cli.main",
                 "bench",
@@ -736,26 +796,87 @@ def _bench_windows(
             "--extra-body",
             '{"skip_special_tokens":false}',
         ]
-        bench_env = {k: v for k, v in os.environ.items() if k not in ("NEURON_VISIBLE_DEVICES", "NEURON_RT_VISIBLE_CORES")}
-        bench_env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+        bench_env = client_subprocess_env()
         subprocess.run(cmd, cwd=str(handle.cwd), env=bench_env, check=True, timeout=600)
         if w != "warm":
             out_files.append(json.loads(dest.read_text()))
 
+    return summarize_bench_windows(out_files, concurrency)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Compute linear-interpolated percentile over a non-empty list of floats."""
+    if not values:
+        raise ValueError("Cannot compute percentile of empty sequence")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return ordered[lo]
+    frac = rank - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def summarize_bench_windows(out_files: list[dict[str, Any]], concurrency: int) -> dict[str, Any]:
+    """Summarize timed vllm bench serve JSON outputs without assuming nonexistent p90_* keys."""
+    if not out_files:
+        raise ValueError("out_files must be non-empty")
     throughputs = [float(x["output_throughput"]) for x in out_files]
-    p90_ttft = statistics.median(float(x["p90_ttft_ms"]) for x in out_files)
-    p90_tpot = statistics.median(float(x["p90_tpot_ms"]) for x in out_files)
-    p50_ttft = statistics.median(float(x["median_ttft_ms"]) for x in out_files)
-    p50_tpot = statistics.median(float(x["median_tpot_ms"]) for x in out_files)
-    return {
+
+    raw_ttfts_ms = [float(v) * 1000.0 for x in out_files for v in (x.get("ttfts") or [])]
+    if raw_ttfts_ms:
+        p50_ttft = _percentile(raw_ttfts_ms, 50)
+        p90_ttft = _percentile(raw_ttfts_ms, 90)
+        p99_ttft = _percentile(raw_ttfts_ms, 99)
+    else:
+        p50_ttft = statistics.median(float(x["median_ttft_ms"]) for x in out_files)
+        p90_ttft = statistics.median(
+            float(x.get("p90_ttft_ms", x.get("p99_ttft_ms", x["median_ttft_ms"]))) for x in out_files
+        )
+        p99_ttft = statistics.median(float(x.get("p99_ttft_ms", x["median_ttft_ms"])) for x in out_files)
+
+    raw_tpots_ms = [
+        (sum(float(t) for t in req_itls) / len(req_itls)) * 1000.0
+        for x in out_files
+        for req_itls in (x.get("itls") or [])
+        if req_itls
+    ]
+    if raw_tpots_ms:
+        p50_tpot = _percentile(raw_tpots_ms, 50)
+        p90_tpot = _percentile(raw_tpots_ms, 90)
+        p99_tpot = _percentile(raw_tpots_ms, 99)
+    else:
+        p50_tpot = statistics.median(float(x["median_tpot_ms"]) for x in out_files)
+        p90_tpot = statistics.median(
+            float(x.get("p90_tpot_ms", x.get("p99_tpot_ms", x["median_tpot_ms"]))) for x in out_files
+        )
+        p99_tpot = statistics.median(float(x.get("p99_tpot_ms", x["median_tpot_ms"])) for x in out_files)
+
+    raw_itls_ms = [float(t) * 1000.0 for x in out_files for req_itls in (x.get("itls") or []) for t in req_itls]
+    if raw_itls_ms:
+        median_itl: float | None = _percentile(raw_itls_ms, 50)
+    elif all("median_itl_ms" in x for x in out_files):
+        median_itl = statistics.median(float(x["median_itl_ms"]) for x in out_files)
+    else:
+        median_itl = None
+
+    summary: dict[str, Any] = {
         "concurrency": concurrency,
         "window_output_tok_s": throughputs,
         "median_output_tok_s": round(statistics.median(throughputs), 2),
         "p50_ttft_ms": round(p50_ttft, 2),
         "p90_ttft_ms": round(p90_ttft, 2),
+        "p99_ttft_ms": round(p99_ttft, 2),
         "p50_tpot_ms": round(p50_tpot, 2),
         "p90_tpot_ms": round(p90_tpot, 2),
+        "p99_tpot_ms": round(p99_tpot, 2),
     }
+    if median_itl is not None:
+        summary["median_itl_ms"] = round(median_itl, 2)
+    return summary
 
 
 def _load_eval_module(step1_dir: Path):
@@ -798,6 +919,65 @@ def _arm_spec(
         "extra_env": extra_env,
         "profile": False,
     }
+
+
+def build_wave2_specs(
+    *,
+    stock_py: Path,
+    stock_repo: Path,
+    nki_old: Path,
+    covex_py: Path,
+    covex_repo: Path,
+    nki_fixed: Path,
+    model_dir: Path,
+    out_dir: Path,
+) -> list[dict[str, Any]]:
+    """Build Wave 2 c32 server specs with increased GMU KV budget cap (0.5) for 32x16K context."""
+    kv_cap_env = {"VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION": "0.5"}
+    return [
+        _arm_spec(
+            name="stock-c32",
+            py_bin=stock_py,
+            vllm_repo=stock_repo,
+            nki_repo=nki_old,
+            model_dir=model_dir,
+            out_dir=out_dir,
+            port=8020,
+            cores="0-7",
+            cpus="0-23",
+            max_num_seqs=32,
+            num_seqs_buckets=[1, 2, 4, 8, 16, 32],
+            extra_env=dict(kv_cap_env),
+        ),
+        _arm_spec(
+            name="dynfa-t2048-c32",
+            py_bin=covex_py,
+            vllm_repo=covex_repo,
+            nki_repo=nki_fixed,
+            model_dir=model_dir,
+            out_dir=out_dir,
+            port=8021,
+            cores="8-15",
+            cpus="24-47",
+            max_num_seqs=32,
+            num_seqs_buckets=[1, 2, 4, 8, 16, 32],
+            extra_env={**kv_cap_env, "COVEX_DECODE_DYNAMIC_FA": "1", "COVEX_NKILIB_FA_TILE_SIZE": "2048"},
+        ),
+        _arm_spec(
+            name="dynfa-t4096-c32",
+            py_bin=covex_py,
+            vllm_repo=covex_repo,
+            nki_repo=nki_fixed,
+            model_dir=model_dir,
+            out_dir=out_dir,
+            port=8022,
+            cores="16-23",
+            cpus="48-71",
+            max_num_seqs=32,
+            num_seqs_buckets=[1, 2, 4, 8, 16, 32],
+            extra_env={**kv_cap_env, "COVEX_DECODE_DYNAMIC_FA": "1", "COVEX_NKILIB_FA_TILE_SIZE": "4096"},
+        ),
+    ]
 
 
 def main() -> int:
@@ -846,6 +1026,7 @@ def main() -> int:
         stock_repo=args.stock_repo,
         nki_old=args.nki_old,
         model_dir=args.model_dir,
+        client_py=args.covex_py,
     )
     if not profile.get("graphs"):
         raise RuntimeError("Stock profile produced no NEFF graphs")
@@ -895,16 +1076,26 @@ def main() -> int:
     )
 
     wave1_results: dict[str, Any] = {}
-    with _managed_servers([stock_c8_spec]) as s_map:
-        stock_h = s_map["stock-c8"]
-        with _managed_servers([flagsoff_spec]) as f_map:
+    stock_h = _start_server(**stock_c8_spec)
+    flagsoff_h: ServerHandle | None = None
+    try:
+        try:
+            flagsoff_h = _start_server(**flagsoff_spec)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                s_fut = pool.submit(_wait_ready, stock_h, 1800)
+                f_fut = pool.submit(_wait_ready, flagsoff_h, 1800)
+                s_fut.result()
+                f_fut.result()
             fo_report = _check_live_tier1_parity(
-                eval_mod, stock_h, f_map["covex-flagsoff-c8"], out_dir / "flags_off_parity.json"
+                eval_mod, stock_h, flagsoff_h, out_dir / "flags_off_parity.json"
             )
             phase1a["flags_off_parity"] = fo_report
             if fo_report["boundary_16"]["verdict"] != "TIER1_EXACT_PASS":
                 _write_json(out_dir / "phase1a_gate.json", phase1a)
                 raise RuntimeError(f"Flags-off parity failed: {fo_report}")
+        finally:
+            if flagsoff_h is not None:
+                flagsoff_h.stop()
         phase1a["gate_passed"] = True
         _write_json(out_dir / "phase1a_gate.json", phase1a)
         print("[phase1a] ALL GATES PASSED — entering Phase 1B Wave 1", flush=True)
@@ -983,6 +1174,8 @@ def main() -> int:
                     for name, f in futs.items():
                         bench_w1[name][f"c{conc}"] = f.result()
             wave1_results = {"parity": parity_w1, "throughput": bench_w1}
+    finally:
+        stock_h.stop()
 
     # Phase 1B Wave 2 (`--max-num-seqs 32`, skip cleanly if < 12 min remain before soft deadline)
     remaining_s = args.soft_deadline_uptime_s - _uptime_seconds()
@@ -991,49 +1184,16 @@ def main() -> int:
         wave2_results = {"skipped": True, "reason": f"Only {remaining_s:.1f}s remaining before soft deadline"}
         print(f"[phase1b] Skipping Wave 2 cleanly ({remaining_s:.1f}s remaining)", flush=True)
     else:
-        wave2_specs = [
-            _arm_spec(
-                name="stock-c32",
-                py_bin=args.stock_py,
-                vllm_repo=args.stock_repo,
-                nki_repo=args.nki_old,
-                model_dir=args.model_dir,
-                out_dir=out_dir,
-                port=8020,
-                cores="0-7",
-                cpus="0-23",
-                max_num_seqs=32,
-                num_seqs_buckets=[1, 2, 4, 8, 16, 32],
-            ),
-            _arm_spec(
-                name="dynfa-t2048-c32",
-                py_bin=args.covex_py,
-                vllm_repo=args.covex_repo,
-                nki_repo=args.nki_fixed,
-                model_dir=args.model_dir,
-                out_dir=out_dir,
-                port=8021,
-                cores="8-15",
-                cpus="24-47",
-                max_num_seqs=32,
-                num_seqs_buckets=[1, 2, 4, 8, 16, 32],
-                extra_env={"COVEX_DECODE_DYNAMIC_FA": "1", "COVEX_NKILIB_FA_TILE_SIZE": "2048"},
-            ),
-            _arm_spec(
-                name="dynfa-t4096-c32",
-                py_bin=args.covex_py,
-                vllm_repo=args.covex_repo,
-                nki_repo=args.nki_fixed,
-                model_dir=args.model_dir,
-                out_dir=out_dir,
-                port=8022,
-                cores="16-23",
-                cpus="48-71",
-                max_num_seqs=32,
-                num_seqs_buckets=[1, 2, 4, 8, 16, 32],
-                extra_env={"COVEX_DECODE_DYNAMIC_FA": "1", "COVEX_NKILIB_FA_TILE_SIZE": "4096"},
-            ),
-        ]
+        wave2_specs = build_wave2_specs(
+            stock_py=args.stock_py,
+            stock_repo=args.stock_repo,
+            nki_old=args.nki_old,
+            covex_py=args.covex_py,
+            covex_repo=args.covex_repo,
+            nki_fixed=args.nki_fixed,
+            model_dir=args.model_dir,
+            out_dir=out_dir,
+        )
         w2_client_cpus = {"stock-c32": "96-107", "dynfa-t2048-c32": "108-119", "dynfa-t4096-c32": "120-131"}
         with _managed_servers(wave2_specs) as w2_map:
             stock32 = w2_map["stock-c32"]

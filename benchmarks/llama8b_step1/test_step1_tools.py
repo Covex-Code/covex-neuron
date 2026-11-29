@@ -212,3 +212,98 @@ def test_analyze_profile_synthetic_multi_neff(tmp_path: Path):
     assert by_name["prefill.neff"]["median_duration_ms"] == 100.0
     assert by_name["decode.neff"]["executions"] == 2
     assert by_name["decode.neff"]["median_duration_ms"] == 8.0
+
+
+def _load_runner():
+    import sys
+
+    name = "run_step1_on_trn2"
+    path = STEP1_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_summarize_bench_windows_handles_real_vllm_schema_without_p90_keys():
+    runner = _load_runner()
+    # Real `vllm bench serve` output schema has median_*/p99_* and raw ttfts/itls, but NO p90_* keys.
+    windows = [
+        {
+            "output_throughput": 120.0,
+            "ttfts": [0.10, 0.20, 0.30, 0.40],
+            "itls": [[0.010, 0.010], [0.020, 0.020], [0.030, 0.030], [0.040, 0.040]],
+            "median_ttft_ms": 250.0,
+            "p99_ttft_ms": 397.0,
+            "median_tpot_ms": 25.0,
+            "p99_tpot_ms": 39.7,
+            "median_itl_ms": 20.0,
+        },
+        {
+            "output_throughput": 140.0,
+            "ttfts": [0.50, 0.60, 0.70, 0.80, 0.90, 1.00],
+            "itls": [
+                [0.050, 0.050],
+                [0.060, 0.060],
+                [0.070, 0.070],
+                [0.080, 0.080],
+                [0.090, 0.090],
+                [0.100, 0.100],
+            ],
+            "median_ttft_ms": 750.0,
+            "p99_ttft_ms": 995.0,
+            "median_tpot_ms": 75.0,
+            "p99_tpot_ms": 99.5,
+            "median_itl_ms": 75.0,
+        },
+    ]
+    summary = runner.summarize_bench_windows(windows, concurrency=8)
+    assert summary["concurrency"] == 8
+    assert summary["median_output_tok_s"] == 130.0
+    assert summary["p50_ttft_ms"] == 550.0
+    assert summary["p90_ttft_ms"] == 910.0
+    assert summary["p99_ttft_ms"] == 991.0
+    assert summary["p50_tpot_ms"] == 55.0
+    assert summary["p90_tpot_ms"] == 91.0
+    assert summary["p99_tpot_ms"] == 99.1
+    assert summary["median_itl_ms"] == 55.0
+
+
+def test_run_step1_guards_c32_kv_cap_and_profile_env(tmp_path: Path):
+    runner = _load_runner()
+    specs = runner.build_wave2_specs(
+        stock_py=tmp_path / "stock_py",
+        stock_repo=tmp_path / "stock_repo",
+        nki_old=tmp_path / "nki_old",
+        covex_py=tmp_path / "covex_py",
+        covex_repo=tmp_path / "covex_repo",
+        nki_fixed=tmp_path / "nki_fixed",
+        model_dir=tmp_path / "model",
+        out_dir=tmp_path / "out",
+    )
+    assert [s["name"] for s in specs] == ["stock-c32", "dynfa-t2048-c32", "dynfa-t4096-c32"]
+    for spec in specs:
+        assert spec["extra_env"]["VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION"] == "0.5"
+
+    clean_env = runner.client_subprocess_env(
+        {
+            "PATH": "/usr/bin",
+            "NEURON_VISIBLE_DEVICES": "0,1",
+            "NEURON_RT_VISIBLE_CORES": "0-7",
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "1",
+        }
+    )
+    assert "NEURON_VISIBLE_DEVICES" not in clean_env
+    assert "NEURON_RT_VISIBLE_CORES" not in clean_env
+    assert clean_env["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+    assert clean_env["PATH"] == "/usr/bin"
+
+    cache_root = tmp_path / "cache_root"
+    (cache_root / "nested").mkdir(parents=True)
+    neff = cache_root / "nested" / "model.neff"
+    neff.write_bytes(b"NEFF")
+    saved = runner._preserve_neffs(cache_root, tmp_path / "saved")
+    assert list(saved.keys()) == ["nested/model.neff"]
+    assert saved["nested/model.neff"].read_bytes() == b"NEFF"
