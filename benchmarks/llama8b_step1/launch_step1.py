@@ -28,6 +28,7 @@ SOFT_DEADLINE_SECONDS = 2940  # 49 minutes soft stop so Wave 2/upload finishes c
 
 UPSTREAM_COMMIT = "e16d424681c7ac6afa2d834b2255cbb12309ecaa"
 NKI_OLD_COMMIT = "726c50120dbf03eed3202e541501d851b2ebd156"
+NKI_OLD_RESIZE_COMMIT = "1a26d689cb071f5b15355db7dbbcfd69e296e8a6"
 COVEX_BRANCH = "feat/llama8b-dynamic-fa"
 NKI_BRANCH = "fix/attention-tkg-dynamic-fa"
 MODEL_REPO = "unsloth/Llama-3.1-8B-Instruct"
@@ -91,6 +92,7 @@ trap 'exit 143' TERM INT
 sudo -iu ubuntu env OUT_DIR="$out" INPUT_S3=@@SOURCE_S3_KEY@@ SHA_EXPECTED=@@SOURCE_SHA@@ \
   COVEX_HEAD=@@COVEX_HEAD@@ NKI_FIXED_HEAD=@@NKI_FIXED_HEAD@@ \
   UPSTREAM_HEAD=@@UPSTREAM_HEAD@@ NKI_OLD_HEAD=@@NKI_OLD_HEAD@@ \
+  NKI_OLD_RESIZE_HEAD=@@NKI_OLD_RESIZE_HEAD@@ \
   MODEL_REPO=@@MODEL_REPO@@ MODEL_REV=@@MODEL_REV@@ \
   SOFT_DEADLINE=@@SOFT_DEADLINE@@ bash <<'BOOT'
 set -euo pipefail
@@ -106,10 +108,12 @@ tar xzf sources.tgz
 git clone -q -b upstream covex.bundle stock
 git clone -q -b candidate covex.bundle covex
 git clone -q -b nki_old nkilib.bundle nki_old
+git clone -q -b nki_old_resize nkilib.bundle nki_old_resize
 git clone -q -b nki_fixed nkilib.bundle nki_fixed
 test "$(git -C stock rev-parse HEAD)" = "$UPSTREAM_HEAD"
 test "$(git -C covex rev-parse HEAD)" = "$COVEX_HEAD"
 test "$(git -C nki_old rev-parse HEAD)" = "$NKI_OLD_HEAD"
+test "$(git -C nki_old_resize rev-parse HEAD)" = "$NKI_OLD_RESIZE_HEAD"
 test "$(git -C nki_fixed rev-parse HEAD)" = "$NKI_FIXED_HEAD"
 
 base=/opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0
@@ -148,6 +152,7 @@ export PATH="$base/bin:$PATH"
   --stock-repo "$stage/stock" \
   --covex-repo "$stage/covex" \
   --nki-old "$stage/nki_old" \
+  --nki-old-resize "$stage/nki_old_resize" \
   --nki-fixed "$stage/nki_fixed" \
   --model-dir "$model_dir" \
   --manifest "$stage/step1/manifest.json" \
@@ -204,7 +209,12 @@ def stage_bundle(
     nki_head = _git(nki_repo, "rev-parse", "HEAD")
     upstream_head = _git(covex_repo, "rev-parse", UPSTREAM_COMMIT)
     nki_old_head = _git(nki_repo, "rev-parse", NKI_OLD_COMMIT)
-    if upstream_head != UPSTREAM_COMMIT or nki_old_head != NKI_OLD_COMMIT:
+    nki_old_resize_head = _git(nki_repo, "rev-parse", NKI_OLD_RESIZE_COMMIT)
+    if (
+        upstream_head != UPSTREAM_COMMIT
+        or nki_old_head != NKI_OLD_COMMIT
+        or nki_old_resize_head != NKI_OLD_RESIZE_COMMIT
+    ):
         raise RuntimeError("Pinned baseline commits missing from local repos")
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -217,6 +227,7 @@ def stage_bundle(
         "covex_commit": covex_head,
         "covex_branch": COVEX_BRANCH,
         "nki_old_commit": NKI_OLD_COMMIT,
+        "nki_old_resize_commit": NKI_OLD_RESIZE_COMMIT,
         "nki_fixed_commit": nki_head,
         "nki_branch": NKI_BRANCH,
         "model_repo": MODEL_REPO,
@@ -230,7 +241,11 @@ def stage_bundle(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
         _create_bundle(covex_repo, tmp_p / "covex.bundle", {"upstream": UPSTREAM_COMMIT, "candidate": covex_head})
-        _create_bundle(nki_repo, tmp_p / "nkilib.bundle", {"nki_old": NKI_OLD_COMMIT, "nki_fixed": nki_head})
+        _create_bundle(
+            nki_repo,
+            tmp_p / "nkilib.bundle",
+            {"nki_old": NKI_OLD_COMMIT, "nki_old_resize": NKI_OLD_RESIZE_COMMIT, "nki_fixed": nki_head},
+        )
         manifest_path = tmp_p / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -268,6 +283,7 @@ def stage_bundle(
         "NKI_FIXED_HEAD": shlex.quote(nki_head),
         "UPSTREAM_HEAD": shlex.quote(UPSTREAM_COMMIT),
         "NKI_OLD_HEAD": shlex.quote(NKI_OLD_COMMIT),
+        "NKI_OLD_RESIZE_HEAD": shlex.quote(NKI_OLD_RESIZE_COMMIT),
         "MODEL_REPO": shlex.quote(MODEL_REPO),
         "MODEL_REV": shlex.quote(MODEL_REV),
     }

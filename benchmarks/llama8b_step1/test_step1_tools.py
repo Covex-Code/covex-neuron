@@ -877,3 +877,70 @@ def test_run_boundary_proof_preserves_artifacts_and_ir_on_stage_a_failure(tmp_pa
     finally:
         for cache_dir in created_caches:
             shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def test_run_boundary_proof_schedules_resize_control_and_32k_b32_matrix(tmp_path: Path, monkeypatch):
+    import json
+    import shutil
+
+    runner = _load_runner()
+    out_dir = tmp_path / "out"
+    covex_repo = tmp_path / "covex"
+    nki_old = tmp_path / "nki_old"
+    nki_old_resize = tmp_path / "nki_old_resize"
+    nki_fixed = tmp_path / "nki_fixed"
+    for repo in (covex_repo, nki_old, nki_old_resize, nki_fixed):
+        repo.mkdir()
+    created_caches: list[Path] = []
+    stages_seen: dict[str, list[dict]] = {}
+
+    def _fake_stage(stage_name: str, jobs: list[dict], log_dir: Path, **kwargs):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stages_seen[stage_name] = jobs
+        res = []
+        for idx, job in enumerate(jobs):
+            cache_dir = Path(job["meta"]["cache_dir"])
+            created_caches.append(cache_dir)
+            (cache_dir / "neff").mkdir(parents=True, exist_ok=True)
+            (cache_dir / "neff" / "attn.neff").write_bytes(f"{stage_name}_{idx}_{job['name']}".encode())
+            res.append({"name": job["name"], **job["meta"], "returncode": 0, "passed": True})
+        return res
+
+    monkeypatch.setattr(runner, "run_boundary_stage", _fake_stage)
+    try:
+        out = runner.run_boundary_proof(
+            out_dir=out_dir,
+            covex_py=tmp_path / "python",
+            covex_repo=covex_repo,
+            nki_old=nki_old,
+            nki_fixed=nki_fixed,
+            nki_old_resize=nki_old_resize,
+        )
+        assert out["all_passed"] is True
+        stage_a_jobs = {j["name"]: j for j in stages_seen["stageA_control"]}
+        assert set(stage_a_jobs) == {
+            "old_726c501_t8192_32k_b8_compare_old",
+            "fixed_t8192_32k_b8",
+            "old_1a26d68_t2048_16k_b8_compare_old_resize",
+            "fixed_t2048_16k_b8",
+        }
+        assert "--compare-old" in stage_a_jobs["old_726c501_t8192_32k_b8_compare_old"]["cmd"]
+        assert "--compare-old-resize" in stage_a_jobs["old_1a26d68_t2048_16k_b8_compare_old_resize"]["cmd"]
+
+        stage_b_jobs = {j["name"]: j for j in stages_seen["stageB_matrix"]}
+        assert set(stage_b_jobs) == {
+            "fixed_t2048_16k_b32",
+            "fixed_t2048_32k_b8",
+            "fixed_t2048_32k_b32",
+            "fixed_t4096_16k_b8",
+            "fixed_t4096_16k_b32",
+            "fixed_t4096_32k_b32",
+        }
+        cmp_data = json.loads((out_dir / "boundary_logs" / "stageA_artifact_comparison.json").read_text())
+        assert cmp_data["shared_neff_sha256"] == []
+        assert cmp_data["resize_control"]["shared_neff_sha256"] == []
+        assert len(cmp_data["resize_control"]["old_only_neff_sha256"]) == 1
+        assert len(cmp_data["resize_control"]["fixed_only_neff_sha256"]) == 1
+    finally:
+        for cache_dir in created_caches:
+            shutil.rmtree(cache_dir, ignore_errors=True)

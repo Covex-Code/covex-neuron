@@ -26,6 +26,7 @@ import urllib.request
 
 EXPECTED_STOCK_COMMIT = "e16d424681c7ac6afa2d834b2255cbb12309ecaa"
 EXPECTED_NKI_OLD_COMMIT = "726c50120dbf03eed3202e541501d851b2ebd156"
+EXPECTED_NKI_OLD_RESIZE_COMMIT = "1a26d689cb071f5b15355db7dbbcfd69e296e8a6"
 EXPECTED_MODEL_REPO = "unsloth/Llama-3.1-8B-Instruct"
 EXPECTED_MODEL_REV = "4699cc75b550f9c6f3173fb80f4703b62d946aa5"
 
@@ -319,17 +320,23 @@ def verify_provenance(
     nki_old: Path,
     nki_fixed: Path,
     manifest_path: Path | None,
+    nki_old_resize: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify commits, file hashes, vllm_neuron/nkilib import paths, and the add-1 kernel fix."""
+    """Verify commits, file hashes, vllm_neuron/nkilib import paths, and kernel fixes."""
     stock_head = _git_head(stock_repo)
     covex_head = _git_head(covex_repo)
     nki_old_head = _git_head(nki_old)
+    nki_old_resize_head = _git_head(nki_old_resize) if nki_old_resize is not None else None
     nki_fixed_head = _git_head(nki_fixed)
 
     if stock_head != EXPECTED_STOCK_COMMIT:
         raise RuntimeError(f"Expected stock vllm-neuron {EXPECTED_STOCK_COMMIT}, got {stock_head}")
     if nki_old_head != EXPECTED_NKI_OLD_COMMIT:
         raise RuntimeError(f"Expected old nki-library {EXPECTED_NKI_OLD_COMMIT}, got {nki_old_head}")
+    if nki_old_resize_head is not None and nki_old_resize_head != EXPECTED_NKI_OLD_RESIZE_COMMIT:
+        raise RuntimeError(
+            f"Expected old-resize nki-library {EXPECTED_NKI_OLD_RESIZE_COMMIT}, got {nki_old_resize_head}"
+        )
 
     step1_hashes = {
         p.name: _sha256(p)
@@ -348,6 +355,14 @@ def verify_provenance(
             raise RuntimeError(f"covex-repo HEAD {covex_head} != manifest {manifest['covex_commit']}")
         if manifest.get("nki_fixed_commit") and manifest["nki_fixed_commit"] != nki_fixed_head:
             raise RuntimeError(f"nki-fixed HEAD {nki_fixed_head} != manifest {manifest['nki_fixed_commit']}")
+        if (
+            nki_old_resize_head is not None
+            and manifest.get("nki_old_resize_commit")
+            and manifest["nki_old_resize_commit"] != nki_old_resize_head
+        ):
+            raise RuntimeError(
+                f"nki-old-resize HEAD {nki_old_resize_head} != manifest {manifest['nki_old_resize_commit']}"
+            )
 
     def _probe_arm(
         label: str,
@@ -355,6 +370,7 @@ def verify_provenance(
         vllm_repo: Path,
         nki_repo: Path,
         expect_add1: bool,
+        expect_resize_fix: bool | None = None,
         fa_tile_env: str | None = None,
     ) -> dict[str, Any]:
         env = _clean_neuron_env(
@@ -373,12 +389,16 @@ def verify_provenance(
             "idx = src.find('if atp.interleaved_fa_tiles:'); "
             "snip = src[idx:idx+450] if idx != -1 else ''; "
             "has_add1 = ('op0=nl.add, operand0=1' in snip and 'op0=nl.right_shift, operand0=1' in snip); "
+            "ridx = src.find('orig_blk_start = fold_start * TC.p_max // resize_factor'); "
+            "rsnip = src[ridx:ridx+1800] if ridx != -1 else ''; "
+            "has_resize_fix = ('dynamic_orig_blk_offset' in rsnip and 'indirect_dim=1' in rsnip); "
             "print(json.dumps({"
             "'vllm_neuron': str(pathlib.Path(vllm_neuron.__file__).resolve()), "
             "'nkilib': str(pathlib.Path(nkilib.__file__).resolve()), "
             "'attention_tkg': str(pathlib.Path(attention_tkg.__file__).resolve()), "
             "'fa_tile_size': int(attention_tkg_utils._FA_TILE_SIZE), "
-            "'has_add1': bool(has_add1)"
+            "'has_add1': bool(has_add1), "
+            "'has_dynamic_resize_fix': bool(has_resize_fix)"
             "}))"
         )
         proc = subprocess.run(
@@ -396,27 +416,50 @@ def verify_provenance(
             raise RuntimeError(f"{label}: wrong nkilib import {info['nkilib']} vs {nki_repo}")
         if info["has_add1"] is not expect_add1:
             raise RuntimeError(f"{label}: expected has_add1={expect_add1}, got {info['has_add1']}")
+        if expect_resize_fix is not None and info["has_dynamic_resize_fix"] is not expect_resize_fix:
+            raise RuntimeError(
+                f"{label}: expected has_dynamic_resize_fix={expect_resize_fix}, got {info['has_dynamic_resize_fix']}"
+            )
         if fa_tile_env is not None and info["fa_tile_size"] != int(fa_tile_env):
             raise RuntimeError(f"{label}: expected _FA_TILE_SIZE={fa_tile_env}, got {info['fa_tile_size']}")
         return info
+
+    arms: dict[str, Any] = {
+        "stock": _probe_arm("stock", stock_py, stock_repo, nki_old, expect_add1=False, expect_resize_fix=False),
+        "covex_fixed_2048": _probe_arm(
+            "covex_fixed_2048",
+            covex_py,
+            covex_repo,
+            nki_fixed,
+            expect_add1=True,
+            expect_resize_fix=True,
+            fa_tile_env="2048",
+        ),
+        "covex_vs_nki_old_check": _probe_arm(
+            "covex_vs_nki_old_check", covex_py, covex_repo, nki_old, expect_add1=False, expect_resize_fix=False
+        ),
+    }
+    if nki_old_resize is not None:
+        arms["nki_old_resize_check"] = _probe_arm(
+            "nki_old_resize_check",
+            covex_py,
+            covex_repo,
+            nki_old_resize,
+            expect_add1=True,
+            expect_resize_fix=False,
+            fa_tile_env="2048",
+        )
 
     prov = {
         "commits": {
             "stock_vllm_neuron": stock_head,
             "covex_neuron": covex_head,
             "nki_old": nki_old_head,
+            "nki_old_resize": nki_old_resize_head,
             "nki_fixed": nki_fixed_head,
         },
         "step1_file_sha256": step1_hashes,
-        "arms": {
-            "stock": _probe_arm("stock", stock_py, stock_repo, nki_old, expect_add1=False),
-            "covex_fixed_2048": _probe_arm(
-                "covex_fixed_2048", covex_py, covex_repo, nki_fixed, expect_add1=True, fa_tile_env="2048"
-            ),
-            "covex_vs_nki_old_check": _probe_arm(
-                "covex_vs_nki_old_check", covex_py, covex_repo, nki_old, expect_add1=False
-            ),
-        },
+        "arms": arms,
     }
     _write_json(out_dir / "provenance.json", prov)
     print(f"[provenance] verified commits stock={stock_head[:7]} covex={covex_head[:7]} "
@@ -601,8 +644,9 @@ def run_boundary_proof(
     covex_repo: Path,
     nki_old: Path,
     nki_fixed: Path,
+    nki_old_resize: Path | None = None,
 ) -> dict[str, Any]:
-    """Run on-device Trn2 boundary proof: fail on old 726c501 (--compare-old) and pass on fixed."""
+    """Run on-device Trn2 boundary proof: fail on old 726c501 / 1a26d68 and pass on fixed."""
     test_script = nki_fixed / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
     log_dir = out_dir / "boundary_logs"
 
@@ -615,6 +659,7 @@ def run_boundary_proof(
         compare_old: bool,
         core_idx: int,
         smoke_only: bool = False,
+        compare_old_resize: bool = False,
     ) -> dict[str, Any]:
         cache = Path(f"/tmp/cache_step1/boundary_{name}")
         extra = {
@@ -639,6 +684,8 @@ def run_boundary_proof(
             cmd = [str(covex_py), str(test_script), "--s-ctx", str(s_ctx), "--batch", str(batch)]
             if compare_old:
                 cmd.append("--compare-old")
+            elif compare_old_resize:
+                cmd.append("--compare-old-resize")
         return {
             "name": name,
             "cmd": cmd,
@@ -649,6 +696,7 @@ def run_boundary_proof(
                 "s_ctx": s_ctx,
                 "batch": batch,
                 "compare_old": compare_old,
+                "compare_old_resize": compare_old_resize,
                 "smoke_only": smoke_only,
                 "core": core_idx,
                 "cache_dir": str(cache),
@@ -691,11 +739,28 @@ def run_boundary_proof(
             log_dir,
         )
     )
-    # Stage A: fail-fast negative control vs baseline 8192 fixed proof in parallel.
+    # Stage A: fail-fast negative controls vs fixed proofs in parallel.
     stage_a_jobs = [
         _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
         _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
     ]
+    if nki_old_resize is not None:
+        stage_a_jobs.extend(
+            [
+                _make_job(
+                    "old_1a26d68_t2048_16k_b8_compare_old_resize",
+                    nki_old_resize,
+                    "2048",
+                    16384,
+                    8,
+                    False,
+                    2,
+                    False,
+                    compare_old_resize=True,
+                ),
+                _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 3, False),
+            ]
+        )
     stage_a_res: list[dict[str, Any]] | None = None
     stage_a_arts: dict[str, dict[str, Any]] = {}
     try:
@@ -706,25 +771,42 @@ def run_boundary_proof(
         fixed_art = stage_a_arts.get("fixed_t8192_32k_b8")
         if old_art is not None and fixed_art is not None:
             try:
-                _write_json(
-                    log_dir / "stageA_artifact_comparison.json",
-                    _compare_stage_a_artifacts(old_art, fixed_art),
-                )
+                comp = _compare_stage_a_artifacts(old_art, fixed_art)
+                old_resize_art = stage_a_arts.get("old_1a26d68_t2048_16k_b8_compare_old_resize")
+                fixed_resize_art = stage_a_arts.get("fixed_t2048_16k_b8")
+                if old_resize_art is not None and fixed_resize_art is not None:
+                    comp["resize_control"] = _compare_stage_a_artifacts(old_resize_art, fixed_resize_art)
+                _write_json(log_dir / "stageA_artifact_comparison.json", comp)
             except Exception as exc:
                 print(f"[boundary] warning: failed writing stageA comparison: {exc}", flush=True)
     verify_distinct_stage_a_artifacts(
         stage_a_arts["old_726c501_t8192_32k_b8_compare_old"],
         stage_a_arts["fixed_t8192_32k_b8"],
     )
+    if nki_old_resize is not None:
+        verify_distinct_stage_a_artifacts(
+            stage_a_arts["old_1a26d68_t2048_16k_b8_compare_old_resize"],
+            stage_a_arts["fixed_t2048_16k_b8"],
+        )
     assert stage_a_res is not None
     results.extend(stage_a_res)
-    # Stage B: remaining 5 fixed tile/context/batch cases in parallel on cores 2..6.
+    # Stage B: remaining fixed tile/context/batch matrix (B8 & B32 across 16K and 32K) in parallel.
+    stage_b_specs: list[tuple[str, str, int, int]] = []
+    if nki_old_resize is None:
+        stage_b_specs.append(("fixed_t2048_16k_b8", "2048", 16384, 8))
+    stage_b_specs.extend(
+        [
+            ("fixed_t2048_16k_b32", "2048", 16384, 32),
+            ("fixed_t2048_32k_b8", "2048", 32768, 8),
+            ("fixed_t2048_32k_b32", "2048", 32768, 32),
+            ("fixed_t4096_16k_b8", "4096", 16384, 8),
+            ("fixed_t4096_16k_b32", "4096", 16384, 32),
+            ("fixed_t4096_32k_b32", "4096", 32768, 32),
+        ]
+    )
     stage_b_jobs = [
-        _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
-        _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
-        _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
-        _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
-        _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
+        _make_job(name, nki_fixed, tile, s_ctx, batch, False, idx, False)
+        for idx, (name, tile, s_ctx, batch) in enumerate(stage_b_specs)
     ]
     stage_b_res: list[dict[str, Any]] | None = None
     try:
@@ -1821,6 +1903,7 @@ def main() -> int:
     parser.add_argument("--stock-repo", type=Path, required=True)
     parser.add_argument("--covex-repo", type=Path, required=True)
     parser.add_argument("--nki-old", type=Path, required=True)
+    parser.add_argument("--nki-old-resize", type=Path, default=None)
     parser.add_argument("--nki-fixed", type=Path, required=True)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
@@ -1841,6 +1924,7 @@ def main() -> int:
         nki_old=args.nki_old,
         nki_fixed=args.nki_fixed,
         manifest_path=args.manifest,
+        nki_old_resize=args.nki_old_resize,
     )
 
     # Phase 1A.1 + 1A.2: Boundary Proof + Stock Profile
@@ -1850,6 +1934,7 @@ def main() -> int:
         covex_repo=args.covex_repo,
         nki_old=args.nki_old,
         nki_fixed=args.nki_fixed,
+        nki_old_resize=args.nki_old_resize,
     )
     profile = run_stock_profile_phase(
         out_dir=out_dir,
