@@ -252,26 +252,65 @@ def verify_provenance(
     return prov
 
 
-def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
-    """Terminate a process group cleanly with SIGTERM then SIGKILL fallback."""
-    if proc.poll() is not None:
-        return
+def _pgroup_alive(pgid: int) -> bool:
+    """Return True if any process in `pgid` still exists."""
     try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 5.0, pgid: int | None = None) -> None:
+    """Terminate a process group and any surviving descendants cleanly with SIGTERM then SIGKILL fallback."""
+    if pgid is not None:
+        target_pgid = pgid
+    elif proc.poll() is None:
         try:
-            proc.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+            target_pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, OSError):
+            target_pgid = proc.pid
+    else:
+        target_pgid = proc.pid
+
+    if proc.poll() is not None and not _pgroup_alive(target_pgid):
+        return
+
+    try:
         try:
-            if proc.poll() is None:
-                proc.kill()
-        except OSError:
+            os.killpg(target_pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
             pass
+
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not _pgroup_alive(target_pgid):
+                return
+            time.sleep(0.05)
+
+        if proc.poll() is None or _pgroup_alive(target_pgid):
+            try:
+                os.killpg(target_pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                if proc.poll() is not None and not _pgroup_alive(target_pgid):
+                    break
+                time.sleep(0.05)
     finally:
         if proc.poll() is None:
-            proc.wait()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def _log_tail(log_path: Path, max_lines: int = 40) -> str:
@@ -318,6 +357,7 @@ def run_boundary_stage(
                     "idx": idx,
                     "name": name,
                     "proc": proc,
+                    "pgid": proc.pid,
                     "log_path": log_path,
                     "log_fh": log_fh,
                     "t0": time.monotonic(),
@@ -329,7 +369,7 @@ def run_boundary_stage(
             for item in active:
                 if skip_idx is not None and item["idx"] == skip_idx:
                     continue
-                _terminate_process_group(item["proc"])
+                _terminate_process_group(item["proc"], pgid=item["pgid"])
                 if not item["log_fh"].closed:
                     item["log_fh"].flush()
                     item["log_fh"].close()
@@ -374,7 +414,7 @@ def run_boundary_stage(
                 time.sleep(poll_interval_s)
     finally:
         for item in active:
-            _terminate_process_group(item["proc"])
+            _terminate_process_group(item["proc"], pgid=item["pgid"])
             if not item["log_fh"].closed:
                 item["log_fh"].flush()
                 item["log_fh"].close()
@@ -479,6 +519,7 @@ class ServerHandle:
     def __init__(self, name: str, proc: subprocess.Popen, port: int, cwd: Path, log_path: Path):
         self.name = name
         self.proc = proc
+        self.pgid = proc.pid
         self.port = port
         self.cwd = cwd
         self.log_path = log_path
@@ -487,7 +528,7 @@ class ServerHandle:
         return f"http://127.0.0.1:{self.port}"
 
     def stop(self) -> None:
-        _terminate_process_group(self.proc, grace_s=10.0)
+        _terminate_process_group(self.proc, grace_s=10.0, pgid=self.pgid)
 
 
 def _http_post_json(url: str, payload: dict[str, Any] | None, timeout: int = 120) -> dict[str, Any]:
@@ -724,66 +765,218 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
     )
     analysis = json.loads(analysis_out.read_text())
     analysis["summary_ranks_exported"] = sorted(exported_ranks)
+    analysis["neff_metadata"] = discover_neff_metadata(Path(f"/tmp/cache_step1/{handle.name}"), handle.log_path)
     return analysis
+
+
+def _parse_role_and_prefill_tokens(text: str) -> tuple[str | None, int | None]:
+    """Extract explicit workload role ('prefill'/'decode') and token count from a path, log line, or name."""
+    norm = re.sub(r"[_\-/.,:;()\[\]{}=]+", " ", text.lower())
+    prefill_hit = bool(re.search(r"\b(context encoding|prefill|cte|prompt)\b", norm))
+    decode_hit = bool(re.search(r"\b(token generation|decode|tkg)\b", norm))
+    if prefill_hit and decode_hit:
+        return None, None
+    role: str | None = "prefill" if prefill_hit else ("decode" if decode_hit else None)
+    tok_match = re.search(
+        r"(?:prefill[_\s:-]*tokens|seq[_\s:-]*len|sequence[_\s:-]*length|n[_\s:-]*positions|prompt[_\s:-]*len|ctx[_\s:-]*len|bucket(?:[_\s:-]*(?:len|size))?)\s*[:=_\s-]\s*(\d+)",
+        text.lower(),
+    )
+    if not tok_match and role == "prefill":
+        tok_match = re.search(r"\b(?:prefill|context_encoding|cte|prompt)[_\s:/-]*(\d+)\b", text.lower())
+    prefill_tokens = int(tok_match.group(1)) if tok_match else None
+    return role, prefill_tokens
+
+
+def discover_neff_metadata(cache_dir: Path, log_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Collect explicit NEFF-to-workload metadata from compile cache files and server log lines."""
+    collected: dict[str, dict[str, Any]] = {}
+
+    def _record(neff_name: str, role: str | None, prefill_tokens: int | None, source: str) -> None:
+        if role is None and prefill_tokens is None:
+            return
+        cur = collected.setdefault(
+            neff_name, {"role": None, "prefill_tokens": None, "ambiguous": False, "sources": []}
+        )
+        cur["sources"].append(source)
+        if role is not None:
+            if cur["role"] is None:
+                cur["role"] = role
+            elif cur["role"] != role:
+                cur["ambiguous"] = True
+                cur["role"] = None
+        if prefill_tokens is not None and not cur["ambiguous"]:
+            if cur["prefill_tokens"] is None:
+                cur["prefill_tokens"] = prefill_tokens
+            elif cur["prefill_tokens"] != prefill_tokens:
+                cur["ambiguous"] = True
+                cur["role"] = None
+                cur["prefill_tokens"] = None
+
+    def _inspect_json_obj(obj: Any, fallback_neff: str | None, source: str) -> None:
+        if isinstance(obj, dict):
+            raw_neff = obj.get("neff_name") or obj.get("neff") or fallback_neff
+            raw_role = obj.get("role") or obj.get("workload") or obj.get("phase") or obj.get("model_type") or ""
+            role, tok = _parse_role_and_prefill_tokens(str(raw_role))
+            for k in ("prefill_tokens", "seq_len", "sequence_length", "n_positions", "prompt_len", "bucket_tokens"):
+                if obj.get(k) is not None:
+                    try:
+                        tok = int(obj[k])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            if isinstance(raw_neff, str) and (role is not None or tok is not None):
+                _record(Path(raw_neff).name, role, tok, source)
+            for k, v in obj.items():
+                if isinstance(k, str) and k.endswith(".neff") and isinstance(v, dict):
+                    _inspect_json_obj(v, Path(k).name, source)
+                elif isinstance(v, (dict, list)):
+                    _inspect_json_obj(v, fallback_neff, source)
+        elif isinstance(obj, list):
+            for elem in obj:
+                _inspect_json_obj(elem, fallback_neff, source)
+
+    if cache_dir.exists():
+        for neff_path in sorted(cache_dir.rglob("*.neff")):
+            rel = str(neff_path.relative_to(cache_dir))
+            role, tok = _parse_role_and_prefill_tokens(rel)
+            _record(neff_path.name, role, tok, f"cache_path:{rel}")
+            for sib in sorted(neff_path.parent.glob("*.json")):
+                if sib.stat().st_size < 2_000_000:
+                    try:
+                        _inspect_json_obj(json.loads(sib.read_text(errors="replace")), neff_path.name, f"meta_json:{sib.name}")
+                    except (OSError, json.JSONDecodeError):
+                        pass
+        for meta_json in sorted(cache_dir.rglob("*.json")):
+            if meta_json.stat().st_size < 2_000_000:
+                try:
+                    _inspect_json_obj(
+                        json.loads(meta_json.read_text(errors="replace")), None, f"cache_json:{meta_json.name}"
+                    )
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+    if log_path is not None and log_path.is_file():
+        for line in log_path.read_text(errors="replace").splitlines():
+            neffs = re.findall(r"[^\s/\"']+\.neff", line)
+            if not neffs:
+                continue
+            role, tok = _parse_role_and_prefill_tokens(line)
+            if role is not None or tok is not None:
+                for neff_name in neffs:
+                    _record(neff_name, role, tok, "server_log")
+
+    return {
+        k: {
+            "role": None if v["ambiguous"] else v["role"],
+            "prefill_tokens": None if v["ambiguous"] else v["prefill_tokens"],
+            "ambiguous": v["ambiguous"],
+            "source": ",".join(sorted(set(v["sources"]))),
+        }
+        for k, v in collected.items()
+    }
 
 
 def validate_stock_profile_gate(
     profile: dict[str, Any],
     *,
+    expected_prefill_tokens: int = 1024,
     min_decode_execs: int = 20,
     min_prefill_execs: int = 1,
+    strict: bool = True,
 ) -> dict[str, Any]:
-    """Require all 8 summary ranks plus both decode and prefill NEFF coverage in stock profile."""
+    """Require all 8 rank summaries plus explicit decode and exact-shape prefill NEFF attribution."""
+
+    def _fail(reason: str) -> dict[str, Any]:
+        if strict:
+            raise RuntimeError(f"INCONCLUSIVE stock profile gate: {reason}")
+        return {"passed": False, "status": "INCONCLUSIVE", "reason": reason}
+
     ranks = profile.get("summary_ranks_exported")
     if ranks != list(range(8)):
-        raise RuntimeError(f"Stock profile summary ranks incomplete: {ranks!r} != {list(range(8))}")
+        return _fail(f"summary ranks incomplete: {ranks!r} != {list(range(8))}")
     graphs = profile.get("graphs") or []
     if len(graphs) < 2:
-        raise RuntimeError(f"Stock profile must capture both decode and prefill NEFFs, found {len(graphs)} graph(s)")
+        return _fail(f"must capture both decode and prefill NEFFs, found {len(graphs)} graph(s)")
 
-    named_decode = [
-        g
-        for g in graphs
-        if int(g.get("executions", 0)) >= min_decode_execs
-        and any(tok in str(g.get("neff_name", "")).lower() for tok in ("decode", "tkg", "token_gen"))
-    ]
-    if named_decode:
-        decode_graph = max(named_decode, key=lambda g: int(g.get("executions", 0)))
-    else:
-        exec_decode = [g for g in graphs if int(g.get("executions", 0)) >= min_decode_execs]
-        if not exec_decode:
-            raise RuntimeError(f"Stock profile missing decode NEFF with >= {min_decode_execs} executions: {graphs}")
-        decode_graph = max(exec_decode, key=lambda g: int(g.get("executions", 0)))
+    neff_meta = profile.get("neff_metadata") or {}
+    decode_set = set(profile.get("decode_neffs") or [])
+    prefill_set = set(profile.get("prefill_1024_neffs") or [])
 
-    other_graphs = [g for g in graphs if g is not decode_graph and int(g.get("executions", 0)) >= min_prefill_execs]
-    named_prefill = [
-        g
-        for g in other_graphs
-        if any(tok in str(g.get("neff_name", "")).lower() for tok in ("prefill", "context", "cte", "prompt"))
+    attributed: list[dict[str, Any]] = []
+    for g in graphs:
+        name = str(g.get("neff_name", ""))
+        m = neff_meta.get(name) or {}
+        if m.get("ambiguous"):
+            continue
+        role: str | None = m.get("role") or g.get("role")
+        prefill_tokens: int | None = m.get("prefill_tokens") if m.get("prefill_tokens") is not None else g.get("prefill_tokens")
+        source = m.get("source") or ("graph_metadata" if g.get("role") else "")
+
+        if role is None:
+            if name in prefill_set and name not in decode_set:
+                role = "prefill"
+                prefill_tokens = expected_prefill_tokens
+                source = "separate_prefill_capture"
+            elif name in decode_set and name not in prefill_set:
+                role = "decode"
+                source = "separate_decode_capture"
+            else:
+                parsed_role, parsed_tok = _parse_role_and_prefill_tokens(name)
+                if parsed_role is not None:
+                    role = parsed_role
+                    source = "neff_name"
+                    if prefill_tokens is None:
+                        prefill_tokens = parsed_tok
+        elif role == "prefill" and prefill_tokens is None:
+            _, parsed_tok = _parse_role_and_prefill_tokens(name)
+            prefill_tokens = parsed_tok
+
+        if role is not None:
+            attributed.append(
+                {
+                    "graph": g,
+                    "role": role,
+                    "prefill_tokens": prefill_tokens,
+                    "source": source or "explicit",
+                }
+            )
+
+    decode_cands = [a for a in attributed if a["role"] == "decode" and int(a["graph"].get("executions", 0)) >= min_decode_execs]
+    if not decode_cands:
+        return _fail(f"no explicitly attributed decode NEFF with >= {min_decode_execs} executions: {graphs}")
+    decode_choice = max(decode_cands, key=lambda a: int(a["graph"].get("executions", 0)))
+    decode_graph = decode_choice["graph"]
+
+    prefill_cands = [
+        a
+        for a in attributed
+        if a["role"] == "prefill"
+        and a["graph"] is not decode_graph
+        and int(a["graph"].get("executions", 0)) >= min_prefill_execs
+        and a["prefill_tokens"] == expected_prefill_tokens
     ]
-    if named_prefill:
-        prefill_graph = max(named_prefill, key=lambda g: float(g.get("median_duration_ms", 0.0)))
-    else:
-        slow_prefill = [
-            g
-            for g in other_graphs
-            if float(g.get("median_duration_ms", 0.0)) > float(decode_graph.get("median_duration_ms", 0.0))
-            and int(g.get("executions", 0)) < int(decode_graph.get("executions", 0))
-        ]
-        if not slow_prefill:
-            raise RuntimeError(f"Stock profile missing prefill NEFF distinct from decode {decode_graph}: {graphs}")
-        prefill_graph = max(slow_prefill, key=lambda g: float(g.get("median_duration_ms", 0.0)))
+    if not prefill_cands:
+        return _fail(
+            f"no explicitly attributed {expected_prefill_tokens}-token prefill NEFF "
+            f"(refusing heuristic guess by duration/count): graphs={graphs}, neff_metadata={neff_meta}"
+        )
+    prefill_choice = max(prefill_cands, key=lambda a: float(a["graph"].get("median_duration_ms", 0.0)))
+    prefill_graph = prefill_choice["graph"]
 
     return {
         "passed": True,
+        "status": "PASS",
         "unique_neffs": len(graphs),
         "total_executions": profile.get("total_executions"),
         "decode_graph": decode_graph["neff_name"],
         "decode_median_ms": decode_graph["median_duration_ms"],
         "decode_executions": decode_graph["executions"],
+        "decode_attribution_source": decode_choice["source"],
         "prefill_graph": prefill_graph["neff_name"],
         "prefill_median_ms": prefill_graph["median_duration_ms"],
         "prefill_executions": prefill_graph["executions"],
+        "prefill_tokens": expected_prefill_tokens,
+        "prefill_attribution_source": prefill_choice["source"],
         "summary_ranks_exported": ranks,
     }
 
@@ -948,12 +1141,15 @@ def _bench_windows(
     client_cpus: str,
     concurrency: int,
     windows: int = 3,
+    result_subdir: str | None = None,
 ) -> dict[str, Any]:
     num_prompts = 8 if concurrency == 1 else 4 * concurrency
+    res_dir = handle.cwd / result_subdir if result_subdir else handle.cwd
+    res_dir.mkdir(parents=True, exist_ok=True)
     out_files = []
     for w in ("warm", *range(1, windows + 1)):
         fname = f"c{concurrency}-w{w}.json"
-        dest = handle.cwd / fname
+        dest = res_dir / fname
         cmd = [
             "taskset",
             "-c",
@@ -991,7 +1187,7 @@ def _bench_windows(
             "--save-result",
             "--save-detailed",
             "--result-dir",
-            str(handle.cwd),
+            str(res_dir),
             "--result-filename",
             fname,
             "--extra-body",
@@ -1006,12 +1202,14 @@ def _bench_windows(
             expected_output_len=256,
             expected_input_len=1024,
             require_raw_latencies=True,
-            window_label=f"{handle.name}:{fname}",
+            window_label=f"{handle.name}:{result_subdir or '.'}/{fname}",
         )
         if w != "warm":
             out_files.append(data)
 
-    return summarize_bench_windows(out_files, concurrency)
+    summary = summarize_bench_windows(out_files, concurrency)
+    summary["result_dir"] = str(res_dir)
+    return summary
 
 
 def validate_bench_window(
@@ -1493,6 +1691,7 @@ def main() -> int:
         cand_handles: dict[str, ServerHandle],
         client_cpus: dict[str, str],
         concs: tuple[int, ...],
+        result_subdir: str,
         soft_deadline_s: float | None = None,
     ) -> dict[str, Any]:
         parity_map: dict[str, Any] = {}
@@ -1542,6 +1741,7 @@ def main() -> int:
                         model_dir=args.model_dir,
                         client_cpus=client_cpus[name],
                         concurrency=conc,
+                        result_subdir=result_subdir,
                     )
                     for name, h in active_handles.items()
                 }
@@ -1577,6 +1777,7 @@ def main() -> int:
                     model_dir=args.model_dir,
                     client_cpus="96-107",
                     concurrency=8,
+                    result_subdir="flags_off_bench",
                 )
                 f_spd_fut = pool.submit(
                     _bench_windows,
@@ -1585,6 +1786,7 @@ def main() -> int:
                     model_dir=args.model_dir,
                     client_cpus="108-119",
                     concurrency=8,
+                    result_subdir="flags_off_bench",
                 )
                 stock_fo_c8 = s_spd_fut.result()
                 flagsoff_c8 = f_spd_fut.result()
@@ -1657,6 +1859,7 @@ def main() -> int:
                 cand_handles=c_map,
                 client_cpus=client_cpu_map,
                 concs=(1, 8),
+                result_subdir="wave1_bench",
             )
             wave1_results = {"parity": w1["parity"], "throughput": w1["throughput"]}
     finally:
@@ -1688,6 +1891,7 @@ def main() -> int:
                 cand_handles={k: w2_map[k] for k in ("dynfa-t2048-c32", "dynfa-t4096-c32")},
                 client_cpus=w2_client_cpus,
                 concs=(16, 32),
+                result_subdir="wave2_bench",
                 soft_deadline_s=args.soft_deadline_uptime_s,
             )
             wave2_results = {"skipped": False, "parity": w2["parity"], "throughput": w2["throughput"]}

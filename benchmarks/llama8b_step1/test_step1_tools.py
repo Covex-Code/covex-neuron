@@ -372,14 +372,16 @@ def test_parity_gate_blocks_natural_failure_and_report_never_shows_pass():
     assert "| TIER1_EXACT_PASS |" not in t2048_c8_line
 
 
-def test_stock_profile_gate_requires_prefill_decode_and_all_ranks():
+def test_stock_profile_gate_requires_prefill_decode_and_all_ranks(tmp_path: Path):
+    import json
+
     runner = _load_runner()
     decode_only = {
         "summary_ranks_exported": list(range(8)),
         "total_executions": 50,
         "graphs": [{"neff_name": "decode.neff", "executions": 50, "median_duration_ms": 11.0}],
     }
-    with pytest.raises(RuntimeError, match="both decode and prefill"):
+    with pytest.raises(RuntimeError, match="INCONCLUSIVE.*both decode and prefill"):
         runner.validate_stock_profile_gate(decode_only)
 
     missing_ranks = {
@@ -387,24 +389,59 @@ def test_stock_profile_gate_requires_prefill_decode_and_all_ranks():
         "total_executions": 58,
         "graphs": [
             {"neff_name": "decode.neff", "executions": 50, "median_duration_ms": 11.0},
-            {"neff_name": "prefill.neff", "executions": 8, "median_duration_ms": 95.0},
+            {"neff_name": "prefill_1024.neff", "executions": 8, "median_duration_ms": 95.0},
         ],
     }
     with pytest.raises(RuntimeError, match="summary ranks incomplete"):
         runner.validate_stock_profile_gate(missing_ranks)
 
-    valid_hashed_names = {
+    # Unattributed hashed names (two decode buckets, or no explicit prefill attribution) must stay INCONCLUSIVE.
+    ambiguous_hashed = {
         "summary_ranks_exported": list(range(8)),
         "total_executions": 56,
         "graphs": [
-            {"neff_name": "subgraph_a.neff", "executions": 48, "median_duration_ms": 11.1},
-            {"neff_name": "subgraph_b.neff", "executions": 8, "median_duration_ms": 98.4},
+            {"neff_name": "subgraph_a.neff", "executions": 48, "median_duration_ms": 11.0},
+            {"neff_name": "subgraph_b.neff", "executions": 8, "median_duration_ms": 12.0},
         ],
     }
-    res = runner.validate_stock_profile_gate(valid_hashed_names)
+    inc = runner.validate_stock_profile_gate(ambiguous_hashed, strict=False)
+    assert inc["passed"] is False
+    assert inc["status"] == "INCONCLUSIVE"
+    with pytest.raises(RuntimeError, match="INCONCLUSIVE"):
+        runner.validate_stock_profile_gate(ambiguous_hashed)
+
+    # Known prefill name without verified 1024-token shape must also remain INCONCLUSIVE.
+    unverified_shape = {
+        "summary_ranks_exported": list(range(8)),
+        "total_executions": 56,
+        "graphs": [
+            {"neff_name": "decode.neff", "executions": 48, "median_duration_ms": 11.0},
+            {"neff_name": "prefill.neff", "executions": 8, "median_duration_ms": 95.0},
+        ],
+    }
+    with pytest.raises(RuntimeError, match="1024-token prefill"):
+        runner.validate_stock_profile_gate(unverified_shape)
+
+    # Explicit metadata from compile cache + log must attribute hashed NEFFs accurately.
+    cache_dir = tmp_path / "cache"
+    (cache_dir / "a").mkdir(parents=True)
+    (cache_dir / "b").mkdir(parents=True)
+    (cache_dir / "a" / "subgraph_a.neff").write_bytes(b"N")
+    (cache_dir / "b" / "subgraph_b.neff").write_bytes(b"N")
+    (cache_dir / "b" / "meta.json").write_text(
+        json.dumps({"neff_name": "subgraph_b.neff", "workload": "context_encoding", "seq_len": 1024})
+    )
+    srv_log = tmp_path / "server.log"
+    srv_log.write_text("Loaded token_generation model subgraph_a.neff\n")
+
+    meta = runner.discover_neff_metadata(cache_dir, srv_log)
+    attributed = {**ambiguous_hashed, "neff_metadata": meta}
+    res = runner.validate_stock_profile_gate(attributed)
     assert res["passed"] is True
+    assert res["status"] == "PASS"
     assert res["decode_graph"] == "subgraph_a.neff"
     assert res["prefill_graph"] == "subgraph_b.neff"
+    assert res["prefill_tokens"] == 1024
 
 
 def test_flags_off_speed_gate_checks_tolerance():
@@ -561,3 +598,107 @@ def test_boundary_stage_fail_fast_terminates_siblings_and_preserves_timeout_logs
     saved_log = (logs2 / "hang_job.log").read_text()
     assert "partial-before-timeout" in saved_log
     assert "[TIMEOUT after" in saved_log
+
+
+def test_terminate_process_group_kills_sigterm_ignoring_descendant_after_parent_exits(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    import time
+
+    runner = _load_runner()
+    child_pid_file = tmp_path / "child.pid"
+    child_code = (
+        "import os, pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    parent_code = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "sys.exit(0)"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", parent_code], start_new_session=True)
+    parent.wait(timeout=5)
+    assert parent.poll() == 0
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if child_pid_file.is_file() and child_pid_file.read_text().strip():
+            break
+        time.sleep(0.02)
+    assert child_pid_file.is_file()
+    child_pid = int(child_pid_file.read_text().strip())
+    # Confirm child survived parent exit before cleanup runs.
+    os.kill(child_pid, 0)
+
+    runner._terminate_process_group(parent, grace_s=0.3)
+
+    gone_deadline = time.monotonic() + 2.0
+    while time.monotonic() < gone_deadline:
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.02)
+        except ProcessLookupError:
+            break
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_bench_windows_isolates_result_subdirs_without_overwriting(tmp_path: Path, monkeypatch):
+    import json
+    import subprocess
+
+    runner = _load_runner()
+    cwd = tmp_path / "stock-c8"
+    cwd.mkdir(parents=True)
+    dummy_proc = type("DummyProc", (), {"pid": 999999, "poll": lambda self: 0})()
+    handle = runner.ServerHandle("stock-c8", dummy_proc, 8010, cwd, cwd / "server.log")
+
+    def _fake_run(cmd, **kwargs):
+        res_dir = Path(cmd[cmd.index("--result-dir") + 1])
+        fname = cmd[cmd.index("--result-filename") + 1]
+        thr = 550.0 if res_dir.name == "flags_off_bench" else 575.0
+        n = int(cmd[cmd.index("--num-prompts") + 1])
+        payload = {
+            "completed": n,
+            "failed": 0,
+            "errors": [""] * n,
+            "input_lens": [1024] * n,
+            "output_lens": [256] * n,
+            "total_output_tokens": 256 * n,
+            "output_throughput": thr,
+            "ttfts": [0.2] * n,
+            "itls": [[0.01] * 255 for _ in range(n)],
+        }
+        (res_dir / fname).write_text(json.dumps(payload))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    fo_res = runner._bench_windows(
+        handle=handle,
+        py_bin=tmp_path / "python",
+        model_dir=tmp_path / "model",
+        client_cpus="0-3",
+        concurrency=8,
+        windows=1,
+        result_subdir="flags_off_bench",
+    )
+    w1_res = runner._bench_windows(
+        handle=handle,
+        py_bin=tmp_path / "python",
+        model_dir=tmp_path / "model",
+        client_cpus="0-3",
+        concurrency=8,
+        windows=1,
+        result_subdir="wave1_bench",
+    )
+
+    assert fo_res["median_output_tok_s"] == 550.0
+    assert w1_res["median_output_tok_s"] == 575.0
+    fo_file = cwd / "flags_off_bench" / "c8-w1.json"
+    w1_file = cwd / "wave1_bench" / "c8-w1.json"
+    assert fo_file.is_file() and w1_file.is_file()
+    assert json.loads(fo_file.read_text())["output_throughput"] == 550.0
+    assert json.loads(w1_file.read_text())["output_throughput"] == 575.0
