@@ -252,6 +252,136 @@ def verify_provenance(
     return prov
 
 
+def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
+    """Terminate a process group cleanly with SIGTERM then SIGKILL fallback."""
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+    finally:
+        if proc.poll() is None:
+            proc.wait()
+
+
+def _log_tail(log_path: Path, max_lines: int = 40) -> str:
+    if not log_path.is_file():
+        return ""
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
+def run_boundary_stage(
+    stage_name: str,
+    jobs: list[dict[str, Any]],
+    log_dir: Path,
+    *,
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Run boundary subprocesses concurrently with immediate fail-fast sibling termination and preserved timeout logs."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    active: list[dict[str, Any]] = []
+    finished: dict[int, dict[str, Any]] = {}
+
+    try:
+        for idx, job in enumerate(jobs):
+            name = str(job["name"])
+            log_path = log_dir / f"{name}.log"
+            log_fh = log_path.open("w", buffering=1, encoding="utf-8", errors="replace")
+            env = dict(job.get("env") or os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            try:
+                proc = subprocess.Popen(
+                    job["cmd"],
+                    env=env,
+                    cwd=str(job.get("cwd", "/tmp")),
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception:
+                log_fh.close()
+                raise
+            active.append(
+                {
+                    "idx": idx,
+                    "name": name,
+                    "proc": proc,
+                    "log_path": log_path,
+                    "log_fh": log_fh,
+                    "t0": time.monotonic(),
+                    "meta": dict(job.get("meta") or {}),
+                }
+            )
+
+        def _stop_remaining(skip_idx: int | None = None) -> None:
+            for item in active:
+                if skip_idx is not None and item["idx"] == skip_idx:
+                    continue
+                _terminate_process_group(item["proc"])
+                if not item["log_fh"].closed:
+                    item["log_fh"].flush()
+                    item["log_fh"].close()
+
+        while len(finished) < len(active):
+            for item in active:
+                idx = item["idx"]
+                if idx in finished:
+                    continue
+                proc = item["proc"]
+                rc = proc.poll()
+                dt = round(time.monotonic() - item["t0"], 2)
+                if rc is not None:
+                    if not item["log_fh"].closed:
+                        item["log_fh"].flush()
+                        item["log_fh"].close()
+                    core = item["meta"].get("core")
+                    print(f"[boundary] {item['name']} (core={core}): rc={rc} ({dt}s)", flush=True)
+                    if rc != 0:
+                        _stop_remaining(skip_idx=idx)
+                        tail = _log_tail(item["log_path"])
+                        raise RuntimeError(
+                            f"Boundary stage {stage_name} failed: {item['name']} rc={rc} ({item['log_path']})\n{tail}"
+                        )
+                    finished[idx] = {
+                        "name": item["name"],
+                        **item["meta"],
+                        "returncode": rc,
+                        "elapsed_s": dt,
+                        "passed": True,
+                        "log_path": str(item["log_path"]),
+                    }
+                elif dt >= timeout_s:
+                    _stop_remaining(skip_idx=None)
+                    with item["log_path"].open("a", encoding="utf-8", errors="replace") as fh:
+                        fh.write(f"\n[TIMEOUT after {dt:.2f}s]\n")
+                    tail = _log_tail(item["log_path"])
+                    raise RuntimeError(
+                        f"Boundary stage {stage_name} timed out: {item['name']} after {dt:.2f}s ({item['log_path']})\n{tail}"
+                    )
+            if len(finished) < len(active):
+                time.sleep(poll_interval_s)
+    finally:
+        for item in active:
+            _terminate_process_group(item["proc"])
+            if not item["log_fh"].closed:
+                item["log_fh"].flush()
+                item["log_fh"].close()
+
+    return [finished[i] for i in range(len(jobs))]
+
+
 def run_boundary_proof(
     *,
     out_dir: Path,
@@ -263,9 +393,8 @@ def run_boundary_proof(
     """Run on-device Trn2 boundary proof: fail on old 726c501 (--compare-old) and pass on fixed."""
     test_script = nki_fixed / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
     log_dir = out_dir / "boundary_logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
 
-    def _run_case(
+    def _make_job(
         name: str,
         nki_repo: Path,
         tile: str,
@@ -294,68 +423,53 @@ def run_boundary_proof(
             cmd = [str(covex_py), str(test_script), "--s-ctx", str(s_ctx), "--batch", str(batch)]
             if compare_old:
                 cmd.append("--compare-old")
-        t0 = time.monotonic()
-        proc = subprocess.run(cmd, env=env, cwd="/tmp", capture_output=True, text=True, timeout=600)
-        dt = round(time.monotonic() - t0, 2)
-        combined = proc.stdout + "\n--- STDERR ---\n" + proc.stderr
-        log_path = log_dir / f"{name}.log"
-        log_path.write_text(combined)
-        print(f"[boundary] {name} (core={core_idx}): rc={proc.returncode} ({dt}s)", flush=True)
         return {
             "name": name,
-            "tile": int(tile),
-            "s_ctx": s_ctx,
-            "batch": batch,
-            "compare_old": compare_old,
-            "smoke_only": smoke_only,
-            "core": core_idx,
-            "returncode": proc.returncode,
-            "elapsed_s": dt,
-            "passed": proc.returncode == 0,
-            "log_path": str(log_path),
-            "log_tail": "\n".join(combined.splitlines()[-40:]),
+            "cmd": cmd,
+            "env": env,
+            "cwd": "/tmp",
+            "meta": {
+                "tile": int(tile),
+                "s_ctx": s_ctx,
+                "batch": batch,
+                "compare_old": compare_old,
+                "smoke_only": smoke_only,
+                "core": core_idx,
+            },
         }
-
-    def _run_stage(stage_name: str, specs: list[tuple[str, Path, str, int, int, bool, int, bool]]) -> list[dict[str, Any]]:
-        if len(specs) == 1:
-            stage_results = [_run_case(*specs[0])]
-        else:
-            with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-                futs = [pool.submit(_run_case, *spec) for spec in specs]
-                stage_results = [f.result() for f in futs]
-        failures = [r for r in stage_results if not r["passed"]]
-        if failures:
-            details = "; ".join(f"{r['name']} rc={r['returncode']} ({r['log_path']})" for r in failures)
-            first_tail = failures[0]["log_tail"]
-            raise RuntimeError(f"Boundary stage {stage_name} failed: {details}\n{first_tail}")
-        for r in stage_results:
-            r.pop("log_tail", None)
-        return stage_results
 
     results: list[dict[str, Any]] = []
     # Stage 0: fast H2D/device input-transfer smoke check before parallel compiles.
-    results.extend(_run_stage("stage0_smoke", [("smoke_inputs_only", nki_fixed, "8192", 32768, 8, False, 0, True)]))
+    results.extend(
+        run_boundary_stage(
+            "stage0_smoke",
+            [_make_job("smoke_inputs_only", nki_fixed, "8192", 32768, 8, False, 0, True)],
+            log_dir,
+        )
+    )
     # Stage A: fail-fast negative control vs baseline 8192 fixed proof in parallel.
     results.extend(
-        _run_stage(
+        run_boundary_stage(
             "stageA_control",
             [
-                ("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
-                ("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
+                _make_job("old_726c501_t8192_32k_b8_compare_old", nki_old, "8192", 32768, 8, True, 0, False),
+                _make_job("fixed_t8192_32k_b8", nki_fixed, "8192", 32768, 8, False, 1, False),
             ],
+            log_dir,
         )
     )
     # Stage B: remaining 5 fixed tile/context/batch cases in parallel on cores 2..6.
     results.extend(
-        _run_stage(
+        run_boundary_stage(
             "stageB_matrix",
             [
-                ("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
-                ("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
-                ("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
-                ("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
-                ("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
+                _make_job("fixed_t2048_16k_b8", nki_fixed, "2048", 16384, 8, False, 2, False),
+                _make_job("fixed_t2048_16k_b32", nki_fixed, "2048", 16384, 32, False, 3, False),
+                _make_job("fixed_t2048_32k_b8", nki_fixed, "2048", 32768, 8, False, 4, False),
+                _make_job("fixed_t4096_16k_b8", nki_fixed, "4096", 16384, 8, False, 5, False),
+                _make_job("fixed_t4096_16k_b32", nki_fixed, "4096", 16384, 32, False, 6, False),
             ],
+            log_dir,
         )
     )
     return {"all_passed": True, "cases": results}
@@ -373,18 +487,7 @@ class ServerHandle:
         return f"http://127.0.0.1:{self.port}"
 
     def stop(self) -> None:
-        if self.proc.poll() is not None:
-            return
-        try:
-            os.killpg(self.proc.pid, signal.SIGTERM)
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        finally:
-            self.proc.wait()
+        _terminate_process_group(self.proc, grace_s=10.0)
 
 
 def _http_post_json(url: str, payload: dict[str, Any] | None, timeout: int = 120) -> dict[str, Any]:
@@ -551,6 +654,7 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
     processed = prof_root / "processed"
     processed.mkdir(parents=True, exist_ok=True)
 
+    exported_ranks: list[int] = []
     for rank, pid in sorted(pids.items()):
         raw_dirs = [p for p in prof_root.glob(f"*_pid_{pid}") if p.is_dir()]
         if len(raw_dirs) != 1:
@@ -596,10 +700,16 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
                 "--output-file",
                 str(out_sum),
             ],
-            check=False,
+            check=True,
             capture_output=True,
             text=True,
         )
+        sum_candidates = [p for p in processed.glob(f"summary-rank-{rank}*") if p.is_file()]
+        if out_sum.is_dir():
+            sum_candidates.extend(p for p in out_sum.rglob("*") if p.is_file())
+        if not any(p.stat().st_size > 0 for p in sum_candidates):
+            raise RuntimeError(f"Empty or missing summary-json export for TP{rank}: {out_sum}")
+        exported_ranks.append(rank)
         shutil.rmtree(stage, ignore_errors=True)
 
     rank0_dir = processed / "rank-0"
@@ -612,7 +722,98 @@ def _export_stock_profiles(handle: ServerHandle, step1_dir: Path) -> dict[str, A
         [sys.executable, str(step1_dir / "analyze_profile.py"), str(session_dir), "--out", str(analysis_out)],
         check=True,
     )
-    return json.loads(analysis_out.read_text())
+    analysis = json.loads(analysis_out.read_text())
+    analysis["summary_ranks_exported"] = sorted(exported_ranks)
+    return analysis
+
+
+def validate_stock_profile_gate(
+    profile: dict[str, Any],
+    *,
+    min_decode_execs: int = 20,
+    min_prefill_execs: int = 1,
+) -> dict[str, Any]:
+    """Require all 8 summary ranks plus both decode and prefill NEFF coverage in stock profile."""
+    ranks = profile.get("summary_ranks_exported")
+    if ranks != list(range(8)):
+        raise RuntimeError(f"Stock profile summary ranks incomplete: {ranks!r} != {list(range(8))}")
+    graphs = profile.get("graphs") or []
+    if len(graphs) < 2:
+        raise RuntimeError(f"Stock profile must capture both decode and prefill NEFFs, found {len(graphs)} graph(s)")
+
+    named_decode = [
+        g
+        for g in graphs
+        if int(g.get("executions", 0)) >= min_decode_execs
+        and any(tok in str(g.get("neff_name", "")).lower() for tok in ("decode", "tkg", "token_gen"))
+    ]
+    if named_decode:
+        decode_graph = max(named_decode, key=lambda g: int(g.get("executions", 0)))
+    else:
+        exec_decode = [g for g in graphs if int(g.get("executions", 0)) >= min_decode_execs]
+        if not exec_decode:
+            raise RuntimeError(f"Stock profile missing decode NEFF with >= {min_decode_execs} executions: {graphs}")
+        decode_graph = max(exec_decode, key=lambda g: int(g.get("executions", 0)))
+
+    other_graphs = [g for g in graphs if g is not decode_graph and int(g.get("executions", 0)) >= min_prefill_execs]
+    named_prefill = [
+        g
+        for g in other_graphs
+        if any(tok in str(g.get("neff_name", "")).lower() for tok in ("prefill", "context", "cte", "prompt"))
+    ]
+    if named_prefill:
+        prefill_graph = max(named_prefill, key=lambda g: float(g.get("median_duration_ms", 0.0)))
+    else:
+        slow_prefill = [
+            g
+            for g in other_graphs
+            if float(g.get("median_duration_ms", 0.0)) > float(decode_graph.get("median_duration_ms", 0.0))
+            and int(g.get("executions", 0)) < int(decode_graph.get("executions", 0))
+        ]
+        if not slow_prefill:
+            raise RuntimeError(f"Stock profile missing prefill NEFF distinct from decode {decode_graph}: {graphs}")
+        prefill_graph = max(slow_prefill, key=lambda g: float(g.get("median_duration_ms", 0.0)))
+
+    return {
+        "passed": True,
+        "unique_neffs": len(graphs),
+        "total_executions": profile.get("total_executions"),
+        "decode_graph": decode_graph["neff_name"],
+        "decode_median_ms": decode_graph["median_duration_ms"],
+        "decode_executions": decode_graph["executions"],
+        "prefill_graph": prefill_graph["neff_name"],
+        "prefill_median_ms": prefill_graph["median_duration_ms"],
+        "prefill_executions": prefill_graph["executions"],
+        "summary_ranks_exported": ranks,
+    }
+
+
+def validate_flags_off_speed(
+    stock_c8: dict[str, Any],
+    flagsoff_c8: dict[str, Any],
+    *,
+    max_abs_diff_pct: float = 3.0,
+) -> dict[str, Any]:
+    """Verify COVEX with flags disabled matches stock c8 throughput within +/- max_abs_diff_pct."""
+    raw_stock = stock_c8.get("median_output_tok_s")
+    raw_flagsoff = flagsoff_c8.get("median_output_tok_s")
+    if raw_stock is None or raw_flagsoff is None:
+        raise RuntimeError(f"Missing median_output_tok_s in flags-off speed comparison: {stock_c8} vs {flagsoff_c8}")
+    stock_tok_s = float(raw_stock)
+    flagsoff_tok_s = float(raw_flagsoff)
+    if not (math.isfinite(stock_tok_s) and stock_tok_s > 0 and math.isfinite(flagsoff_tok_s) and flagsoff_tok_s > 0):
+        raise RuntimeError(f"Invalid throughput in flags-off speed comparison: stock={stock_tok_s}, flagsoff={flagsoff_tok_s}")
+    ratio = flagsoff_tok_s / stock_tok_s
+    diff_pct = (ratio - 1.0) * 100.0
+    passed = abs(diff_pct) <= max_abs_diff_pct
+    return {
+        "passed": passed,
+        "stock_c8_tok_s": stock_tok_s,
+        "flagsoff_c8_tok_s": flagsoff_tok_s,
+        "ratio": round(ratio, 4),
+        "diff_pct": round(diff_pct, 2),
+        "max_abs_diff_pct": max_abs_diff_pct,
+    }
 
 
 def client_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -798,10 +999,98 @@ def _bench_windows(
         ]
         bench_env = client_subprocess_env()
         subprocess.run(cmd, cwd=str(handle.cwd), env=bench_env, check=True, timeout=600)
+        data = json.loads(dest.read_text())
+        validate_bench_window(
+            data,
+            expected_num_prompts=num_prompts,
+            expected_output_len=256,
+            expected_input_len=1024,
+            require_raw_latencies=True,
+            window_label=f"{handle.name}:{fname}",
+        )
         if w != "warm":
-            out_files.append(json.loads(dest.read_text()))
+            out_files.append(data)
 
     return summarize_bench_windows(out_files, concurrency)
+
+
+def validate_bench_window(
+    data: dict[str, Any],
+    *,
+    expected_num_prompts: int,
+    expected_output_len: int = 256,
+    expected_input_len: int = 1024,
+    require_raw_latencies: bool = True,
+    window_label: str = "",
+) -> None:
+    """Validate that a single vllm bench serve JSON window completed all prompts with full lengths and zero errors."""
+    prefix = f"[{window_label}] " if window_label else ""
+    completed = data.get("completed")
+    if isinstance(completed, bool) or not isinstance(completed, int) or completed != expected_num_prompts:
+        raise RuntimeError(f"{prefix}Incomplete window: completed={completed!r} != {expected_num_prompts}")
+    if "failed" in data:
+        failed = data["failed"]
+        if isinstance(failed, bool) or not isinstance(failed, int) or failed != 0:
+            raise RuntimeError(f"{prefix}Window reported failed requests: failed={failed!r}")
+
+    errors = data.get("errors")
+    if not isinstance(errors, list) or len(errors) != expected_num_prompts:
+        raise RuntimeError(
+            f"{prefix}Missing or mismatched errors list: len={len(errors) if isinstance(errors, list) else type(errors).__name__} != {expected_num_prompts}"
+        )
+    non_empty_errors = [(i, e) for i, e in enumerate(errors) if e]
+    if non_empty_errors:
+        raise RuntimeError(f"{prefix}Window had request errors (first={non_empty_errors[0]!r})")
+
+    output_lens = data.get("output_lens")
+    if not isinstance(output_lens, list) or len(output_lens) != expected_num_prompts:
+        raise RuntimeError(
+            f"{prefix}Missing or mismatched output_lens: len={len(output_lens) if isinstance(output_lens, list) else type(output_lens).__name__} != {expected_num_prompts}"
+        )
+    bad_out = [(i, v) for i, v in enumerate(output_lens) if isinstance(v, bool) or v != expected_output_len]
+    if bad_out:
+        raise RuntimeError(f"{prefix}Unexpected output_lens != {expected_output_len} (first={bad_out[0]!r})")
+
+    if "total_output_tokens" in data:
+        expected_total_out = expected_num_prompts * expected_output_len
+        if isinstance(data["total_output_tokens"], bool) or data["total_output_tokens"] != expected_total_out:
+            raise RuntimeError(
+                f"{prefix}Mismatched total_output_tokens={data['total_output_tokens']!r} != {expected_total_out}"
+            )
+
+    if "input_lens" in data:
+        input_lens = data["input_lens"]
+        if not isinstance(input_lens, list) or len(input_lens) != expected_num_prompts:
+            raise RuntimeError(
+                f"{prefix}Mismatched input_lens length: {len(input_lens) if isinstance(input_lens, list) else type(input_lens).__name__} != {expected_num_prompts}"
+            )
+        bad_in = [(i, v) for i, v in enumerate(input_lens) if isinstance(v, bool) or v != expected_input_len]
+        if bad_in:
+            raise RuntimeError(f"{prefix}Unexpected input_lens != {expected_input_len} (first={bad_in[0]!r})")
+
+    raw_thr = data.get("output_throughput")
+    if raw_thr is None or isinstance(raw_thr, bool) or not math.isfinite(float(raw_thr)) or float(raw_thr) <= 0:
+        raise RuntimeError(f"{prefix}Invalid output_throughput={raw_thr!r}")
+
+    if require_raw_latencies:
+        ttfts = data.get("ttfts")
+        if not isinstance(ttfts, list) or len(ttfts) != expected_num_prompts:
+            raise RuntimeError(
+                f"{prefix}Missing or mismatched raw ttfts: len={len(ttfts) if isinstance(ttfts, list) else type(ttfts).__name__} != {expected_num_prompts}"
+            )
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in ttfts):
+            raise RuntimeError(f"{prefix}Invalid non-finite entry in raw ttfts")
+
+        itls = data.get("itls")
+        if not isinstance(itls, list) or len(itls) != expected_num_prompts:
+            raise RuntimeError(
+                f"{prefix}Missing or mismatched raw itls: len={len(itls) if isinstance(itls, list) else type(itls).__name__} != {expected_num_prompts}"
+            )
+        for idx, req_itls in enumerate(itls):
+            if not isinstance(req_itls, list):
+                raise RuntimeError(f"{prefix}Expected list at itls[{idx}], got {type(req_itls).__name__}")
+            if any(isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(float(t)) for t in req_itls):
+                raise RuntimeError(f"{prefix}Invalid non-finite entry in itls[{idx}]")
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -820,63 +1109,183 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[lo] + frac * (ordered[hi] - ordered[lo])
 
 
+def _window_request_tpots_ms(x: dict[str, Any]) -> list[float] | None:
+    """Extract per-request TPOT (ms) via exact vLLM formula (latency - TTFT) / (output_tokens - 1)."""
+    out_lens = x.get("output_lens")
+    if not isinstance(out_lens, list) or not out_lens:
+        return None
+    ttfts = x.get("ttfts")
+    for lat_key in ("latencies", "request_latencies", "e2els"):
+        lats = x.get(lat_key)
+        if isinstance(lats, list) and isinstance(ttfts, list) and len(lats) == len(ttfts) == len(out_lens):
+            vals = [
+                ((float(lat) - float(ttft)) / (int(olen) - 1)) * 1000.0
+                for lat, ttft, olen in zip(lats, ttfts, out_lens)
+                if int(olen) > 1
+            ]
+            return vals if vals and len(vals) == sum(1 for o in out_lens if int(o) > 1) else None
+    itls = x.get("itls")
+    if isinstance(itls, list) and len(itls) == len(out_lens):
+        eligible = [(req_itls, int(olen)) for req_itls, olen in zip(itls, out_lens) if int(olen) > 1]
+        if not eligible:
+            return None
+        if not all(isinstance(req_itls, list) and len(req_itls) > 0 for req_itls, _ in eligible):
+            return None
+        return [(sum(float(t) for t in req_itls) / (olen - 1)) * 1000.0 for req_itls, olen in eligible]
+    return None
+
+
 def summarize_bench_windows(out_files: list[dict[str, Any]], concurrency: int) -> dict[str, Any]:
-    """Summarize timed vllm bench serve JSON outputs without assuming nonexistent p90_* keys."""
+    """Summarize timed vllm bench serve JSON outputs with true pooled latencies and explicit None when unavailable."""
     if not out_files:
         raise ValueError("out_files must be non-empty")
     throughputs = [float(x["output_throughput"]) for x in out_files]
 
-    raw_ttfts_ms = [float(v) * 1000.0 for x in out_files for v in (x.get("ttfts") or [])]
-    if raw_ttfts_ms:
-        p50_ttft = _percentile(raw_ttfts_ms, 50)
-        p90_ttft = _percentile(raw_ttfts_ms, 90)
-        p99_ttft = _percentile(raw_ttfts_ms, 99)
+    if all(isinstance(x.get("ttfts"), list) and len(x["ttfts"]) > 0 for x in out_files):
+        raw_ttfts_ms = [float(v) * 1000.0 for x in out_files for v in x["ttfts"]]
+        p50_ttft: float | None = round(_percentile(raw_ttfts_ms, 50), 2)
+        p90_ttft: float | None = round(_percentile(raw_ttfts_ms, 90), 2)
+        p99_ttft: float | None = round(_percentile(raw_ttfts_ms, 99), 2)
     else:
-        p50_ttft = statistics.median(float(x["median_ttft_ms"]) for x in out_files)
-        p90_ttft = statistics.median(
-            float(x.get("p90_ttft_ms", x.get("p99_ttft_ms", x["median_ttft_ms"]))) for x in out_files
-        )
-        p99_ttft = statistics.median(float(x.get("p99_ttft_ms", x["median_ttft_ms"])) for x in out_files)
+        raw_ttfts_ms = []
+        p50_ttft = None
+        p90_ttft = None
+        p99_ttft = None
 
-    raw_tpots_ms = [
-        (sum(float(t) for t in req_itls) / len(req_itls)) * 1000.0
-        for x in out_files
-        for req_itls in (x.get("itls") or [])
-        if req_itls
-    ]
-    if raw_tpots_ms:
-        p50_tpot = _percentile(raw_tpots_ms, 50)
-        p90_tpot = _percentile(raw_tpots_ms, 90)
-        p99_tpot = _percentile(raw_tpots_ms, 99)
+    per_window_tpots = [_window_request_tpots_ms(x) for x in out_files]
+    if all(vals is not None and len(vals) > 0 for vals in per_window_tpots):
+        raw_tpots_ms = [v for vals in per_window_tpots if vals is not None for v in vals]
+        p50_tpot: float | None = round(_percentile(raw_tpots_ms, 50), 2)
+        p90_tpot: float | None = round(_percentile(raw_tpots_ms, 90), 2)
+        p99_tpot: float | None = round(_percentile(raw_tpots_ms, 99), 2)
     else:
-        p50_tpot = statistics.median(float(x["median_tpot_ms"]) for x in out_files)
-        p90_tpot = statistics.median(
-            float(x.get("p90_tpot_ms", x.get("p99_tpot_ms", x["median_tpot_ms"]))) for x in out_files
-        )
-        p99_tpot = statistics.median(float(x.get("p99_tpot_ms", x["median_tpot_ms"])) for x in out_files)
+        raw_tpots_ms = []
+        p50_tpot = None
+        p90_tpot = None
+        p99_tpot = None
 
-    raw_itls_ms = [float(t) * 1000.0 for x in out_files for req_itls in (x.get("itls") or []) for t in req_itls]
-    if raw_itls_ms:
-        median_itl: float | None = _percentile(raw_itls_ms, 50)
-    elif all("median_itl_ms" in x for x in out_files):
-        median_itl = statistics.median(float(x["median_itl_ms"]) for x in out_files)
+    if all(isinstance(x.get("itls"), list) and any(isinstance(r, list) and len(r) > 0 for r in x["itls"]) for x in out_files):
+        raw_itls_ms = [float(t) * 1000.0 for x in out_files for req_itls in x["itls"] for t in req_itls]
+        median_itl: float | None = round(_percentile(raw_itls_ms, 50), 2)
     else:
         median_itl = None
 
-    summary: dict[str, Any] = {
+    return {
         "concurrency": concurrency,
         "window_output_tok_s": throughputs,
         "median_output_tok_s": round(statistics.median(throughputs), 2),
-        "p50_ttft_ms": round(p50_ttft, 2),
-        "p90_ttft_ms": round(p90_ttft, 2),
-        "p99_ttft_ms": round(p99_ttft, 2),
-        "p50_tpot_ms": round(p50_tpot, 2),
-        "p90_tpot_ms": round(p90_tpot, 2),
-        "p99_tpot_ms": round(p99_tpot, 2),
+        "p50_ttft_ms": p50_ttft,
+        "p90_ttft_ms": p90_ttft,
+        "p99_ttft_ms": p99_ttft,
+        "p50_tpot_ms": p50_tpot,
+        "p90_tpot_ms": p90_tpot,
+        "p99_tpot_ms": p99_tpot,
+        "median_itl_ms": median_itl,
+        "pooled_ttft_samples": len(raw_ttfts_ms),
+        "pooled_tpot_samples": len(raw_tpots_ms),
     }
-    if median_itl is not None:
-        summary["median_itl_ms"] = round(median_itl, 2)
-    return summary
+
+
+def evaluate_parity_gate(parity_report: dict[str, Any], *, require_natural: bool = False) -> dict[str, Any]:
+    """Require TIER1_EXACT_PASS across boundary_16, natural_20 (when required/present), and any verdict sub-checks."""
+    failed_suites: list[str] = []
+    b_entry = parity_report.get("boundary_16")
+    b_verdict = b_entry.get("verdict") if isinstance(b_entry, dict) else None
+    if b_verdict != "TIER1_EXACT_PASS":
+        failed_suites.append("boundary_16")
+
+    n_entry = parity_report.get("natural_20")
+    n_verdict = n_entry.get("verdict") if isinstance(n_entry, dict) else None
+    if require_natural or n_entry is not None:
+        if n_verdict != "TIER1_EXACT_PASS":
+            failed_suites.append("natural_20")
+
+    for key, val in sorted(parity_report.items()):
+        if key in ("boundary_16", "natural_20", "gate"):
+            continue
+        if isinstance(val, dict) and "verdict" in val and val.get("verdict") != "TIER1_EXACT_PASS":
+            failed_suites.append(key)
+
+    passed = len(failed_suites) == 0
+    return {
+        "passed": passed,
+        "verdict": "TIER1_EXACT_PASS" if passed else "TIER1_FAIL",
+        "failed_suites": failed_suites,
+        "boundary_16_verdict": b_verdict,
+        "natural_20_verdict": n_verdict,
+    }
+
+
+def _fmt_latency_pair(metrics: dict[str, Any]) -> str:
+    if not metrics or metrics.get("skipped"):
+        return "—"
+    ttft = metrics.get("p90_ttft_ms")
+    tpot = metrics.get("p90_tpot_ms")
+    ttft_s = f"{ttft}" if ttft is not None else "N/A"
+    tpot_s = f"{tpot}" if tpot is not None else "N/A"
+    return f"{ttft_s}/{tpot_s}"
+
+
+def render_step1_report(summary: dict[str, Any]) -> str:
+    """Render STEP1_REPORT.md ensuring failed parity arms never display eligible speedups or TIER1_EXACT_PASS."""
+    commits = summary.get("provenance") or {}
+    phase1a = summary.get("phase1a") or {}
+    wave1 = summary.get("wave1") or {}
+    wave2 = summary.get("wave2") or {}
+
+    lines = [
+        "# Llama-3.1-8B-Instruct Step 1 Results",
+        "",
+        f"- Stock: `{commits.get('stock_vllm_neuron')}`, COVEX: `{commits.get('covex_neuron')}`",
+        f"- NKI old: `{commits.get('nki_old')}`, NKI fixed: `{commits.get('nki_fixed')}`",
+        f"- Phase 1A gate passed: `{phase1a.get('gate_passed')}`",
+        "",
+        "| Wave / Concurrency | Arm | Stock tok/s | Arm tok/s | Eligible Speedup | Arm p90 TTFT/TPOT (ms) | Boundary / Natural | Gate Verdict |",
+        "|---|---|---:|---:|---:|---|---|---|",
+    ]
+
+    def _append_rows(wave_label: str, thr: dict[str, Any], par: dict[str, Any], stock_arm: str, concs: tuple[str, ...], arms: tuple[str, ...]) -> None:
+        for conc in concs:
+            stock_entry = thr.get(stock_arm, {}).get(conc, {})
+            st = None if stock_entry.get("skipped") else stock_entry.get("median_output_tok_s")
+            for arm in arms:
+                m = thr.get(arm, {}).get(conc, {})
+                val = None if m.get("skipped") else m.get("median_output_tok_s")
+                arm_par = par.get(arm) or {}
+                gate = evaluate_parity_gate(arm_par, require_natural=True)
+                if gate["passed"] and st and val:
+                    speedup = str(round(val / st, 4))
+                elif not gate["passed"]:
+                    speedup = "INELIGIBLE"
+                else:
+                    speedup = "—"
+                b_ver = gate["boundary_16_verdict"] or "—"
+                n_ver = gate["natural_20_verdict"] or "—"
+                sub_ver = f"{b_ver} / {n_ver}"
+                gate_ver = gate["verdict"] if gate["passed"] else f"TIER1_FAIL ({','.join(gate['failed_suites'])})"
+                lines.append(
+                    f"| {wave_label} / {conc} | {arm} | {st if st is not None else '—'} | "
+                    f"{val if val is not None else '—'} | {speedup} | {_fmt_latency_pair(m)} | {sub_ver} | {gate_ver} |"
+                )
+
+    _append_rows(
+        "W1",
+        wave1.get("throughput") or {},
+        wave1.get("parity") or {},
+        "stock-c8",
+        ("c1", "c8"),
+        ("dynfa-t2048-c8", "dynfa-t4096-c8", "normfuse-c8"),
+    )
+    if not wave2.get("skipped"):
+        _append_rows(
+            "W2",
+            wave2.get("throughput") or {},
+            wave2.get("parity") or {},
+            "stock-c32",
+            ("c16", "c32"),
+            ("dynfa-t2048-c32", "dynfa-t4096-c32"),
+        )
+    return "\n".join(lines) + "\n"
 
 
 def _load_eval_module(step1_dir: Path):
@@ -1028,8 +1437,7 @@ def main() -> int:
         model_dir=args.model_dir,
         client_py=args.covex_py,
     )
-    if not profile.get("graphs"):
-        raise RuntimeError("Stock profile produced no NEFF graphs")
+    profile_gate = validate_stock_profile_gate(profile)
 
     phase1a: dict[str, Any] = {
         "provenance_verified": True,
@@ -1038,14 +1446,17 @@ def main() -> int:
             "unique_neffs": profile.get("unique_neffs"),
             "total_executions": profile.get("total_executions"),
             "graphs": profile.get("graphs"),
+            "summary_ranks_exported": profile.get("summary_ranks_exported"),
         },
+        "stock_profile_gate": profile_gate,
         "flags_off_parity": None,
+        "flags_off_speed": None,
         "gate_passed": False,
     }
     _write_json(out_dir / "phase1a_gate.json", phase1a)
 
     # Phase 1A.3 + Phase 1B Wave 1 (`--max-num-seqs 8`):
-    # Start stock-c8 (`0-7`) + covex-flagsoff-c8 (`8-15`) first to gate flags-off parity,
+    # Start stock-c8 (`0-7`) + covex-flagsoff-c8 (`8-15`) first to gate flags-off parity and matched speed,
     # then stop covex-flagsoff-c8 and launch the 3 Wave 1 candidates alongside warm stock-c8.
     stock_c8_spec = _arm_spec(
         name="stock-c8",
@@ -1075,6 +1486,69 @@ def main() -> int:
         extra_env={"COVEX_DECODE_DYNAMIC_FA": "0", "COVEX_LLAMA_FUSE_POST_ATTN_NORM": "0"},
     )
 
+    def _gate_and_bench_wave(
+        *,
+        stock_arm: str,
+        stock_handle: ServerHandle,
+        cand_handles: dict[str, ServerHandle],
+        client_cpus: dict[str, str],
+        concs: tuple[int, ...],
+        soft_deadline_s: float | None = None,
+    ) -> dict[str, Any]:
+        parity_map: dict[str, Any] = {}
+        eligible: dict[str, ServerHandle] = {}
+        bench_map: dict[str, Any] = {stock_arm: {}}
+        for cname, ch in cand_handles.items():
+            rep = _check_live_tier1_parity(
+                eval_mod, stock_handle, ch, out_dir / f"parity_{cname}.json", include_natural=True
+            )
+            gate = evaluate_parity_gate(rep, require_natural=True)
+            rep["gate"] = gate
+            parity_map[cname] = rep
+            if gate["passed"]:
+                eligible[cname] = ch
+                bench_map[cname] = {}
+            else:
+                reason = f"Failed Tier 1 parity gate ({gate['failed_suites']})"
+                print(f"[gate] Stopping {cname} before benchmark: {reason}", flush=True)
+                ch.stop()
+                bench_map[cname] = {
+                    "skipped": True,
+                    "reason": reason,
+                    **{f"c{conc}": {"skipped": True, "reason": reason} for conc in concs},
+                }
+
+        partial_stop: str | None = None
+        if not eligible:
+            skip_reason = "No candidate passed Tier 1 parity gate"
+            bench_map[stock_arm] = {
+                "skipped": True,
+                "reason": skip_reason,
+                **{f"c{conc}": {"skipped": True, "reason": skip_reason} for conc in concs},
+            }
+            return {"parity": parity_map, "throughput": bench_map, "partial_stop": partial_stop}
+
+        active_handles = {stock_arm: stock_handle, **eligible}
+        for conc in concs:
+            if soft_deadline_s is not None and soft_deadline_s - _uptime_seconds() < 300:
+                partial_stop = f"Stopped before c{conc} due to soft deadline"
+                break
+            with ThreadPoolExecutor(max_workers=len(active_handles)) as pool:
+                futs = {
+                    name: pool.submit(
+                        _bench_windows,
+                        handle=h,
+                        py_bin=args.covex_py,
+                        model_dir=args.model_dir,
+                        client_cpus=client_cpus[name],
+                        concurrency=conc,
+                    )
+                    for name, h in active_handles.items()
+                }
+                for name, f in futs.items():
+                    bench_map[name][f"c{conc}"] = f.result()
+        return {"parity": parity_map, "throughput": bench_map, "partial_stop": partial_stop}
+
     wave1_results: dict[str, Any] = {}
     stock_h = _start_server(**stock_c8_spec)
     flagsoff_h: ServerHandle | None = None
@@ -1087,12 +1561,38 @@ def main() -> int:
                 s_fut.result()
                 f_fut.result()
             fo_report = _check_live_tier1_parity(
-                eval_mod, stock_h, flagsoff_h, out_dir / "flags_off_parity.json"
+                eval_mod, stock_h, flagsoff_h, out_dir / "flags_off_parity.json", include_natural=True
             )
+            fo_gate = evaluate_parity_gate(fo_report, require_natural=True)
+            fo_report["gate"] = fo_gate
             phase1a["flags_off_parity"] = fo_report
-            if fo_report["boundary_16"]["verdict"] != "TIER1_EXACT_PASS":
+            if not fo_gate["passed"]:
                 _write_json(out_dir / "phase1a_gate.json", phase1a)
                 raise RuntimeError(f"Flags-off parity failed: {fo_report}")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                s_spd_fut = pool.submit(
+                    _bench_windows,
+                    handle=stock_h,
+                    py_bin=args.covex_py,
+                    model_dir=args.model_dir,
+                    client_cpus="96-107",
+                    concurrency=8,
+                )
+                f_spd_fut = pool.submit(
+                    _bench_windows,
+                    handle=flagsoff_h,
+                    py_bin=args.covex_py,
+                    model_dir=args.model_dir,
+                    client_cpus="108-119",
+                    concurrency=8,
+                )
+                stock_fo_c8 = s_spd_fut.result()
+                flagsoff_c8 = f_spd_fut.result()
+            speed_gate = validate_flags_off_speed(stock_fo_c8, flagsoff_c8)
+            phase1a["flags_off_speed"] = speed_gate
+            if not speed_gate["passed"]:
+                _write_json(out_dir / "phase1a_gate.json", phase1a)
+                raise RuntimeError(f"Flags-off speed gate failed: {speed_gate}")
         finally:
             if flagsoff_h is not None:
                 flagsoff_h.stop()
@@ -1151,29 +1651,14 @@ def main() -> int:
             "normfuse-c8": "132-143",
         }
         with _managed_servers(wave1_cands) as c_map:
-            all_w1 = {"stock-c8": stock_h, **c_map}
-            parity_w1 = {}
-            for cname, ch in c_map.items():
-                parity_w1[cname] = _check_live_tier1_parity(
-                    eval_mod, stock_h, ch, out_dir / f"parity_{cname}.json", include_natural=True
-                )
-            bench_w1: dict[str, Any] = {name: {} for name in all_w1}
-            for conc in (1, 8):
-                with ThreadPoolExecutor(max_workers=len(all_w1)) as pool:
-                    futs = {
-                        name: pool.submit(
-                            _bench_windows,
-                            handle=h,
-                            py_bin=args.covex_py,
-                            model_dir=args.model_dir,
-                            client_cpus=client_cpu_map[name],
-                            concurrency=conc,
-                        )
-                        for name, h in all_w1.items()
-                    }
-                    for name, f in futs.items():
-                        bench_w1[name][f"c{conc}"] = f.result()
-            wave1_results = {"parity": parity_w1, "throughput": bench_w1}
+            w1 = _gate_and_bench_wave(
+                stock_arm="stock-c8",
+                stock_handle=stock_h,
+                cand_handles=c_map,
+                client_cpus=client_cpu_map,
+                concs=(1, 8),
+            )
+            wave1_results = {"parity": w1["parity"], "throughput": w1["throughput"]}
     finally:
         stock_h.stop()
 
@@ -1197,31 +1682,17 @@ def main() -> int:
         w2_client_cpus = {"stock-c32": "96-107", "dynfa-t2048-c32": "108-119", "dynfa-t4096-c32": "120-131"}
         with _managed_servers(wave2_specs) as w2_map:
             stock32 = w2_map["stock-c32"]
-            parity_w2 = {}
-            for cname in ("dynfa-t2048-c32", "dynfa-t4096-c32"):
-                parity_w2[cname] = _check_live_tier1_parity(
-                    eval_mod, stock32, w2_map[cname], out_dir / f"parity_{cname}.json"
-                )
-            bench_w2: dict[str, Any] = {name: {} for name in w2_map}
-            for conc in (16, 32):
-                if args.soft_deadline_uptime_s - _uptime_seconds() < 300:
-                    wave2_results["partial_stop"] = f"Stopped before c{conc} due to soft deadline"
-                    break
-                with ThreadPoolExecutor(max_workers=len(w2_map)) as pool:
-                    futs = {
-                        name: pool.submit(
-                            _bench_windows,
-                            handle=h,
-                            py_bin=args.covex_py,
-                            model_dir=args.model_dir,
-                            client_cpus=w2_client_cpus[name],
-                            concurrency=conc,
-                        )
-                        for name, h in w2_map.items()
-                    }
-                    for name, f in futs.items():
-                        bench_w2[name][f"c{conc}"] = f.result()
-            wave2_results = {"skipped": False, "parity": parity_w2, "throughput": bench_w2}
+            w2 = _gate_and_bench_wave(
+                stock_arm="stock-c32",
+                stock_handle=stock32,
+                cand_handles={k: w2_map[k] for k in ("dynfa-t2048-c32", "dynfa-t4096-c32")},
+                client_cpus=w2_client_cpus,
+                concs=(16, 32),
+                soft_deadline_s=args.soft_deadline_uptime_s,
+            )
+            wave2_results = {"skipped": False, "parity": w2["parity"], "throughput": w2["throughput"]}
+            if w2["partial_stop"] is not None:
+                wave2_results["partial_stop"] = w2["partial_stop"]
 
     summary = {
         "model": EXPECTED_MODEL_REPO,
@@ -1233,42 +1704,7 @@ def main() -> int:
     }
     _write_json(out_dir / "step1_summary.json", summary)
 
-    lines = [
-        "# Llama-3.1-8B-Instruct Step 1 Results",
-        "",
-        f"- Stock: `{prov['commits']['stock_vllm_neuron']}`, COVEX: `{prov['commits']['covex_neuron']}`",
-        f"- NKI old: `{prov['commits']['nki_old']}`, NKI fixed: `{prov['commits']['nki_fixed']}`",
-        f"- Phase 1A gate passed: `{phase1a['gate_passed']}`",
-        "",
-        "| Wave / Concurrency | Arm | Stock tok/s | Arm tok/s | Ratio | Arm p90 TTFT/TPOT (ms) | Tier 1 Boundary Verdict |",
-        "|---|---|---:|---:|---:|---|---|",
-    ]
-    w1_thr = wave1_results.get("throughput", {})
-    w1_par = wave1_results.get("parity", {})
-    for conc in ("c1", "c8"):
-        st = w1_thr.get("stock-c8", {}).get(conc, {}).get("median_output_tok_s")
-        for arm in ("dynfa-t2048-c8", "dynfa-t4096-c8", "normfuse-c8"):
-            m = w1_thr.get(arm, {}).get(conc, {})
-            val = m.get("median_output_tok_s")
-            ratio = round(val / st, 4) if (st and val) else None
-            lat = f"{m.get('p90_ttft_ms')}/{m.get('p90_tpot_ms')}" if m else "—"
-            ver = w1_par.get(arm, {}).get("boundary_16", {}).get("verdict", "—")
-            lines.append(f"| W1 / {conc} | {arm} | {st} | {val} | {ratio} | {lat} | {ver} |")
-
-    if not wave2_results.get("skipped"):
-        w2_thr = wave2_results.get("throughput", {})
-        w2_par = wave2_results.get("parity", {})
-        for conc in ("c16", "c32"):
-            st = w2_thr.get("stock-c32", {}).get(conc, {}).get("median_output_tok_s")
-            for arm in ("dynfa-t2048-c32", "dynfa-t4096-c32"):
-                m = w2_thr.get(arm, {}).get(conc, {})
-                val = m.get("median_output_tok_s")
-                ratio = round(val / st, 4) if (st and val) else None
-                lat = f"{m.get('p90_ttft_ms')}/{m.get('p90_tpot_ms')}" if m else "—"
-                ver = w2_par.get(arm, {}).get("boundary_16", {}).get("verdict", "—")
-                lines.append(f"| W2 / {conc} | {arm} | {st} | {val} | {ratio} | {lat} | {ver} |")
-
-    (out_dir / "STEP1_REPORT.md").write_text("\n".join(lines) + "\n")
+    (out_dir / "STEP1_REPORT.md").write_text(render_step1_report(summary))
     print(f"[done] Wrote {out_dir / 'STEP1_REPORT.md'}", flush=True)
     return 0
 

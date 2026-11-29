@@ -233,6 +233,7 @@ def test_summarize_bench_windows_handles_real_vllm_schema_without_p90_keys():
     windows = [
         {
             "output_throughput": 120.0,
+            "output_lens": [3, 3, 3, 3],
             "ttfts": [0.10, 0.20, 0.30, 0.40],
             "itls": [[0.010, 0.010], [0.020, 0.020], [0.030, 0.030], [0.040, 0.040]],
             "median_ttft_ms": 250.0,
@@ -243,6 +244,7 @@ def test_summarize_bench_windows_handles_real_vllm_schema_without_p90_keys():
         },
         {
             "output_throughput": 140.0,
+            "output_lens": [3, 3, 3, 3, 3, 3],
             "ttfts": [0.50, 0.60, 0.70, 0.80, 0.90, 1.00],
             "itls": [
                 [0.050, 0.050],
@@ -269,6 +271,8 @@ def test_summarize_bench_windows_handles_real_vllm_schema_without_p90_keys():
     assert summary["p90_tpot_ms"] == 91.0
     assert summary["p99_tpot_ms"] == 99.1
     assert summary["median_itl_ms"] == 55.0
+    assert summary["pooled_ttft_samples"] == 10
+    assert summary["pooled_tpot_samples"] == 10
 
 
 def test_run_step1_guards_c32_kv_cap_and_profile_env(tmp_path: Path):
@@ -307,3 +311,253 @@ def test_run_step1_guards_c32_kv_cap_and_profile_env(tmp_path: Path):
     saved = runner._preserve_neffs(cache_root, tmp_path / "saved")
     assert list(saved.keys()) == ["nested/model.neff"]
     assert saved["nested/model.neff"].read_bytes() == b"NEFF"
+
+
+def test_parity_gate_blocks_natural_failure_and_report_never_shows_pass():
+    runner = _load_runner()
+    rep_fail = {
+        "boundary_16": {"verdict": "TIER1_EXACT_PASS"},
+        "natural_20": {"verdict": "TIER1_MISMATCH"},
+    }
+    gate = runner.evaluate_parity_gate(rep_fail, require_natural=True)
+    assert gate["passed"] is False
+    assert gate["verdict"] == "TIER1_FAIL"
+    assert gate["failed_suites"] == ["natural_20"]
+
+    rep_missing_nat = {"boundary_16": {"verdict": "TIER1_EXACT_PASS"}}
+    assert runner.evaluate_parity_gate(rep_missing_nat, require_natural=True)["passed"] is False
+
+    rep_pass = {
+        "boundary_16": {"verdict": "TIER1_EXACT_PASS"},
+        "natural_20": {"verdict": "TIER1_EXACT_PASS"},
+    }
+    assert runner.evaluate_parity_gate(rep_pass, require_natural=True)["passed"] is True
+
+    summary = {
+        "provenance": {
+            "stock_vllm_neuron": "e16d424",
+            "covex_neuron": "abc1234",
+            "nki_old": "726c501",
+            "nki_fixed": "34a3336",
+        },
+        "phase1a": {"gate_passed": True},
+        "wave1": {
+            "parity": {
+                "dynfa-t2048-c8": rep_fail,
+                "dynfa-t4096-c8": rep_pass,
+                "normfuse-c8": rep_pass,
+            },
+            "throughput": {
+                "stock-c8": {
+                    "c8": {"median_output_tok_s": 500.0, "p90_ttft_ms": 100.0, "p90_tpot_ms": 12.0},
+                },
+                "dynfa-t2048-c8": {
+                    "c8": {"median_output_tok_s": 999.0, "p90_ttft_ms": 50.0, "p90_tpot_ms": 6.0},
+                },
+                "dynfa-t4096-c8": {
+                    "c8": {"median_output_tok_s": 600.0, "p90_ttft_ms": 95.0, "p90_tpot_ms": 10.0},
+                },
+                "normfuse-c8": {
+                    "c8": {"median_output_tok_s": 510.0, "p90_ttft_ms": 99.0, "p90_tpot_ms": 11.8},
+                },
+            },
+        },
+        "wave2": {"skipped": True},
+    }
+    report = runner.render_step1_report(summary)
+    t2048_c8_line = next(line for line in report.splitlines() if "| W1 / c8 | dynfa-t2048-c8 |" in line)
+    assert "INELIGIBLE" in t2048_c8_line
+    assert "TIER1_FAIL (natural_20)" in t2048_c8_line
+    assert "1.998" not in t2048_c8_line
+    assert "| TIER1_EXACT_PASS |" not in t2048_c8_line
+
+
+def test_stock_profile_gate_requires_prefill_decode_and_all_ranks():
+    runner = _load_runner()
+    decode_only = {
+        "summary_ranks_exported": list(range(8)),
+        "total_executions": 50,
+        "graphs": [{"neff_name": "decode.neff", "executions": 50, "median_duration_ms": 11.0}],
+    }
+    with pytest.raises(RuntimeError, match="both decode and prefill"):
+        runner.validate_stock_profile_gate(decode_only)
+
+    missing_ranks = {
+        "summary_ranks_exported": [0, 1, 2],
+        "total_executions": 58,
+        "graphs": [
+            {"neff_name": "decode.neff", "executions": 50, "median_duration_ms": 11.0},
+            {"neff_name": "prefill.neff", "executions": 8, "median_duration_ms": 95.0},
+        ],
+    }
+    with pytest.raises(RuntimeError, match="summary ranks incomplete"):
+        runner.validate_stock_profile_gate(missing_ranks)
+
+    valid_hashed_names = {
+        "summary_ranks_exported": list(range(8)),
+        "total_executions": 56,
+        "graphs": [
+            {"neff_name": "subgraph_a.neff", "executions": 48, "median_duration_ms": 11.1},
+            {"neff_name": "subgraph_b.neff", "executions": 8, "median_duration_ms": 98.4},
+        ],
+    }
+    res = runner.validate_stock_profile_gate(valid_hashed_names)
+    assert res["passed"] is True
+    assert res["decode_graph"] == "subgraph_a.neff"
+    assert res["prefill_graph"] == "subgraph_b.neff"
+
+
+def test_flags_off_speed_gate_checks_tolerance():
+    runner = _load_runner()
+    ok = runner.validate_flags_off_speed({"median_output_tok_s": 560.0}, {"median_output_tok_s": 549.0})
+    assert ok["passed"] is True
+    assert ok["ratio"] == pytest.approx(549.0 / 560.0, abs=1e-4)
+
+    too_slow = runner.validate_flags_off_speed({"median_output_tok_s": 560.0}, {"median_output_tok_s": 520.0})
+    assert too_slow["passed"] is False
+    assert too_slow["diff_pct"] < -3.0
+
+
+def test_validate_bench_window_rejects_incomplete_errors_or_short_outputs():
+    runner = _load_runner()
+
+    def _valid():
+        return {
+            "completed": 4,
+            "failed": 0,
+            "errors": ["", "", "", ""],
+            "input_lens": [1024, 1024, 1024, 1024],
+            "output_lens": [256, 256, 256, 256],
+            "total_output_tokens": 1024,
+            "output_throughput": 550.0,
+            "ttfts": [0.1, 0.2, 0.3, 0.4],
+            "itls": [[0.01], [0.01], [0.01], [0.01]],
+        }
+
+    runner.validate_bench_window(_valid(), expected_num_prompts=4)
+
+    bad_completed = _valid()
+    bad_completed["completed"] = 3
+    with pytest.raises(RuntimeError, match="completed="):
+        runner.validate_bench_window(bad_completed, expected_num_prompts=4)
+
+    bad_failed = _valid()
+    bad_failed["failed"] = 1
+    with pytest.raises(RuntimeError, match="failed"):
+        runner.validate_bench_window(bad_failed, expected_num_prompts=4)
+
+    bad_error = _valid()
+    bad_error["errors"][2] = "ReadTimeout"
+    with pytest.raises(RuntimeError, match="request errors"):
+        runner.validate_bench_window(bad_error, expected_num_prompts=4)
+
+    bad_out_len = _valid()
+    bad_out_len["output_lens"][1] = 128
+    with pytest.raises(RuntimeError, match="output_lens"):
+        runner.validate_bench_window(bad_out_len, expected_num_prompts=4)
+
+    bad_raw = _valid()
+    bad_raw.pop("ttfts")
+    with pytest.raises(RuntimeError, match="raw ttfts"):
+        runner.validate_bench_window(bad_raw, expected_num_prompts=4)
+
+
+def test_summarize_bench_windows_exact_tpot_and_no_fake_p90_fallback():
+    runner = _load_runner()
+    # Multi-token streamed chunks: 2 ITL events summing to 0.10s for 11 output tokens -> 0.10 / (11 - 1) = 10 ms/tok.
+    chunked_win = [
+        {
+            "output_throughput": 500.0,
+            "output_lens": [11, 11],
+            "ttfts": [0.1, 0.2],
+            "itls": [[0.05, 0.05], [0.10, 0.10]],
+        }
+    ]
+    res_chunked = runner.summarize_bench_windows(chunked_win, concurrency=2)
+    assert res_chunked["p50_tpot_ms"] == 15.0
+    assert res_chunked["p90_tpot_ms"] == 19.0
+    assert res_chunked["p50_tpot_ms"] != 75.0
+
+    # Explicit request latencies formula: (latency - ttft) / (out_len - 1)
+    lat_win = [
+        {
+            "output_throughput": 500.0,
+            "output_lens": [11, 11],
+            "ttfts": [0.1, 0.2],
+            "latencies": [0.20, 0.40],
+        }
+    ]
+    res_lat = runner.summarize_bench_windows(lat_win, concurrency=2)
+    assert res_lat["p50_tpot_ms"] == 15.0
+    assert res_lat["p90_tpot_ms"] == 19.0
+    assert res_lat["median_itl_ms"] is None
+
+    # Missing raw latency arrays must report None rather than substituting p99_* or median_* for p90_*.
+    summary_only_win = [
+        {
+            "output_throughput": 500.0,
+            "median_ttft_ms": 100.0,
+            "p99_ttft_ms": 999.0,
+            "median_tpot_ms": 10.0,
+            "p99_tpot_ms": 99.0,
+        }
+    ]
+    res_missing = runner.summarize_bench_windows(summary_only_win, concurrency=1)
+    assert res_missing["p90_ttft_ms"] is None
+    assert res_missing["p90_tpot_ms"] is None
+    assert res_missing["p50_ttft_ms"] is None
+    assert res_missing["p50_tpot_ms"] is None
+
+
+def test_boundary_stage_fail_fast_terminates_siblings_and_preserves_timeout_logs(tmp_path: Path):
+    import os
+    import sys
+    import time
+
+    runner = _load_runner()
+    pid_file = tmp_path / "sibling.pid"
+    fail_fast_jobs = [
+        {
+            "name": "fail_fast",
+            "cmd": [sys.executable, "-c", "import sys; print('boom-err', flush=True); sys.exit(2)"],
+            "env": dict(os.environ),
+            "cwd": str(tmp_path),
+            "meta": {"core": 0},
+        },
+        {
+            "name": "slow_sibling",
+            "cmd": [
+                sys.executable,
+                "-c",
+                f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)",
+            ],
+            "env": dict(os.environ),
+            "cwd": str(tmp_path),
+            "meta": {"core": 1},
+        },
+    ]
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="fail_fast rc=2"):
+        runner.run_boundary_stage("test_fail_fast", fail_fast_jobs, tmp_path / "logs1", timeout_s=30.0, poll_interval_s=0.05)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    if pid_file.is_file():
+        sib_pid = int(pid_file.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(sib_pid, 0)
+
+    timeout_jobs = [
+        {
+            "name": "hang_job",
+            "cmd": [sys.executable, "-c", "import time; print('partial-before-timeout', flush=True); time.sleep(10)"],
+            "env": dict(os.environ),
+            "cwd": str(tmp_path),
+            "meta": {"core": 0},
+        }
+    ]
+    logs2 = tmp_path / "logs2"
+    with pytest.raises(RuntimeError, match="timed out: hang_job"):
+        runner.run_boundary_stage("test_timeout", timeout_jobs, logs2, timeout_s=0.5, poll_interval_s=0.05)
+    saved_log = (logs2 / "hang_job.log").read_text()
+    assert "partial-before-timeout" in saved_log
+    assert "[TIMEOUT after" in saved_log
