@@ -88,6 +88,10 @@ class Qwen3ForCausalLM(nn.Module):
             is QuantScheme.MXFP8_DYNAMIC_PER_TOKEN_CHANNELWISE
         ):
             from .model_mxfp8 import Qwen3ForCausalLMMxfp8 as Model
+        elif quant_spec is not None and quant_spec.get_scheme(
+            layer_index=None, prefix=""
+        ) is QuantScheme.FP8_STATIC_PER_TENSOR:
+            from .model_static_fp8 import Qwen3ForCausalLMStaticFp8 as Model
         else:
             from .model import Qwen3ForCausalLM as Model
         return Model
