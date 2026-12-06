@@ -7,8 +7,13 @@ urllib3>=2.6.0
 libtorch-neuronx-lite
 
 # Neuron toolchain (compiler/kernels)
-neuronx-cc
-nki
+# Constrained to the Neuron SDK 2.33.1 toolchain expected by vllm-neuron 0.29.0's
+# libtorch-neuronx-lite (2.13.x): nki>=0.8 and neuronx-cc>=2.29 drop the .colz
+# native-kernel artifacts referenced during NEFF compilation (NCC_EVRF059).
+# Note: upstream-main leaves these unpinned; keep this ceiling on sync merges
+# until upstream bumps libtorch-neuronx-lite to SDK 2.34+.
+neuronx-cc<2.29
+nki<0.8
 
 # vLLM installation
 vllm==0.29.0

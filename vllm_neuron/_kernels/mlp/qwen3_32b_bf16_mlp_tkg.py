@@ -32,6 +32,7 @@ enabled by default. It is gated behind ``VLLM_NEURON_QWEN3_INTREE_MLP_BF16``
 
 from __future__ import annotations
 
+import nki
 import nki.isa as nisa
 import nki.language as nl
 
