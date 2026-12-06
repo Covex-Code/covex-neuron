@@ -1,4 +1,4 @@
-**COVEX Neuron** is a throughput-optimized fork of [vllm-project/vllm-neuron](https://github.com/vllm-project/vllm-neuron) by [HolboxAI](https://github.com/HolboxAI) for AWS Trainium (`git clone https://github.com/HolboxAI/covex-neuron.git && cd covex-neuron && pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .`). Only changes verified at **≥5% faster** than stock `vllm-neuron` with matching accuracy are included; everything else runs stock `vllm-neuron`.
+**COVEX Neuron** is a throughput-optimized fork of [vllm-project/vllm-neuron](https://github.com/vllm-project/vllm-neuron) by [HolboxAI](https://github.com/HolboxAI) for AWS Trainium (`git clone https://github.com/Covex-Code/covex-neuron.git && cd covex-neuron && pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .`). Only changes verified at **≥5% faster** than stock `vllm-neuron` with matching accuracy are included; everything else runs stock `vllm-neuron`.
 
 | Model | Stock `vllm-neuron` | COVEX Neuron | Gain |
 |---|---|---|---|
@@ -8,6 +8,19 @@
 | Qwen3-VL-32B-Instruct | – | – | – |
 | Qwen3-Embedding-8B | – | – | – |
 | Qwen3-ASR-1.7B (`trn2.48xlarge`, c8) | 136.50 audio-s/s | 184.08 audio-s/s | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
+
+## Amazon Ergo AgentX Baseline Curve
+
+16 Trainium2 chips (`trn2.48xlarge`, `TP=64, DCP=8`), 1 hour per point ([results](benchmarks/results/2026-12-05-ergo-agentx-baseline.md)):
+
+| Concurrency | Baseline build | Baseline (`P90 tok/s/u`) | COVEX `main` (`P90 tok/s/u`) | Gain |
+|---|---|---:|---:|---|
+| c1 | `TP=64, DCP=8`, `bf16` KV | 14.0 | 14.0 (baseline) | – |
+| c4 | `TP=64, DCP=8`, `bf16` KV | 11.5 | 11.5 (baseline) | – |
+| c8 | `TP=64, DCP=8`, `bf16` KV | 4.34 | 4.34 (baseline) | – |
+| c16 | `TP=64, DCP=8`, `bf16` KV | 0.97 | 0.97 (baseline) | – |
+| c24 | `TP=64, DCP=8`, `bf16` KV | – | – | – |
+| c32 | `TP=64, DCP=8`, `bf16` KV | – | – | – |
 
 ---
 
