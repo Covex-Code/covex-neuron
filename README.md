@@ -18,14 +18,14 @@
 
 Served on **8 Trainium2 chips** (`TP=32` logical NeuronCores at `LNC=2`, half a `trn2.48xlarge`) using [`covex-trnrt`](https://github.com/HolboxAI/covex-trnrt/tree/a7df0227), a fork of [RunAnywhere's `trnrt`](https://github.com/RunanywhereAI/trnrt) (Apache-2.0) on `zai-org/GLM-5.3-Flash` (`eb9eb208`, FP8 weights and FP8 KV cache, 1M context).
 
-**Covex C32 Result (`2026-11-30`, [`covex-trnrt` @ `0407396`](https://github.com/HolboxAI/covex-trnrt/commit/040739601a9abda4108e7fa90b7978367800f5ce), real lossless acceptance):**
+**Covex C32 Result (`2026-11-30`, shipped in [`covex-trnrt` @ `dc973a2`](https://github.com/HolboxAI/covex-trnrt/commit/dc973a2525804ea8aee3f80c661eb3188b89aaa4), real lossless acceptance):**
 
 | Configuration (`C32`, same `trn2.48xlarge`) | P90 Interactivity (`tok/s/user`) | Profiling OK / Errors | Warmup OK / Errors | Prefix-Cache Hit | 5-Shot GSM8K | Artifact |
 |---|---:|---:|---:|---:|---:|---|
 | Same-box baseline (`throughput` preset) | `10.80` (`10.798`) | `1,306 / 0` | `129 / 225` | `91.51%` | `97.57%` | [`2026-11-30-glm-5.3-flash-agentx-c32.md`](benchmarks/results/2026-11-30-glm-5.3-flash-agentx-c32.md) |
 | **Covex (`LPM` + `TLRU` + strided checkpoints)** | **`10.83` (`10.829`, `+0.29%`)** | **`1,375 / 0`** | `137 / 217` | **`92.22%`** | **`97.57%`** | [`2026-11-30-glm-5.3-flash-agentx-c32.md`](benchmarks/results/2026-11-30-glm-5.3-flash-agentx-c32.md) |
 
-*At `C32`, preserving strided dominated checkpoints with LPM scheduling and TLRU eviction maintained P90 interactivity (`+0.29%`) while increasing total throughput and tokens per dollar by **+7.8%** on the same box (`39.54` output `tok/s/chip`, `5,498.8` total `tok/s/chip` including cached input; warmup errors reflect `agentx-harness` phase-boundary stream cutoffs, with `0` errors in the 1-hour scored `profiling` window).*
+*At `C32`, preserving strided dominated checkpoints with LPM scheduling and TLRU eviction maintained P90 interactivity (`+0.29%`) while increasing total throughput and tokens per dollar by **+7.8%** on the same box (`39.54` vs. `36.88` output `tok/s/chip`, `5,498.8` vs. `5,102.3` total `tok/s/chip` including cached input). Zero errors occurred in the 1-hour scored `profiling` window (`217 / 354` Covex and `225 / 354` stock `InvalidInferenceResultError` records occurred during `warmup`, cause open). Measured on the `0.2.0`-based local campaign commit `0407396` prior to porting the `RadixCache` change cleanly to [`dc973a2`](https://github.com/HolboxAI/covex-trnrt/commit/dc973a2525804ea8aee3f80c661eb3188b89aaa4) (`main` [`a7df022`](https://github.com/HolboxAI/covex-trnrt/commit/a7df0227773701921cd2e070bd1aa4ae3b3c37a4)).*
 
 **Historical C1–C32 Reference Series ([RunAnywhere `trnrt` 0.2.0, `2026-11-25`](https://github.com/HolboxAI/covex-trnrt/blob/a7df0227/docs/RESULTS.md#agentx-1), 8 Trainium2 chips):**
 
@@ -49,7 +49,7 @@ Models below are served in-tree by this repository (`Covex-Code/covex-neuron`, t
 | **Llama-3.1-8B-Instruct** | Text | Supported on `Trn2` & `Trn3`; `C1–C32` P90 sweep pending. | [examples](examples/vllm_neuron/models/llama3/) |
 | **gpt-oss-20b** | Text (MoE) | Supported on `Trn2` & `Trn3`; `C1–C32` P90 sweep pending. | [examples](examples/vllm_neuron/models/gpt_oss/20b/) |
 | **Qwen3-VL-32B-Instruct** | Multimodal | Supported on `Trn2` & `Trn3`; `C1–C32` P90 sweep pending. | [examples](examples/vllm_neuron/models/qwen3_vl/) |
-| **Qwen3-Embedding-8B** | Embedding | Supported on `Trn2` & `Trn3`; `C1–C32` P90 latency sweep pending. | [example](examples/vllm_neuron/models/llama3/run_embedding.py) |
+| **Qwen3-Embedding-8B** | Embedding | Supported on `Trn2` & `Trn3`; `C1–C32` P90 latency sweep pending. | [recipe](docs/model-recipes/qwen3-embedding-8b.md) |
 
 *Additional opt-in scheduler flags (`kv_cache_overcommit` and configurable linear prefill bucketing, evaluated on Qwen3-4B in [`2026-11-30-kv-overcommit-2c2d-qwen3-4b.md`](benchmarks/results/2026-11-30-kv-overcommit-2c2d-qwen3-4b.md)) are available in-tree.*
 
@@ -58,6 +58,8 @@ Models below are served in-tree by this repository (`Covex-Code/covex-neuron`, t
 ## Run a Model
 
 ### 1. Core & Multimodal Models (`Covex-Code/covex-neuron`)
+
+> **Known issue on `dc3603e`:** Until the companion SDK/import fix PR merges, fresh installs hit an unpinned `nki` / `neuronx-cc` version mismatch and a missing `import nki` in `vllm_neuron/_kernels/mlp/qwen3_32b_bf16_mlp_tkg.py` (see PR #2).
 
 ```bash
 git clone https://github.com/Covex-Code/covex-neuron.git
@@ -75,7 +77,7 @@ vllm serve openai/gpt-oss-20b \
 bash examples/covex/qwen3_asr_two_replicas/serve.sh
 ```
 
-### 2. GLM-5.3-Flash (`covex-trnrt` @ `0407396`)
+### 2. GLM-5.3-Flash (`covex-trnrt` @ `dc973a2`)
 
 Follow the container build and compile-cache steps in [`covex-trnrt/benchmarks/README.md`](https://github.com/HolboxAI/covex-trnrt/blob/a7df0227/benchmarks/README.md) (`zai-org/GLM-5.3-Flash` @ `eb9eb208`), then launch the verified C32 configuration ([result details](benchmarks/results/2026-11-30-glm-5.3-flash-agentx-c32.md)):
 
