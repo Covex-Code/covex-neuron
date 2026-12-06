@@ -1,29 +1,66 @@
-# Benchmark protocol
+# Benchmark Standard & Results Index
 
-Use this for every COVEX vs stock vllm-neuron comparison.
+`Covex-Code/covex-neuron` serves as the central benchmark results hub across Covex's AWS Trainium inference work — covering both in-tree `vllm-neuron` models and companion serving engines such as [`covex-trnrt`](https://github.com/HolboxAI/covex-trnrt/tree/a7df0227).
 
-0. **The base commit is in the table.** A/B is flag off vs flag on at one commit of `main`, and `git rev-parse HEAD` goes into the results file and the README row. Optionally also compare against the latest vllm-neuron release tag, since that is what users install.
-1. **One instance, one SDK.**
-   - Run baseline and change back to back on the same instance.
-   - Record the instance type, region, Neuron SDK version, `neuronx-cc` version and the vllm-neuron base commit (`git rev-parse upstream-main`).
-2. **The baseline is the same code with the flag off.**
-   - Same branch, `COVEX_*` / `VLLM_NEURON_*` flag set to `0`.
-   - Or the `upstream-main` commit the PR is based on.
-3. **Identical server arguments.**
-   - Copy the full `vllm serve ...` command into the results file.
-   - Use the same compiled-artifact cache policy. Warm up both sides before measuring.
-4. **The workload:**
-   - **LLMs:** `vllm bench serve` at 1k/1k and 8k/1k, random or ShareGPT, at concurrency 1, 8, 32 and 64 where KV allows. Use at least 10 × concurrency prompts.
-   - **Also run 1k in / 190 out at concurrency 8, 16 and 32.** This is the shape used in vllm-neuron issue #76 and PR #77, so results compare directly with upstream numbers.
-   - **Accuracy for default-on changes:** use the full standard set, not a sample (e.g. LibriSpeech test-clean, all 2,620 utterances; full GSM8K).
-   - **ASR / multimodal:** the model's standard set (e.g. LibriSpeech) at concurrency 1, 4 and 8.
-5. **Metrics to report:**
-   - output tok/s (or audio-s/s)
-   - total tok/s
-   - TTFT p50/p90
-   - ITL/TPOT p50/p90
-   - E2E p50
-   - the accuracy check
-6. **Repeats:** 3 runs per side. Report the median.
+---
 
-Results files go in `benchmarks/results/`. Each has a header with the settings above, then a table per concurrency with baseline, change and delta.
+## 1. Standard C1–C32 P90 Reporting Convention
+
+Use this reporting convention for every new benchmark point and optimization comparison.
+
+### Default Concurrency Grid
+
+Run across **`C ∈ {1, 4, 8, 16, 24, 32}`** concurrent sessions/requests. If KV memory or hardware limits cap concurrency earlier, report up to the maximum valid concurrency and state the cap explicitly.
+
+### Modality-Specific Headline Metrics
+
+Lead headline tables with the user-perceived **P90 metric** for each modality, and keep pricing out of `README.md` headlines:
+
+| Modality | Headline Metric in `README.md` | Formula / Definition | Companion Metrics in Result File |
+|---|---|---|---|
+| **Streaming generation (LLMs & VLMs)** | **P90 interactivity (`tok/s/user`)** | `1000 / P90(request ITL in ms)` ([`score.py`](https://github.com/HolboxAI/covex-trnrt/blob/a7df0227/benchmarks/agentx/score.py)). Excludes time to first token. | TTFT p50/p90 (`s`), E2E p50/p90 (`s`), `output_tok_s_per_chip`, `total_tok_s_per_chip` (if prefix-cached), request/error counts by phase, accuracy |
+| **Embeddings** | **P90 request latency (`ms`)** | End-to-end 90th-percentile request latency at each concurrency | p50 latency (`ms`), throughput (`seq/s` and `seq/s/chip`), cosine / retrieval accuracy |
+| **Speech / Transcription (ASR)** | **P90 transcription latency (`ms`)** | End-to-end 90th-percentile transcription latency (plus TTFT/ITL for streaming chat) | Audio throughput (`audio-s/s`), p50 latency (`ms`), WER on full evaluation set |
+
+### Provenance, Error Accounting & Pricing Rules
+
+1. **Every published row traces to a pushed commit and raw artifact.** Record:
+   - `model` and Hugging Face `checkpoint_revision`
+   - `engine_repository` and pushed `commit_sha` (no unpushed local commits)
+   - `instance_type`, `chips_used`, parallelism (`TP` / `EP` / `LNC`), `neuron_sdk`, and `neuronx-cc` version
+   - exact server launch command, client command, workload/dataset, and scorer script
+2. **Same-instance A/B for optimization claims.**
+   - Run baseline (`flag=0` or base commit) and candidate back-to-back on the same instance with identical compile-cache warm-up and server settings.
+   - Report the median of 3 runs for short fixed-shape benchmarks, or full 1-hour valid submissions (`valid_submission: true`) for AgentX.
+3. **Report request and error counts by phase.**
+   - Separate **`profiling`** (`profiling_ok` / `profiling_err`) from **`warmup`** (`warmup_ok` / `warmup_err`).
+   - Headline result tables require **`0` `profiling` inference errors** (`profiling_err == 0`, `valid_submission == true` where applicable). Warmup-boundary stream cancellations (such as `agentx-harness` warmup cutoffs) must be disclosed in the result file alongside the profiling counts.
+4. **Distinguish real model outputs from synthetic draft acceptance.**
+   - Any run using unverified draft tokens (e.g., `--spec-synth-al` / `latency-golden`) returns text that is not the model's and must be explicitly labeled **`synthetic draft acceptance (unverified text, benchmark-only)`**, separate from **`real` lossless acceptance** rows.
+5. **Label derived numbers and pricing explicitly.**
+   - Keep `$/hr` pricing out of `README.md` headlines. Inside detailed result files, label each price basis explicitly (e.g., AWS EC2 Capacity Block `$2.235/chip-hr`, SemiAnalysis modeled TCO `$0.58/chip-hr`, or dated region Spot price) and mark any back-calculated `tok/s/chip` or repriced column as **`derived`**.
+
+---
+
+## 2. How to Contribute a Result
+
+Researchers working either in `Covex-Code/covex-neuron` or in a companion engine repository (such as `covex-trnrt`) publish verified measurements through one workflow:
+
+1. **Push the measured engine code** to a branch or commit on its public repository so `commit_sha` is reproducible.
+2. **Add the result report and machine-readable summary** under `benchmarks/results/<YYYY-MM-DD>-<model>-<topic>.md` (and `.json`), including all provenance fields, phase-split request/error counts, accuracy verification, and exact commands.
+3. **Update the Published Results Index below** (and `README.md` / [`COVEX_CHANGES.md`](../COVEX_CHANGES.md) when promoting a headline model point or merged `vllm-neuron` optimization).
+4. **Sign off commits (`git commit -s`)** and open a pull request against `main` following [`CONTRIBUTING-COVEX.md`](../CONTRIBUTING-COVEX.md). Documentation-only index updates that do not alter `vllm_neuron/` runtime code use the `no-perf-change` label.
+
+---
+
+## 3. Published Results Index
+
+| Date | Model | Engine & Pinned Commit | Chips (`trn2.48xlarge`) | Workload | Concurrency | Headline Result | Profiling OK / Err | Accuracy | Artifact |
+|---|---|---|---:|---|---|---|---:|---|---|
+| `2026-11-30` | `zai-org/GLM-5.3-Flash` (`eb9eb208`, FP8) | [`covex-trnrt` @ `0407396`](https://github.com/HolboxAI/covex-trnrt/commit/040739601a9abda4108e7fa90b7978367800f5ce) (`real` acceptance) | 8 (`TP=32`, LNC2) | AgentX (`1M` ctx, 1h) | `C32` | **P90 `10.829` vs. `10.798` `tok/s/user`** (`+0.29%`); `+7.8%` total `tok/$` (`8.857M` vs. `8.218M` @ CB) | `1,375 / 0` *(warmup: `137 / 217`)* | `97.57%` GSM8K, needle pass | [`2026-11-30-glm-5.3-flash-agentx-c32.md`](results/2026-11-30-glm-5.3-flash-agentx-c32.md) · [`.json`](results/2026-11-30-glm-5.3-flash-agentx-c32.json) |
+| `2026-11-25` | `zai-org/GLM-5.3-Flash` (`eb9eb208`, FP8) | [RunAnywhere `trnrt` 0.2.0 (`a7df022`)](https://github.com/HolboxAI/covex-trnrt/blob/a7df0227/docs/RESULTS.md#agentx-1) | 8 (`TP=32`, LNC2) | AgentX (`1M` ctx, 1h) | `C1, C4, C8` *(synthetic AL)*; `C16, C24, C32` *(real)* | P90 `66.3, 51.3, 27.6` *(synthetic)*; `14.2, 11.5, 10.7` `tok/s/user` *(real)* | `valid_submission` | `97.42%–97.57%` GSM8K *(real builds)* | [Upstream `RESULTS.md`](https://github.com/HolboxAI/covex-trnrt/blob/a7df0227/docs/RESULTS.md#agentx-1) · [summary](results/2026-11-30-glm-5.3-flash-agentx-c32.md#2-historical-c1c32-agentx-reference-series-runanywhere-upstream-trnrt-2026-11-25) |
+| `2026-12-03` | `Amazon-FMR/Ergo` (`746d7568`, MXFP4→FP8) | [`covex-trnrt` PR #4 @ `587f3a6`](https://github.com/HolboxAI/covex-trnrt/pull/4) *(experimental)* | 16 (`TP=64`, LNC2) | Device verification (`LLMEngine`) | `C1` (3 prompts) | Functional bring-up; AgentX `C1–C32` P90 **pending** | `3 / 0` | 4-layer `48/48` greedy match; 64-layer 3/3 answers | [`covex-trnrt` PR #4](https://github.com/HolboxAI/covex-trnrt/pull/4) |
+| `2026-11-28` | `Qwen/Qwen3-ASR-1.7B` (BF16) | `covex-neuron` @ `adcc0cb` (`2×TP4` proxy vs. `1×TP8` stock `e16d424`) | 2 (`2×TP4` vs. `TP8`, LNC2) | 100-clip audio (`transcribe` & `chat_stream`) | `C1, C8` | **C8 E2E P90 `403.4` vs. `565.9 ms`** (`184.08` vs. `136.50 audio-s/s`, **`+34.9%`**); C1 `186.5` vs. `162.9 ms` (`−10.2%` audio-s/s) | `300 / 0` per point | `2.70%` mean WER both arms | [`2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md`](results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md) |
+| `2026-11-24` | `Qwen/Qwen3-ASR-1.7B` (BF16) | `covex-neuron` (`VLLM_NEURON_ASR_AUDIO_MLP_NKI=1`) | 1 (`TP=2`, LNC2) | Audio encoder MLP A/B | `C1, C4, C8` | `+18%` `audio-s/s` at C8, TTFT `−25%` to `−46%` *(in review)* | – | WER unchanged | [`2026-11-24-qwen3-asr-1.7b-audio-mlp-nki.md`](results/2026-11-24-qwen3-asr-1.7b-audio-mlp-nki.md) |
+| `2026-11-26` | `Qwen/Qwen3-32B` (BF16) | `covex-neuron` `0.29.0.1.2.0` (stock `NF.mlp`) | 4 (`TP=8`, LNC2) | Fixed `16×128` smoke baseline | `C1, C2, C4, C8` | Stock output `49.8 / 98.1 / 181.4 / 327.8 tok/s` (ITL mean `19.8–22.9 ms`) | `48 / 0` per point | Stock reference | [`2026-11-26-qwen3-32b-baseline.md`](results/2026-11-26-qwen3-32b-baseline.md) |
+| `2026-11-30` | `Qwen/Qwen3-4B` (BF16) | `covex-neuron` (`kv_cache_overcommit` + `bucket_step=256`) | 0.5 (`TP=1`, LNC2) | `llmbench` (`256–1536` in / `128` out) | `C4, C16, C32` | Output `+68.2%` at C16 (`106.0 → 178.3 tok/s`), `+57.7%` at C32 (`106.0 → 167.2 tok/s`), TTFT p50 `−80%` to `−88%` | `20 / 0` per cell *(1 pass)* | Opt-in scheduler flags | [`2026-11-30-kv-overcommit-2c2d-qwen3-4b.md`](results/2026-11-30-kv-overcommit-2c2d-qwen3-4b.md) |
