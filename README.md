@@ -1,14 +1,5 @@
 **COVEX Neuron** is a throughput-optimized fork of [vllm-project/vllm-neuron](https://github.com/vllm-project/vllm-neuron) by [Covex](https://github.com/Covex-Code) for AWS Trainium (`git clone https://github.com/Covex-Code/covex-neuron.git && cd covex-neuron && pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .`). Only changes verified at **≥5% faster** than stock `vllm-neuron` with matching accuracy are included; everything else runs stock `vllm-neuron` ([benchmarks](benchmarks/README.md)).
 
-| Model | Stock `vllm-neuron` | COVEX Neuron | Gain |
-|---|---|---|---|
-| Llama-3.1-8B-Instruct | – | – | – |
-| gpt-oss-20b | – | – | – |
-| Qwen3-32B | – | – | – |
-| Qwen3-VL-32B-Instruct | – | – | – |
-| Qwen3-Embedding-8B | – | – | – |
-| Qwen3-ASR-1.7B (`trn2.48xlarge`, 2 chips, c8) | 565.9 ms P90 (`136.50 audio-s/s`) | 403.4 ms P90 (`184.08 audio-s/s`) | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
-
 ## Amazon Ergo AgentX Baseline Curve
 
 16 Trainium2 chips (`trn2.48xlarge`, `TP=64, DCP=8`), 1 hour per point ([results](benchmarks/results/2026-12-05-ergo-agentx-baseline.md)):
@@ -34,6 +25,17 @@
 | c16 | `balanced` | 14.2 | 14.2 (baseline) | – |
 | c24 | `throughput` | 11.5 | 11.5 (baseline) | – |
 | c32 | `throughput` + `lpm` / `tlru` / `24G` / `strided=8192` | 10.80 | 10.83 | **+0.3% P90 (+7.8% tok/$)** |
+
+## Other Models (`vllm-neuron`)
+
+| Model | Stock `vllm-neuron` | COVEX Neuron | Gain |
+|---|---|---|---|
+| Llama-3.1-8B-Instruct | – | – | – |
+| gpt-oss-20b | – | – | – |
+| Qwen3-32B | – | – | – |
+| Qwen3-VL-32B-Instruct | – | – | – |
+| Qwen3-Embedding-8B | – | – | – |
+| Qwen3-ASR-1.7B (`trn2.48xlarge`, 2 chips, c8) | 565.9 ms P90 (`136.50 audio-s/s`) | 403.4 ms P90 (`184.08 audio-s/s`) | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
 
 ---
 
