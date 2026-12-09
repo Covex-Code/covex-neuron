@@ -18,5 +18,5 @@
 
 ## Limits
 
-- `c24` (`238.2 s`) and `c32` (`241.1 s`) did not complete a 1-hour (`>= 3,500 s`) profiling window because uncapped warmup consumed `85m` and `3h17m` respectively; they are omitted from the `README.md` table pending full 1-hour reruns.
+- `c24` (`238.2 s`) and `c32` (`241.1 s`) did not complete a 1-hour (`>= 3,500 s`) profiling window. Their uncapped warmups were long (`85m` and `3h17m`), but the windows ended early because of a scheduler livelock with `kv_cache_overcommit`: once the KV cache was full, a prompt that could not get blocks made every step schedule nothing (`c24`: 33 requests in the first 4 minutes, then 52 minutes with nothing scheduled). Full 1-hour reruns with the fix are in [`2026-12-06-ergo-agentx-c24-c32.md`](2026-12-06-ergo-agentx-c24-c32.md).
 - `c1` had 1 profiling error (`InvalidInferenceResultError` on `profiling_index=0`, `381,374` input tokens); `c4, c8, c16` completed full 1-hour windows with `0` profiling errors.

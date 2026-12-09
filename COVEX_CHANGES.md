@@ -6,6 +6,7 @@ Every change COVEX carries on top of upstream, in one place, so customers know w
 |---|---|---|---|---|---|
 | Qwen3-ASR audio-encoder MLP on the nkilib NKI kernel | `VLLM_NEURON_ASR_AUDIO_MLP_NKI` | Qwen3-ASR | +18% audio-s/s at concurrency 8, TTFT −25% to −46% ([results](benchmarks/results/2026-11-24-qwen3-asr-1.7b-audio-mlp-nki.md)) | Candidate: not yet sent | In review |
 | Qwen3-ASR as two TP4 replicas behind a round-robin proxy, instead of one TP8 server ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh)); no engine code change | None: opt in by serving with the recipe | – | +34.9% audio-s/s at concurrency 8, −10.2% at concurrency 1, same WER ([results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) | COVEX-only: a deployment recipe, not engine code | This PR |
+| Scheduler: with `kv_cache_overcommit`, run decodes while a prompt that cannot get KV blocks waits, instead of scheduling nothing | None: active only with `"kv_cache_overcommit": true` (off by default) | – (any model with overcommit on) | Ergo AgentX `c24` / `c32` run full hours (P90 0.567 / 0.461 `tok/s/user`) instead of stalling after 4 min ([results](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md)) | COVEX-only: `kv_cache_overcommit` is not in upstream | This PR |
 
 **Upstream status values:**
 - **Candidate:** generally useful, to be sent to vllm-project/vllm-neuron.
