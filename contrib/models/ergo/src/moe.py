@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo mixture of experts: sigmoid router, 256 non-gated ReLU^2 experts each
+followed by its own RMSNorm, and a shared expert with its own RMSNorm.
+
+Layout (TP world of W cores):
+
+* Router weights on every core; each core routes all tokens (fp32 maths).
+* Routed experts: expert parallel, ``E / W`` whole experts per core, so the
+  per-expert RMSNorm (applied to each expert's output before the weighted sum)
+  needs nothing from other cores. Weights are FP8 (e4m3) plus one fp32 scale
+  per output row: the exact image of the MXFP4 checkpoint (``mxfp4.py``).
+* Shared expert: TP over its intermediate dim; returns a partial sum.
+
+``forward`` returns two partial sums, ``(routed, shared)``: the caller reduces
+both over the cores in one collective, then applies ``shared_norm`` to the
+shared part (its RMSNorm needs the full sum) and adds the two.
+"""
+
+import logging
+import os
+
+import torch
+from torch import nn
+from vllm.distributed.parallel_state import get_tp_group
+
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
+from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
+    set_weight_loader,
+    sharding_weight_loader,
+)
+
+from .config import ErgoConfig
+
+# Routed experts run on two NKI kernels: the block-sparse prefill kernel
+# (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
+# kernel (kernels/moe_tkg.py) for up to 32. Other sizes, and every size with
+# VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
+# dense-masked torch path: every local expert on every token.
+_REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
+_TKG_MAX_T = 32
+_PREFILL_MIN_T = 129
+_PREFILL_BLOCK = 256
+from .mxfp4 import MAX_SHIFT, mxfp4_to_fp8_rows
+
+logger = logging.getLogger(__name__)
+
+
+def relu2(x: torch.Tensor) -> torch.Tensor:
+    return torch.relu(x).square()
+
+
+def route(
+    x: torch.Tensor,
+    router_weight: torch.Tensor,
+    router_bias: torch.Tensor,
+    top_k: int,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ergo's router. Returns ``(topk_weights fp32 [T, k], topk_ids [T, k])``.
+
+    Same maths as the reference: fp32 logits from bf16 operands, sigmoid,
+    the bias only picks the experts, renormalise, scale, round to bf16.
+    """
+    logits = x.float() @ router_weight.float()
+    scores = torch.sigmoid(logits)
+    ids = torch.topk(scores + router_bias, top_k, dim=-1).indices
+    w = torch.gather(scores, 1, ids)
+    w = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * scale
+    return w.to(x.dtype).float(), ids
+
+
+def dense_routing(weights: torch.Tensor, ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """``[T, E]`` fp32 with each token's routing weight on its chosen experts, 0 elsewhere."""
+    dense = torch.zeros(ids.shape[0], num_experts, dtype=torch.float32, device=ids.device)
+    return dense.scatter(1, ids, weights)
+
+
+def expert_ffn(
+    x: torch.Tensor,
+    up_w: torch.Tensor,
+    up_s: torch.Tensor,
+    down_w: torch.Tensor,
+    down_s: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """One expert on all tokens: ``rmsnorm(relu2(x Wu) Wd) * g``, fp32 ``[T, H]``.
+
+    ``up_w [H, I]`` / ``down_w [I, H]`` are FP8 with per-output-column scales
+    (powers of two, so scaling the bf16 product is exact).
+    """
+    h = (x @ up_w.to(x.dtype)) * up_s.to(x.dtype)
+    h = relu2(h)
+    y = (h @ down_w.to(x.dtype)).float() * down_s
+    y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
+    return y * norm_w
+
+
+# ---------------------------------------------------------------------------
+# Weight loaders (rank is a Python int at load time)
+# ---------------------------------------------------------------------------
+
+
+def _ep_rows(slice_obj, rank: int, n: int) -> torch.Tensor:
+    return slice_obj[rank * n : (rank + 1) * n]
+
+
+def _expert_fp8_loader(n_local: int, stats: dict) -> SafetensorsWeightLoader:
+    """[blocks, scales] -> FP8 ``[n_local, in, out]`` (transposed for ``x @ W``)."""
+
+    def transform(slices, rank):
+        blocks = _ep_rows(slices[0], rank, n_local)
+        scales = _ep_rows(slices[1], rank, n_local)
+        out = []
+        for e in range(n_local):  # one expert at a time keeps host memory small
+            w, _, n_clamped = mxfp4_to_fp8_rows(blocks[e], scales[e])
+            stats["clamped"] = stats.get("clamped", 0) + n_clamped
+            out.append(w.t().contiguous())
+        return torch.stack(out)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _expert_scale_loader(n_local: int) -> SafetensorsWeightLoader:
+    """scales -> fp32 ``[n_local, out]`` row scale ``2 ** (max(s) - 5 - 127)``."""
+
+    def transform(slices, rank):
+        s = _ep_rows(slices[0], rank, n_local).to(torch.int32)
+        S = s.amax(dim=-1) - MAX_SHIFT
+        return torch.exp2((S - 127).to(torch.float32))
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _ep_loader(n_local: int, dtype: torch.dtype) -> SafetensorsWeightLoader:
+    return SafetensorsWeightLoader(
+        transform=lambda slices, rank: _ep_rows(slices[0], rank, n_local).to(dtype)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Module
+# ---------------------------------------------------------------------------
+
+
+class ErgoMoE(nn.Module):
+    def __init__(self, config: ErgoConfig):
+        super().__init__()
+        self.tp_group = get_tp_group()
+        tp = self.tp_group.world_size
+        H, E, I = config.hidden_size, config.num_experts, config.moe_intermediate_size
+        Is = config.shared_intermediate_size
+        assert E % tp == 0, f"{E} experts do not split over {tp} cores"
+        assert Is % tp == 0
+        self.num_experts = E
+        self.num_local = El = E // tp
+        self.top_k = config.num_experts_per_tok
+        self.scale = float(config.moe_routed_scaling_factor)
+        self.eps = config.rms_norm_eps
+        self.dtype = config.torch_dtype
+        self.load_stats: dict = {}
+        fp8 = torch.float8_e4m3fn
+
+        # Router: gate_kernel is stored (in, out) = [H, E].
+        self.router_weight = nn.Parameter(torch.empty(H, E, dtype=self.dtype))
+        self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
+
+        # Routed experts, this core's slice.
+        self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
+        self.up_scale = nn.Parameter(torch.empty(El, I, dtype=torch.float32))
+        self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
+        self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
+        self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
+        set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
+        set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
+        set_weight_loader(self.up_scale, _expert_scale_loader(El))
+        set_weight_loader(self.down_scale, _expert_scale_loader(El))
+        set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
+
+        # Shared expert: stored (in, out); TP over the intermediate dim.
+        n = Is // tp
+        self.shared_up = nn.Parameter(torch.empty(H, n, dtype=self.dtype))
+        self.shared_down = nn.Parameter(torch.empty(n, H, dtype=self.dtype))
+        self.shared_norm_weight = nn.Parameter(torch.ones(H, dtype=torch.float32))
+        set_weight_loader(self.shared_up, sharding_weight_loader(shard_dim=1, shard_size=n, num_shards=tp))
+        set_weight_loader(self.shared_down, sharding_weight_loader(shard_dim=0, shard_size=n, num_shards=tp))
+
+    def mappings(self, prefix: str, ckpt: str) -> dict:
+        f = f"{ckpt}.feed_forward"
+        p = f"{prefix}.mlp"
+        return {
+            f"{p}.router_weight": f"{f}.gate_kernel",
+            f"{p}.router_bias": f"{f}.router_bias",
+            f"{p}.up_weight": [f"{f}.up_proj", f"{f}.up_proj_scale"],
+            f"{p}.up_scale": f"{f}.up_proj_scale",
+            f"{p}.down_weight": [f"{f}.down_proj", f"{f}.down_proj_scale"],
+            f"{p}.down_scale": f"{f}.down_proj_scale",
+            f"{p}.expert_norm": f"{f}.expert_output_norm.scale",
+            f"{p}.shared_up": f"{f}.shared_up_proj",
+            f"{p}.shared_down": f"{f}.shared_down_proj",
+            f"{p}.shared_norm_weight": f"{f}.shared_expert_output_norm.scale",
+        }
+
+    def shared_norm(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
+        return x * self.shared_norm_weight
+
+    def _routed_tkg(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Local experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg import ergo_moe_tkg_ctl_kernel
+
+        active = (comb != 0).any(dim=0)                                   # [El]
+        El = active.shape[0]
+        key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
+        ids = torch.argsort(key).to(torch.int32).view(1, El, 1)          # busy experts first
+        out = wrap_nki(ergo_moe_tkg_ctl_kernel)[2](
+            x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
+            up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
+            dge="auto", nbuf=6,
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        y = out.sum(0).transpose(1, 2) * self.down_scale.unsqueeze(2)    # [El, H, T]
+        y = torch.where(active.view(-1, 1, 1), y, 0.0)  # skipped: never written
+        r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
+        w = comb.t() * r                                                  # [El, T]
+        return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
+
+    def _routed_blocksparse(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Local experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
+        import vllm_neuron.functional as NF
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_cte import ergo_moe_cte_kernel
+
+        aff, tok, blk, cond = NF.build_blockwise_mapping(
+            expert_affinities=comb,
+            num_local_experts=self.num_local,
+            num_experts_per_token=self.top_k,
+            block_size=_PREFILL_BLOCK,
+            moe_group=self.tp_group,
+            tp_degree=1,
+        )
+        cond = torch.cat([cond, cond.new_zeros(2)])
+        # The kernel reads the gate/up scale as [E, 2, I]; Ergo has no gate.
+        up_s = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1)
+        out = wrap_nki(ergo_moe_cte_kernel)[2](
+            hidden_states=x,
+            expert_affinities_masked=aff.to(x.dtype),
+            up_weight=self.up_weight,
+            up_scale=up_s,
+            down_weight=self.down_weight,
+            down_scale=self.down_scale.view(self.num_local, 1, -1),
+            expert_norm=self.expert_norm,
+            token_position_to_id=tok,
+            block_to_expert=blk,
+            conditions=cond,
+            block_size=_PREFILL_BLOCK,
+            num_static_block=0,
+            eps=self.eps,
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        return out.float()
+
+    def forward(self, x: torch.Tensor, token_mask=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
+        bucket padding. Returns partial sums (fp32 routed, bf16 shared)."""
+        weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
+        if token_mask is not None and token_mask.shape[0] == x.shape[0]:
+            weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
+        comb = dense_routing(weights, ids, self.num_experts)          # [T, E]
+        if self.tp_group.world_size > 1:
+            comb = shard_select(comb, 1, self.tp_group)               # [T, El]
+
+        T = x.shape[0]
+        if not _REFERENCE and T >= _PREFILL_MIN_T:
+            routed = self._routed_blocksparse(x, comb)
+        elif not _REFERENCE and T <= _TKG_MAX_T:
+            routed = self._routed_tkg(x, comb)
+        else:
+            routed = self._routed_reference(x, comb)
+        shared = relu2(x @ self.shared_up) @ self.shared_down
+        return routed, shared
+
+    def _routed_reference(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Every local expert on every token, in torch. fp32 ``[T, H]``."""
+        routed = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float32, device=x.device)
+        for e in range(self.num_local):
+            y = expert_ffn(
+                x,
+                self.up_weight[e],
+                self.up_scale[e],
+                self.down_weight[e],
+                self.down_scale[e],
+                self.expert_norm[e],
+                self.eps,
+            )
+            routed = routed + y * comb[:, e : e + 1]
+        return routed
