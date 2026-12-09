@@ -8,11 +8,8 @@ process only.
 """
 
 import importlib.util
-import os
 import pathlib
 import sys
-
-os.environ.setdefault("VLLM_NEURON_CPU_MODE", "1")
 
 
 def _load_from_src():

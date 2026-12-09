@@ -17,8 +17,22 @@ VALIDATED_DCP = 8
 SUPPORTED_KV_CACHE_DTYPES = ("auto", "bfloat16")
 
 
-def validate(hf_config: PretrainedConfig, tp: int, dcp: int, kv_cache_dtype: str) -> None:
+def validate(
+    hf_config: PretrainedConfig, tp: int, dcp: int, kv_cache_dtype: str, lnc: int = 2
+) -> None:
     """Raise ValueError, with the fix, for settings Ergo cannot run with; warn for untested ones."""
+    if lnc != 2:
+        raise ValueError(
+            f"Ergo's MoE kernels split each expert over the 2 physical cores of a logical "
+            f"NeuronCore, got NEURON_LOGICAL_NC_CONFIG={lnc}. Use NEURON_LOGICAL_NC_CONFIG=2 "
+            f"(the trn2 default)."
+        )
+    if hf_config.global_attention_every_n_layers < 2:
+        raise ValueError(
+            "Ergo needs layer 0 to be a sliding-window layer (the MoE padding mask reads its "
+            f"slot mapping), got global_attention_every_n_layers="
+            f"{hf_config.global_attention_every_n_layers}."
+        )
     experts = hf_config.num_experts
     q_heads = hf_config.num_attention_heads
     kv_heads = hf_config.num_key_value_heads
@@ -96,6 +110,8 @@ class ErgoForCausalLM(nn.Module):
         from vllm.config import get_current_vllm_config
         from vllm.distributed.parallel_state import get_dcp_group, get_tp_group
 
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
         from .model import ErgoForCausalLM as Model
 
         if neuron_config is None:
@@ -105,5 +121,6 @@ class ErgoForCausalLM(nn.Module):
             tp=get_tp_group().world_size,
             dcp=get_dcp_group().world_size,
             kv_cache_dtype=get_current_vllm_config().cache_config.cache_dtype,
+            lnc=get_logical_nc_config(),
         )
         return Model.from_configs(hf_config, neuron_config)

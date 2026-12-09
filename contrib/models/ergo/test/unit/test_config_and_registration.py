@@ -95,3 +95,14 @@ def test_untested_split_warns(caplog):
     with caplog.at_level(logging.WARNING):
         validate(hf_config(), tp=64, dcp=1, kv_cache_dtype="bfloat16")
     assert "untested" in caplog.text
+
+
+def test_lnc_other_than_2_is_refused():
+    with pytest.raises(ValueError, match="NEURON_LOGICAL_NC_CONFIG=2"):
+        validate(hf_config(), tp=64, dcp=8, kv_cache_dtype="auto", lnc=1)
+
+
+def test_global_layer_0_is_refused():
+    cfg = ErgoHFConfig(**{**HF_CONFIG, "global_attention_every_n_layers": 1})
+    with pytest.raises(ValueError, match="layer 0"):
+        validate(cfg, tp=64, dcp=8, kv_cache_dtype="auto")

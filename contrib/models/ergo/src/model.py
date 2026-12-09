@@ -19,6 +19,7 @@ Layout on one trn2.48xlarge (TP = 64 logical cores):
 Reference for the maths: transformers ``models/ergo/modeling_ergo.py``.
 """
 
+import hashlib
 import logging
 import math
 import os
@@ -52,6 +53,17 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 1  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
+
+
+def _checkpoint_fingerprint(path: str) -> str:
+    """Short id of a checkpoint: its real path plus the size and mtime of its config and index."""
+    h = hashlib.sha1(os.path.realpath(path).encode())
+    for name in ("config.json", "model.safetensors.index.json"):
+        f = os.path.join(path, name)
+        if os.path.exists(f):
+            st = os.stat(f)
+            h.update(f"{name}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:10]
 
 
 # =============================================================================
@@ -767,21 +779,25 @@ class ErgoForCausalLM(nn.Module):
                 m.update(layer.mlp.mappings(p, c))
         return m
 
-    def _shard_cache_path(self) -> str | None:
+    def _shard_cache_path(self, checkpoint_path: str) -> str | None:
         """Per-rank cache of converted weights (MXFP4->FP8 done once), opt-in
-        via VLLM_NEURON_ERGO_SHARD_CACHE=<dir>. Bump _SHARD_LAYOUT when a
-        loader changes what it produces."""
+        via VLLM_NEURON_ERGO_SHARD_CACHE=<dir>. Keyed by the checkpoint, so
+        another checkpoint never loads these. Bump _SHARD_LAYOUT when a loader
+        changes what it produces."""
         root = os.environ.get("VLLM_NEURON_ERGO_SHARD_CACHE")
         if not root:
             return None
-        tag = f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
+        tag = (
+            f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
+            f"_{_checkpoint_fingerprint(checkpoint_path)}"
+        )
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 
     def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:
         from safetensors.torch import load_file, save_file
 
         self.model.rotary_emb.materialize()
-        cached = self._shard_cache_path()
+        cached = self._shard_cache_path(checkpoint_path)
         if cached and os.path.exists(cached):
             state = load_file(cached, device=str(device) if device.type == "cpu" else "cpu")
             logger.info("[ergo] rank %d: weights from shard cache %s", self.rank, cached)
@@ -790,6 +806,14 @@ class ErgoForCausalLM(nn.Module):
             state = checkpoint.load_sharded_pipelined(
                 self.rank, self.world_size, self, self._mappings(), device
             ).state_dict
+            flushed = sum(
+                getattr(layer.mlp, "load_stats", {}).get("clamped", 0) for layer in self.model.layers
+            )
+            if flushed:
+                logger.warning(
+                    "[ergo] rank %d: %d MXFP4 blocks lie more than 13 binades below their "
+                    "row's largest block and were set to zero", self.rank, flushed,
+                )
             if cached:
                 os.makedirs(os.path.dirname(cached), exist_ok=True)
                 save_file({k: v.detach().cpu().contiguous() for k, v in state.items()}, cached + ".tmp")

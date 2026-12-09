@@ -11,7 +11,9 @@ by a bf16 one directly. So each row is rebased to one exponent ``S``:
 and ``code * 2**(s - S)`` is stored as FP8. Trn2's e4m3 (max 240, subnormals
 down to 2**-9) holds every such value exactly while ``s - S`` lies in [-8, 5],
 a window of 14 binades. Ergo's rows span at most 11 (measured), so the
-conversion is lossless; rows that would not fit are counted and clamped.
+conversion is lossless. Blocks more than 13 binades below their row's largest
+are counted and set to zero (their values are below e4m3's smallest step at
+that row scale).
 
 Layout (as released): ``blocks`` uint8 ``[..., out, in // 2]`` with the even
 input in the low nibble, ``scales`` uint8 ``[..., out, in // 32]``, bias 127.
@@ -53,7 +55,7 @@ def mxfp4_to_fp8_rows(
         ``(w_fp8 [..., R, K] float8_e4m3fn, row_scale [..., R] float32, n_clamped)``
         with ``w = w_fp8.float() * row_scale[..., None]`` equal to the MXFP4
         value. ``n_clamped`` counts 32-blocks that fell outside the window
-        (0 for Ergo; such blocks underflow towards zero).
+        (0 for Ergo); they are set to zero.
     """
     assert blocks.dtype == torch.uint8 and scales.dtype == torch.uint8
     *lead, R, Kh = blocks.shape
@@ -63,7 +65,8 @@ def mxfp4_to_fp8_rows(
     s = scales.to(torch.int16)
     S = s.amax(dim=-1, keepdim=True) - MAX_SHIFT           # [..., R, 1]
     shift = s - S                                          # [..., R, K/32] <= 5
-    n_clamped = int((shift < MIN_SHIFT).sum())
+    under = shift < MIN_SHIFT                              # below the window: flush to 0
+    n_clamped = int(under.sum())
     shift = shift.clamp(min=MIN_SHIFT)
 
     lut = _fp8_lut(blocks.device)                          # [14, 16]
@@ -73,6 +76,8 @@ def mxfp4_to_fp8_rows(
     # one shift per 32 inputs
     sh = (shift - MIN_SHIFT).to(torch.int64).repeat_interleave(MX_BLOCK, dim=-1)
     w = lut[sh, codes]                                     # uint8 [..., R, K]
+    if n_clamped:
+        w = w.masked_fill(under.repeat_interleave(MX_BLOCK, dim=-1), 0)  # 0x00 = +0.0
     row_scale = torch.exp2((S.squeeze(-1) - 127).to(torch.float32))
     return w.view(torch.float8_e4m3fn), row_scale, n_clamped
 

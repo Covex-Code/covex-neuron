@@ -70,8 +70,9 @@ vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo 
   layers' KV, which leaves room for a 512K context and about 3.2M KV tokens. Other splits are untested, and the factory warns.
 - **Prefill** runs in 2,048-token chunks; **decode** batches are padded to 1, 8, 16 or 32 sequences (padding rows route to no
   expert, so they cost little).
-- **`kv_cache_overcommit`** lets more sequences run than worst-case KV sizing allows; keep the scheduler fix from
-  `fix/overcommit-blocked-prefill` (see [COVEX_CHANGES.md](../../../COVEX_CHANGES.md)) when you use it.
+- **`kv_cache_overcommit`** lets more sequences run than worst-case KV sizing allows. Use it with the scheduler fix
+  in [#9](https://github.com/Covex-Code/covex-neuron/pull/9): without it, a prompt that cannot get KV blocks stalls
+  the server.
 - **Start-up time** (2026-12-08): 47 min with an empty compile cache, 29 min with a warm one, both with the converted weights
   already cached (`VLLM_NEURON_ERGO_SHARD_CACHE`). Without that cache, a start also converts the experts from MXFP4.
 
@@ -89,7 +90,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 
 | Environment variable | Default | Meaning |
 |---|---|---|
-| `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights; later starts skip the MXFP4 conversion |
+| `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
 ## Compatibility Matrix
@@ -119,7 +120,7 @@ The model card publishes no GSM8K score, so these are not compared with a refere
 
 AgentX (`semianalysis_cc_traces_weka_062126`, 512K context, one hour per point), P90 interactivity in tokens per second per user
 ([c1–c16](../../../benchmarks/results/2026-12-05-ergo-agentx-baseline.md),
-[c24–c32](../../../benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md)):
+c24–c32 with the scheduler fix in [#9](https://github.com/Covex-Code/covex-neuron/pull/9)):
 
 | Concurrency | c1 | c4 | c8 | c16 | c24 | c32 |
 |---|---:|---:|---:|---:|---:|---:|

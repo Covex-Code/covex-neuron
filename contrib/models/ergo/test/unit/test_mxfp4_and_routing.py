@@ -25,11 +25,14 @@ def test_conversion_is_exact_within_the_window(spread):
     assert torch.equal(w8.float() * row_scale[:, None], mxfp4_dequant_reference(blocks, scales))
 
 
-def test_blocks_outside_the_window_are_counted():
+def test_blocks_outside_the_window_are_flushed_to_zero():
     blocks, scales = random_mxfp4(4, 64, 127, 127)
     scales[:, 0] = 100  # 27 binades below the row maximum
-    _, _, clamped = mxfp4_to_fp8_rows(blocks, scales)
+    w8, row_scale, clamped = mxfp4_to_fp8_rows(blocks, scales)
     assert clamped == 4
+    w = w8.float() * row_scale[:, None]
+    assert (w[:, :32] == 0).all()  # the out-of-window block
+    assert torch.equal(w[:, 32:], mxfp4_dequant_reference(blocks, scales)[:, 32:])  # the rest stays exact
 
 
 def test_router_picks_top_k_and_renormalizes():

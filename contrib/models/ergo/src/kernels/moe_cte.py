@@ -48,7 +48,7 @@ _orig_down = _K.compute_down_proj_shard_on_intermediate
 def _load_up(gate_or_up, w, block_expert, cfg, num_shards, shard_id, load_dst=None):
     """Load this shard's slice of an ``[E, H, I]`` up weight in the library's
     SBUF layout ``[h_outer][TILE, h_inner, 1, I / num_shards]``."""
-    if len(w.shape) != 3:
+    if not _ctx or len(w.shape) != 3:
         return _orig_load_up(gate_or_up, w, block_expert, cfg, num_shards, shard_id, load_dst)
     _, H, I = w.shape
     per = I // num_shards
