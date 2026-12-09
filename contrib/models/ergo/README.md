@@ -107,16 +107,19 @@ Python 3.14.4.
 
 ## Accuracy
 
-On 2026-12-08, greedy decoding, the configuration above. These ran on the code before it moved into this folder (our
-fork, not public); the same code applied on this repository's `main` gave identical text on all 46 prompts compared. A
-rerun on this folder's code is pending.
+On 2026-12-09, greedy decoding, the configuration above, this folder's code.
 
 | Check | Result |
 |---|---|
-| GSM8K, all 1,319 test questions, reasoning off / on | **94.0 %** / **97.2 %** |
+| GSM8K, all 1,319 test questions, reasoning off / on | **93.9 %** / **97.0 %** |
 | Passkey in a haystack of 32K, 129K and 403K tokens, at 10 / 50 / 90 % depth | 12 / 12 |
 | Copy a 219-word passage out of 30K and 128K contexts | exact |
 | Tokenizer and chat template vs the checkpoint's files | 0 / 307 mismatches |
+
+GSM8K sends many requests at once, so which requests share a decode step, and with it the float rounding, changes from
+run to run. An earlier run (2026-12-08, the code before it moved here) scored 94.0 % / 97.2 %; 99 % / 97 % of its answers
+were the same text, and the scores differ by 2 questions each. Single requests (passkey, copy, short prompts) gave the same
+text in both runs.
 
 The model card publishes no GSM8K score, so these are not compared with a reference deployment.
 
