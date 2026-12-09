@@ -34,6 +34,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.sampling_params import SamplingType
 from vllm.tasks import SupportedTask
+from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
@@ -1537,6 +1538,26 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     @property
     def is_spec_decode(self) -> bool:
         return self.is_eagle3_spec or self.is_dflash_spec
+
+    def _group_cp(self, spec) -> tuple[int, int]:
+        """(cp_world_size, cp_rank) for one KV group. DCP shards only
+        full-attention KV; sliding-window groups stay replicated (vLLM's
+        dcp_world_size_for_kv_cache_spec), so their slots use CP size 1."""
+        if dcp_world_size_for_kv_cache_spec(spec, self.cp_world_size) > 1:
+            return self.cp_world_size, self.cp_rank
+        return 1, 0
+
+    def _check_dcp_shards_some_kv(self, specs) -> None:
+        """DCP shards only full-attention KV. With none, it saves no memory, and
+        vLLM 0.29 would size a single sliding-window group as if it were
+        sharded, so refuse it here."""
+        if self.cp_world_size > 1 and not any(
+            dcp_world_size_for_kv_cache_spec(s, self.cp_world_size) > 1 for s in specs
+        ):
+            raise ValueError(
+                "--decode-context-parallel-size > 1 shards only full-attention KV, "
+                "and this model has none. Use --decode-context-parallel-size 1."
+            )
 
     @property
     def cp_rank(self) -> int:
@@ -3837,6 +3858,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             block_size = kv_cache_group_spec.kv_cache_spec.block_size
             blk_table = self.input_batch.block_table[kv_cache_group_id]
             slot_mapping_np = np.zeros(total_tokens, dtype=np.int64)
+            group_cp, group_cp_rank = self._group_cp(kv_cache_group_spec.kv_cache_spec)
             _compute_slot_mapping_cpu(
                 # Pass the numpy view. The gather below indexes with a numpy index
                 # array, and a torch source sends it through torch dispatch instead.
@@ -3845,8 +3867,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 positions_np,
                 req_indices_np,
                 block_size,
-                cp_world_size=self.cp_world_size,
-                cp_rank=self.cp_rank,
+                cp_world_size=group_cp,
+                cp_rank=group_cp_rank,
                 cp_kv_cache_interleave_size=block_size,
             )
             slot_mapping_np[~real_mask_np] = PAD_SLOT_ID
@@ -4165,9 +4187,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             padded_req_indices = req_indices
             slot_positions = positions_np
 
-        for block_table in self.input_batch.block_table.block_tables:
+        for block_table, kv_group in zip(
+            self.input_batch.block_table.block_tables,
+            self.kv_cache_config.kv_cache_groups,
+            strict=True,
+        ):
             # Hybrid KV manager scales block_size per KV group. We need
             # to always use an interleave size equal to block_size
+            group_cp, group_cp_rank = self._group_cp(kv_group.kv_cache_spec)
             _compute_slot_mapping_cpu(
                 # Pass the numpy view. The gather below indexes with a numpy index
                 # array, and a torch source sends it through torch dispatch instead.
@@ -4176,8 +4203,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 slot_positions,
                 padded_req_indices,
                 block_table.block_size,
-                cp_world_size=self.cp_world_size,
-                cp_rank=self.cp_rank,
+                cp_world_size=group_cp,
+                cp_rank=group_cp_rank,
                 cp_kv_cache_interleave_size=block_table.block_size,
             )
         # Redirect padding writes to the reserved null block.
@@ -5315,8 +5342,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         blocks, padded up to the attention kernel's P_MAX tile divisibility
         (trimmed SWA block counts must produce S_ctx divisible by P_MAX). That
         window count is then clipped to the full-context block count
-        ``ceil(max_model_len / (block_size * dcp))`` because the InputBatch
-        block_table is only allocated that wide. The clip matters when
+        ``ceil(max_model_len / block_size)`` (sliding-window KV is replicated
+        under DCP, so not divided by it) because the InputBatch block_table is
+        only allocated that wide. The clip matters when
         ``sliding_window >= max_model_len`` (small / smoke configs, e.g.
         sliding_window == max_model_len == 128 with block_size=16: the window
         rounds 9 up to P_MAX-multiple 16, but the whole sequence is only 8
@@ -5345,15 +5373,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # widening it there only costs context and pushes the bucket off
         # batch-sharding. The gate is a proxy, not a proof: a batch-sharded
         # bucket whose s_prior / P_MAX is odd still resizes to 1. That needs a
-        # sliding_window outside [128, 255], which no current model has, and it
-        # degrades to the un-swizzle fallback rather than to a wrong result. The
-        # clip below still bounds the floor by the full-context width.
+        # sliding_window outside [128, 255], and the lnc * P_MAX rounding below
+        # covers it. The clip below still bounds the floor by the full-context
+        # width.
         lnc = get_logical_nc_config()
         if bs % lnc != 0:
             min_viable_blocks = (2 * lnc * P_MAX) // block_size
             num_swa_blocks = max(num_swa_blocks, min_viable_blocks)
-        dcp_block_size = block_size * max(self._dcp_size, 1)
-        full_ctx_blocks = (self.max_model_len + dcp_block_size - 1) // dcp_block_size
+        # The decode kernel may shard s_prior over the LNC cores even when bs is
+        # batch-shardable (seen at bs=32, window 512: 640 -> 320 per core), so
+        # keep s_prior a multiple of lnc * P_MAX.
+        blocks_per_lnc_pmax = lnc * P_MAX // block_size
+        num_swa_blocks = -(-num_swa_blocks // blocks_per_lnc_pmax) * blocks_per_lnc_pmax
+        # Sliding-window KV stays replicated under DCP (one rank holds every slot).
+        full_ctx_blocks = (self.max_model_len + block_size - 1) // block_size
         return min(num_swa_blocks, full_ctx_blocks)
 
     def _compute_swa_decode_tensors(
@@ -5763,7 +5796,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             ctx_for_blocks = (
                 ctx_bucket if ctx_bucket is not None else self.max_model_len
             )
-            dcp_block_size = block_size * max(self._dcp_size, 1)
+            dcp_block_size = block_size * self._group_cp(spec)[0]
             max_num_blocks_per_req = (
                 ctx_for_blocks + dcp_block_size - 1
             ) // dcp_block_size
@@ -11234,6 +11267,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     sliding_window=layer.sliding_window_size,
                 )
             all_kv_cache_specs[layer_name] = spec
+        self._check_dcp_shards_some_kv(all_kv_cache_specs.values())
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))
