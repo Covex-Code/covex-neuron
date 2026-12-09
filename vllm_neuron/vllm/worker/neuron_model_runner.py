@@ -5373,13 +5373,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # widening it there only costs context and pushes the bucket off
         # batch-sharding. The gate is a proxy, not a proof: a batch-sharded
         # bucket whose s_prior / P_MAX is odd still resizes to 1. That needs a
-        # sliding_window outside [128, 255], which no current model has, and it
-        # degrades to the un-swizzle fallback rather than to a wrong result. The
-        # clip below still bounds the floor by the full-context width.
+        # sliding_window outside [128, 255], and the lnc * P_MAX rounding below
+        # covers it. The clip below still bounds the floor by the full-context
+        # width.
         lnc = get_logical_nc_config()
         if bs % lnc != 0:
             min_viable_blocks = (2 * lnc * P_MAX) // block_size
             num_swa_blocks = max(num_swa_blocks, min_viable_blocks)
+        # The decode kernel may shard s_prior over the LNC cores even when bs is
+        # batch-shardable (seen at bs=32, window 512: 640 -> 320 per core), so
+        # keep s_prior a multiple of lnc * P_MAX.
+        blocks_per_lnc_pmax = lnc * P_MAX // block_size
+        num_swa_blocks = -(-num_swa_blocks // blocks_per_lnc_pmax) * blocks_per_lnc_pmax
         # Sliding-window KV stays replicated under DCP (one rank holds every slot).
         full_ctx_blocks = (self.max_model_len + block_size - 1) // block_size
         return min(num_swa_blocks, full_ctx_blocks)
