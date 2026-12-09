@@ -101,6 +101,10 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `trn2.48xlarge` | 2.33 | 0.29.0 / 0.29.0.1.2.0 | 3.14 | other TP/DCP | – | – | untested |
 | any | – | – | – | – | – | FP8 | not supported yet (refused by the factory) |
 
+All results below used the same image, `ami-0a26df1b2cb2612ec` (us-east-2, Neuron DLAMI with vLLM 0.29.0.1.2.0 and SDK
+2.33.1): `neuronx-cc` 2.28.7631.0, `nki` 0.7.0, `torch` 2.13.0, `transformers` 5.17.0, Neuron driver 2.31.8.0,
+Python 3.14.4.
+
 ## Accuracy
 
 On 2026-12-08, greedy decoding, the configuration above. These ran on the code before it moved into this folder (our
