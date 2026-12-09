@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Most decode steps a prompt that failed KV admission is held back before it is retried anyway.
+_BLOCKED_PREFILL_MAX_HOLD_STEPS = 32
+
 
 def _kv_capacity_guidance() -> str:
     """Return capacity guidance for the active KV budget policy."""
@@ -175,6 +178,11 @@ class NeuronScheduler(Scheduler):
         # Current scheduler state (updated after each schedule() call)
         self._state: SchedulerState = SchedulerState.IDLE
         self._kv_exhaustion_warned: bool = False
+        # kv_cache_overcommit only: a waiting prompt that failed KV admission,
+        # as (free blocks then, request id, decode steps held). See
+        # _hold_blocked_prefill.
+        self._blocked_prefill: tuple[int, str, int] | None = None
+        self._num_blocked_prefills: int = 0
 
         # Prefill-async pipeline (pure kv_producer only -- prefill-only, decode is
         # remote; kv_both is excluded because it decodes locally). A do_remote_decode
@@ -661,6 +669,32 @@ class NeuronScheduler(Scheduler):
                 return False
         return True
 
+    def _hold_blocked_prefill(self) -> bool:
+        """Whether to keep waiting prompts out of this step because the head failed KV admission.
+
+        With kv_cache_overcommit the worst-case concurrency cap is off, so a new prompt can fail
+        admission: upstream admits it only if its whole prompt fits in the free blocks
+        (scheduler_reserve_full_isl). A prefill step hides the decodes, so such a step schedules
+        nothing; the decodes holding the blocks never finish, and every later step repeats it.
+        AgentX at 24 users sat 52 minutes in that loop. After such a step, run decode
+        steps instead, and retry the prompt once blocks have been freed, the head has changed,
+        or after _BLOCKED_PREFILL_MAX_HOLD_STEPS steps. Call after Step 1 (head in holdback_queue).
+        """
+        if self._blocked_prefill is None:
+            return False
+        free_then, head_id, steps = self._blocked_prefill
+        head = self.holdback_queue[0].request_id if self.holdback_queue else None
+        if (
+            not self.running
+            or head != head_id
+            or steps >= _BLOCKED_PREFILL_MAX_HOLD_STEPS
+            or self.kv_cache_manager.block_pool.get_num_free_blocks() > free_then
+        ):
+            self._blocked_prefill = None
+            return False
+        self._blocked_prefill = (free_then, head_id, steps + 1)
+        return True
+
     def _is_prefill_request(self, request: Request) -> bool:
         """Check if a request is in prefill phase.
 
@@ -1136,7 +1170,8 @@ class NeuronScheduler(Scheduler):
             self.holdback_queue.append(self.waiting.popleft())
 
         # Step 2: Selectively restore based on can_schedule()
-        while self.holdback_queue:
+        hold_prefills = self.kv_cache_overcommit and self._hold_blocked_prefill()
+        while self.holdback_queue and not hold_prefills:
             if self.can_schedule(self.holdback_queue[0]):
                 self.waiting.append(self.holdback_queue.popleft())
             else:
@@ -1150,12 +1185,14 @@ class NeuronScheduler(Scheduler):
         has_prefill_waiting = bool(self.waiting) or has_ready_structured_output_waiting
         can_start_prefill = (
             has_prefill_waiting
+            and not hold_prefills  # a held prompt: keep decoding, start no other prefill
             and not self.at_capacity
             and not self.has_prefill_in_running
             and self._kv_in_use() < self._max_kv_concurrent
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
+        new_prefill_step = False
         if self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
             running_holdback = [
@@ -1194,6 +1231,7 @@ class NeuronScheduler(Scheduler):
             )
         elif can_start_prefill:
             # 3.2 New requests waiting for prefill - hide decode requests
+            new_prefill_step = True
             running_holdback = self.running
             self.running = []
             if has_structured_output_waiting:
@@ -1302,6 +1340,31 @@ class NeuronScheduler(Scheduler):
         self.running = self.running + running_holdback
         while self.holdback_queue:
             self.waiting.append(self.holdback_queue.popleft())
+        if (
+            self.kv_cache_overcommit
+            and new_prefill_step
+            and running_holdback
+            and self.waiting
+            and scheduler_output.total_num_scheduled_tokens == 0
+        ):
+            # The prompt failed KV admission with the decodes hidden: run them next.
+            head = self.waiting.peek_request()
+            self._blocked_prefill = (
+                self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                head.request_id,
+                0,
+            )
+            self._num_blocked_prefills += 1
+            log = logger.warning if self._num_blocked_prefills == 1 else logger.debug
+            log(
+                "Prefill of %s deferred: its prompt did not get KV blocks "
+                "(%d free); running %d decode request(s) until blocks are freed "
+                "(kv_cache_overcommit; %d deferral(s) so far).",
+                head.request_id,
+                self._blocked_prefill[0],
+                len(running_holdback),
+                self._num_blocked_prefills,
+            )
         # Restore the structured-output grammar waiters held back in Step 3.5.
         for req in skipped_holdback:
             self.skipped_waiting.add_request(req)
