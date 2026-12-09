@@ -55,8 +55,8 @@ def mxfp4_to_fp8_rows(
     Returns:
         ``(w_fp8 [..., R, K] float8_e4m3fn, row_scale [..., R] float32, n_clamped)``
         with ``w = w_fp8.float() * row_scale[..., None]`` equal to the MXFP4
-        value. ``n_clamped`` counts 32-blocks that fell outside the window
-        (0 for Ergo); they are set to zero.
+        value, except in 32-blocks that fall outside the window: those are
+        set to zero, and ``n_clamped`` counts them.
     """
     assert blocks.dtype == torch.uint8 and scales.dtype == torch.uint8
     *lead, R, Kh = blocks.shape
