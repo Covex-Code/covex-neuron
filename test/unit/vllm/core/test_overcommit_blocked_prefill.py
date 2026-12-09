@@ -11,6 +11,8 @@ then a 900-token prompt (57 blocks) arrives.
     pytest test/unit/vllm/core/test_overcommit_blocked_prefill.py
 """
 
+import json
+
 import pytest
 import torch
 from vllm.config import (
@@ -39,9 +41,33 @@ BLOCK, NUM_BLOCKS, MAX_LEN, CHUNK, MAX_SEQS = 16, 100, 1600, 256, 8
 STALLED = 200  # this many steps in a row that schedule nothing = stuck
 
 
-def make_scheduler() -> NeuronScheduler:
+# A tiny local model config, so the test needs no network: the scheduler never runs the model.
+TINY_OPT = {
+    "architectures": ["OPTForCausalLM"],
+    "model_type": "opt",
+    "hidden_size": 16,
+    "ffn_dim": 32,
+    "num_attention_heads": 2,
+    "num_hidden_layers": 1,
+    "vocab_size": 50272,
+    "max_position_embeddings": 2048,
+    "word_embed_proj_dim": 16,
+}
+
+
+@pytest.fixture
+def model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(TINY_OPT))
+    return str(tmp_path)
+
+
+def make_scheduler(model_dir: str, overcommit: bool = True) -> NeuronScheduler:
     model = ModelConfig(
-        model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=MAX_LEN
+        model=model_dir,
+        dtype="float16",
+        seed=42,
+        max_model_len=MAX_LEN,
+        skip_tokenizer_init=True,
     )
     sched = SchedulerConfig(
         max_num_seqs=MAX_SEQS,
@@ -59,7 +85,7 @@ def make_scheduler() -> NeuronScheduler:
     )
     neuron = {
         "neuron_config": {
-            "kv_cache_overcommit": True,
+            "kv_cache_overcommit": overcommit,
             "num_batched_tokens_buckets": [CHUNK],
             "num_seqs_buckets": [1, MAX_SEQS],
         }
@@ -121,32 +147,45 @@ def step(scheduler: NeuronScheduler) -> int:
     return out.total_num_scheduled_tokens
 
 
-def run_blocked_prompt() -> tuple[int, int]:
-    """Returns (unfinished requests, longest run of steps that scheduled nothing)."""
+def four_decoding(model_dir: str, overcommit: bool = True) -> NeuronScheduler:
+    """A scheduler whose 4 requests have been prefilled and are decoding (84 of 100 blocks held)."""
     init_none_hash(sha256)
-    scheduler = make_scheduler()
+    scheduler = make_scheduler(model_dir, overcommit)
     for i in range(4):
         scheduler.add_request(make_request(f"a{i}", 300, i + 1, 300))
     for _ in range(40):  # prefill the four (two chunks each), then a few decodes
         step(scheduler)
+    return scheduler
+
+
+def run_blocked_prompt(model_dir: str, overcommit: bool = True) -> tuple[int, int, NeuronScheduler]:
+    """Returns (unfinished requests, longest run of steps that scheduled nothing, scheduler)."""
+    scheduler = four_decoding(model_dir, overcommit)
     scheduler.add_request(make_request("big", 900, 9, 50))
     empty = longest = steps = 0
     while scheduler.get_num_unfinished_requests() and steps < 20000 and empty < STALLED:
         empty = empty + 1 if step(scheduler) == 0 else 0
         longest = max(longest, empty)
         steps += 1
-    return scheduler.get_num_unfinished_requests(), longest
+    return scheduler.get_num_unfinished_requests(), longest, scheduler
 
 
-def test_blocked_prompt_waits_while_decodes_run():
-    unfinished, longest_empty = run_blocked_prompt()
+def test_blocked_prompt_waits_while_decodes_run(model_dir):
+    unfinished, longest_empty, _ = run_blocked_prompt(model_dir)
     assert unfinished == 0
     assert longest_empty <= 1
 
 
-def test_without_the_hold_the_scheduler_stalls(monkeypatch: pytest.MonkeyPatch):
+def test_without_the_hold_the_scheduler_stalls(model_dir, monkeypatch: pytest.MonkeyPatch):
     # The bug this fix addresses: with the hold disabled, nothing is ever scheduled again.
     monkeypatch.setattr(NeuronScheduler, "_hold_blocked_prefill", lambda self: False)
-    unfinished, longest_empty = run_blocked_prompt()
+    unfinished, longest_empty, _ = run_blocked_prompt(model_dir)
     assert unfinished > 0
     assert longest_empty >= STALLED
+
+
+def test_without_overcommit_nothing_is_held(model_dir):
+    unfinished, _, scheduler = run_blocked_prompt(model_dir, overcommit=False)
+    assert unfinished == 0
+    assert scheduler._num_blocked_prefills == 0
+

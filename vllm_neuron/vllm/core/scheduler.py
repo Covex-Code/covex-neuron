@@ -1185,6 +1185,7 @@ class NeuronScheduler(Scheduler):
         has_prefill_waiting = bool(self.waiting) or has_ready_structured_output_waiting
         can_start_prefill = (
             has_prefill_waiting
+            and not hold_prefills  # a held prompt: keep decoding, start no other prefill
             and not self.at_capacity
             and not self.has_prefill_in_running
             and self._kv_in_use() < self._max_kv_concurrent
