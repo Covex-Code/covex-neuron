@@ -9,7 +9,8 @@
     "tensor_parallel_size": 64,
     "decode_context_parallel_size": 8
   },
-  "neuron_sdk": "2.33 (vllm-neuron 0.29.0.1.2.0, Ergo campaign commit 76c8ca7)",
+  "neuron_sdk": "2.33 (vllm-neuron 0.29.0.1.2.0)",
+  "engine": "vllm-neuron fork ef0e8a8 (not public; Ergo code now in contrib/models/ergo)",
   "workload": "AgentX (semianalysis_cc_traces_weka_062126, agentx-harness 1.0.12, 512K max context)",
   "scorer": "benchmarks/agentx/score.py (--chips 16)",
   "sanitized_records": {
