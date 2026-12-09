@@ -810,9 +810,9 @@ class ErgoForCausalLM(nn.Module):
                 getattr(layer.mlp, "load_stats", {}).get("clamped", 0) for layer in self.model.layers
             )
             if flushed:
-                logger.warning(
-                    "[ergo] rank %d: %d MXFP4 blocks lie more than 13 binades below their "
-                    "row's largest block and were set to zero", self.rank, flushed,
+                logger.info(
+                    "[ergo] rank %d: set %d MXFP4 blocks to zero (scale more than 13 binades below "
+                    "their row's largest; see mxfp4.py)", self.rank, flushed,
                 )
             if cached:
                 os.makedirs(os.path.dirname(cached), exist_ok=True)

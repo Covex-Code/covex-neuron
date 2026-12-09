@@ -17,7 +17,7 @@ def random_mxfp4(rows, cols, exp_lo, exp_hi, seed=0):
 
 @pytest.mark.parametrize("spread", [1, 6, 14])
 def test_conversion_is_exact_within_the_window(spread):
-    # Scales within 14 binades of the row maximum fit e4m3 exactly (Ergo's rows span at most 11).
+    # Scales within 14 binades of the row maximum fit e4m3 exactly.
     blocks, scales = random_mxfp4(64, 256, 127 - spread + 1, 127)
     w8, row_scale, clamped = mxfp4_to_fp8_rows(blocks, scales)
     assert clamped == 0

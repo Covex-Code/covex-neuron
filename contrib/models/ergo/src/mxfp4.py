@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MXFP4 -> FP8 (e4m3) with one power-of-two scale per output row, exact.
+"""MXFP4 -> FP8 (e4m3) with one power-of-two scale per output row.
 
 An MXFP4 weight is ``code * 2**s``: ``code`` is FP4 e2m1
 (0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6) and ``s`` is one UE8M0 exponent per 32
@@ -10,10 +10,11 @@ by a bf16 one directly. So each row is rebased to one exponent ``S``:
 
 and ``code * 2**(s - S)`` is stored as FP8. Trn2's e4m3 (max 240, subnormals
 down to 2**-9) holds every such value exactly while ``s - S`` lies in [-8, 5],
-a window of 14 binades. Ergo's rows span at most 11 (measured), so the
-conversion is lossless. Blocks more than 13 binades below their row's largest
-are counted and set to zero (their values are below e4m3's smallest step at
-that row scale).
+a window of 14 binades. Blocks whose scale lies further below the row's
+largest are counted and set to zero. In the released Ergo checkpoint that is
+13,571 of 33.8 billion blocks, all in the ``down_proj`` rows of three experts
+(layers 5, 61 and 62), at least 14 binades below their row's largest scale;
+every other weight converts exactly.
 
 Layout (as released): ``blocks`` uint8 ``[..., out, in // 2]`` with the even
 input in the low nibble, ``scales`` uint8 ``[..., out, in // 32]``, bias 127.
