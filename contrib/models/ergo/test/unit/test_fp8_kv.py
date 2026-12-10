@@ -170,3 +170,68 @@ def test_global_prefill_reads_packed_cache_with_dequant_scales(scale):
     ref, got = run(bf16, False), run(fp8, True)
     assert torch.isfinite(got.float()).all()
     assert _rel_err(got, ref) < 8e-2, "packed FP8 DCP prefill differs from BF16 beyond FP8 error"
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+def test_decode_reads_packed_cache_and_writes_new_token(scale):
+    """attention_decode as Ergo calls it (no DCP): packed FP8 cache against BF16, then the new K/V write."""
+    torch.manual_seed(3)
+    H, B = 256, 2
+    priors = [45, 70]  # odd and even, so the new tokens land in lanes 1 and 0
+    tables = [[2, 4, 6, 8], [3, 5, 7, 9]]  # 4 x 32 = 128 slots: s_prior must be a multiple of 128
+    scaling = 1.0 / math.sqrt(D)
+
+    bf16, rounded = _attn(packed=False, fp8=False), _attn(packed=False, fp8=False)
+    fp8, fp8_plain = _attn(packed=True, fp8=True, scale=scale), _attn(packed=False, fp8=True, scale=scale)
+    for n, blocks in zip(priors, tables):
+        k = torch.randn(n, D, dtype=torch.bfloat16)
+        v = torch.randn(n, D, dtype=torch.bfloat16)
+        k_r = (k.float() * scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(FP8).float() / scale
+        v_r = (v.float() * scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(FP8).float() / scale
+        _fill(bf16, k, v, blocks)
+        _fill(rounded, k_r.to(torch.bfloat16), v_r.to(torch.bfloat16), blocks)
+        _fill(fp8, k, v, blocks)
+        _fill(fp8_plain, k, v, blocks)
+
+    X = torch.randn(B, 1, H, dtype=torch.bfloat16)
+    W_qkv = (torch.randn(H, 3 * D) / math.sqrt(H)).to(torch.bfloat16)  # 1 Q head, 1 KV head
+    W_o = (torch.randn(D, H) / math.sqrt(D)).to(torch.bfloat16)
+    table = torch.tensor(tables, dtype=torch.int32)
+    pos = torch.tensor(priors, dtype=torch.float32).view(B, 1)
+    ones = torch.ones(1, D, dtype=torch.bfloat16)
+
+    def run(attn, k_scale_float):
+        packed = attn.fp8_packed
+        fp8_kv = attn.k_cache.dtype == FP8
+        # Same head-dim handling as ErgoAttention.forward_decode.
+        k_cache = attn.k_cache.squeeze(1) if attn.k_cache.dim() == (5 if packed else 4) else attn.k_cache
+        v_cache = attn.v_cache.squeeze(1)
+        return NF.attention_decode(
+            X=X, X_hidden_dim_actual=H, rmsnorm_X_enabled=False, W_qkv=W_qkv, bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=1e-6,
+            rmsnorm_QK_pre_rope_W_Q=ones, rmsnorm_QK_pre_rope_W_K=ones,
+            rmsnorm_QK_post_rope_enabled=False,
+            cos=None, sin=None, rope_contiguous_layout=True, K_cache_transposed=False,
+            active_blocks_table=table, K_cache=k_cache, V_cache=v_cache, pos_ids=pos,
+            softmax_scale=scaling / k_scale_float, update_cache=False,
+            W_out=W_o / k_scale_float, bias_out=None, transposed_out=False, out_in_sb=False,
+            k_scale=attn.k_scale if fp8_kv else None, v_scale=attn.v_scale if fp8_kv else None,
+            fp8_packed=packed,
+        )
+
+    ref, _, _ = run(bf16, 1.0)
+    want, _, _ = run(rounded, 1.0)
+    got, k_new, v_new = run(fp8, scale)
+    assert torch.isfinite(got.float()).all()
+    assert _rel_err(got, want) < 2e-2, "packed decode read differs from the same FP8 values in BF16"
+    assert _rel_err(got, ref) < 8e-2, "FP8 KV decode error against BF16 is larger than expected"
+
+    # Write the new tokens the way forward_decode does (rows in (b, s) order, already scaled).
+    _, k_new_plain, v_new_plain = run(fp8_plain, scale)
+    slots = torch.tensor([blocks[p // BLOCK] * BLOCK + p % BLOCK for p, blocks in zip(priors, tables)])
+    for attn, kn, vn in ((fp8, k_new, v_new), (fp8_plain, k_new_plain, v_new_plain)):
+        k_rows = kn.permute(1, 2, 0).reshape(B, D)
+        v_rows = vn.reshape(B, D)
+        ErgoAttention._write_kv(attn, k_rows, v_rows, slots, BLOCK, prescaled=True)
+    assert torch.equal(_bytes(_unswizzle_packed_k(fp8.k_cache)[1:]), _bytes(fp8_plain.k_cache[1:]))
+    assert torch.equal(_bytes(fp8.v_cache[1:]), _bytes(fp8_plain.v_cache[1:]))
