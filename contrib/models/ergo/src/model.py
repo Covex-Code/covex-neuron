@@ -33,6 +33,7 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
+from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -53,6 +54,35 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 1  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
+
+
+def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
+    """Write K rows into the packed FP8 cache [blocks, heads, block_size // 2, D, 2].
+
+    The packed layout stores positions 2j and 2j+1 of a block in lanes 0 and 1
+    of one slot. ``scatter_packed_k`` writes whole slots and keeps the stored
+    bytes of a lane whose row points at the null block (block 0). Ergo writes
+    K outside the kernels (under DCP only the owning rank writes a token), and
+    a prefill chunk can start at an odd position, so the two rows of a slot can
+    arrive in different steps. Two passes make every slot have at most one live
+    row per pass: even positions first, then odd ones. Shapes stay static.
+    """
+    zeros = torch.zeros_like(blocks)
+    base = positions - positions % 2
+    for parity in (0, 1):
+        live = (positions % 2 == parity) & (blocks > 0)
+        row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
+        blk = torch.where(live, blocks, zeros)
+        null_row = torch.zeros_like(k_rows)
+        lane0, lane1 = (row, null_row) if parity == 0 else (null_row, row)
+        b0, b1 = (blk, zeros) if parity == 0 else (zeros, blk)
+        scatter_packed_k(
+            k_cache,
+            torch.stack((lane0, lane1), dim=1).reshape(-1, k_rows.shape[-1]),
+            torch.stack((b0, b1), dim=1).reshape(-1),
+            torch.stack((heads, heads), dim=1).reshape(-1),
+            torch.stack((base, base + 1), dim=1).reshape(-1),
+        )
 
 
 def _checkpoint_fingerprint(path: str) -> str:
@@ -244,6 +274,14 @@ class ErgoAttention(nn.Module):
         self.v_scale = None
         self.k_scale_float = 1.0
         self.v_scale_float = 1.0
+        # Packed FP8 K cache ([blocks, heads, block_size // 2, D, 2]); set by
+        # bind_kv_cache from the cache shape (neuron_config fp8_packed_kv).
+        self.fp8_packed = False
+        # Dequantization scales for segmented_attention_cp: [128, 1], one
+        # repeated scalar, applied as cached * scale (k_scale is the write-side
+        # multiplier, so these are its reciprocal).
+        self.k_dequant = None
+        self.v_dequant = None
         self._setup_weight_loaders(nq, nkv)
 
     def _setup_weight_loaders(self, nq: int, nkv: int):
@@ -295,8 +333,11 @@ class ErgoAttention(nn.Module):
             slot_mapping.shape[0]
         )
         index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
-        self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
         self.v_cache.index_put_(index, v_flat.to(self.v_cache.dtype))
+        if self.fp8_packed:
+            _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
+        else:
+            self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
 
     # -- forward --------------------------------------------------------------
 
@@ -353,6 +394,9 @@ class ErgoAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=self.fp8_packed,
+                k_scale=self.k_dequant if self.fp8_packed else None,
+                v_scale=self.v_dequant if self.fp8_packed else None,
             )
         elif kv_segment_size:
             out = NF.segmented_attention(
@@ -367,6 +411,7 @@ class ErgoAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=self.fp8_packed,
             )
             if self.v_scale_float != 1.0:
                 out = out / self.v_scale_float
@@ -460,7 +505,12 @@ class ErgoAttention(nn.Module):
             )
 
         fp8_kv = self.k_cache.dtype in _FP8_DTYPES
-        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
+        # One KV head per core: drop the head dim (packed K is one dim higher).
+        k_cache = (
+            self.k_cache.squeeze(1)
+            if self.k_cache.dim() == (5 if self.fp8_packed else 4)
+            else self.k_cache
+        )
         v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
@@ -494,6 +544,7 @@ class ErgoAttention(nn.Module):
             out_in_sb=False,
             k_scale=self.k_scale if fp8_kv else None,
             v_scale=self.v_scale if fp8_kv else None,
+            fp8_packed=self.fp8_packed,
             attention_dp=1,
             attention_dp_group=None,
             attention_dp_rank=0,
@@ -745,8 +796,12 @@ class ErgoForCausalLM(nn.Module):
             name = f"layers.{i}.self_attn"
             if name not in kv_caches:
                 raise KeyError(f"KV cache for layer {name} not initialized")
-            layer.self_attn.k_cache = kv_caches[name][0]
-            layer.self_attn.v_cache = kv_caches[name][1]
+            k_cache, v_cache = kv_caches[name][0], kv_caches[name][1]
+            layer.self_attn.k_cache = k_cache
+            layer.self_attn.v_cache = v_cache
+            # The runner allocates K one dim higher (swizzled pairs) when
+            # neuron_config fp8_packed_kv is set with an FP8 KV cache.
+            layer.self_attn.fp8_packed = k_cache.dim() == v_cache.dim() + 1
 
     # -- weights --------------------------------------------------------------
 
@@ -840,3 +895,6 @@ class ErgoForCausalLM(nn.Module):
             attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
             attn.v_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
             attn.k_scale_float = attn.v_scale_float = 1.0
+            # segmented_attention_cp multiplies the cache by these (1 / k_scale).
+            attn.k_dequant = torch.full((128, 1), 1.0 / attn.k_scale_float, dtype=torch.float32, device=device)
+            attn.v_dequant = torch.full((128, 1), 1.0 / attn.v_scale_float, dtype=torch.float32, device=device)
