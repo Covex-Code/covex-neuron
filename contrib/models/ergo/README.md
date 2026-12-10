@@ -60,7 +60,7 @@ vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo 
     --additional-config '{"neuron_config": {
         "on_device_sampling_config": {},
         "num_batched_tokens_buckets": [2048], "kv_segment_size_buckets": [2048],
-        "num_seqs_buckets": [1, 8, 16, 32],
+        "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
         "decode_context_length_buckets": [65536, 262144],
         "kv_cache_overcommit": true}}' \
     --port 8000
@@ -68,8 +68,9 @@ vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo 
 
 - **`--tensor-parallel-size 64 --decode-context-parallel-size 8`**: the FP8 experts take most of the HBM; DCP shards the global
   layers' KV, which leaves room for a 512K context and about 3.2M KV tokens. Other splits are untested, and the factory warns.
-- **Prefill** runs in 2,048-token chunks; **decode** batches are padded to 1, 8, 16 or 32 sequences (padding rows route to no
-  expert, so they cost little).
+- **Prefill** runs in 2,048-token chunks; **decode** batches are padded to 1, 2, 4, 8, 16 or 32 sequences (padding rows route to
+  no expert, but a padded slot still costs step time, so a main agent with one to three subagents runs in
+  the batch-2 or batch-4 graph instead of batch 8).
 - **`kv_cache_overcommit`** lets more sequences run than worst-case KV sizing allows. Use it with the scheduler fix
   in [#9](https://github.com/Covex-Code/covex-neuron/pull/9): without it, a prompt that cannot get KV blocks stalls
   the server.
