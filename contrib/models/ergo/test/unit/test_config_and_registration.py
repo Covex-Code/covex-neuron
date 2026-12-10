@@ -75,9 +75,22 @@ def test_validated_configuration_passes(caplog):
 
 
 @pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
-def test_fp8_kv_cache_is_refused(kv):
-    with pytest.raises(ValueError, match="--kv-cache-dtype auto"):
+def test_packed_fp8_kv_cache_passes(kv, caplog):
+    with caplog.at_level(logging.WARNING):
+        validate(hf_config(), tp=64, dcp=8, kv_cache_dtype=kv, fp8_packed_kv=True)
+    assert "untested" not in caplog.text
+
+
+@pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
+def test_non_packed_fp8_kv_cache_is_refused(kv):
+    with pytest.raises(ValueError, match="fp8_packed_kv"):
         validate(hf_config(), tp=64, dcp=8, kv_cache_dtype=kv)
+
+
+@pytest.mark.parametrize("kv", ["fp8_e5m2", "int8"])
+def test_other_kv_cache_dtypes_are_refused(kv):
+    with pytest.raises(ValueError, match="--kv-cache-dtype auto"):
+        validate(hf_config(), tp=64, dcp=8, kv_cache_dtype=kv, fp8_packed_kv=True)
 
 
 @pytest.mark.parametrize("tp", [4, 48, 128])
