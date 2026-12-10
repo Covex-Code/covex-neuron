@@ -132,9 +132,13 @@ c24–c32 with the scheduler fix in [#9](https://github.com/Covex-Code/covex-neu
 
 | Concurrency | c1 | c4 | c8 | c16 | c24 | c32 |
 |---|---:|---:|---:|---:|---:|---:|
-| P90 `tok/s/user` | 13.97 | 11.48 | 4.34 | 0.97 | 0.57 | 0.46 |
+| P90 `tok/s/user`, decode buckets `[1, 8, 16, 32]` | 13.97 | 11.48 | 4.34 | 0.97 | 0.57 | 0.46 |
+| P90 `tok/s/user`, decode buckets `[1, 2, 4, 8, 16, 32]` (this recipe) | **19.87** | **12.76** | not rerun | not rerun | not rerun | not rerun |
 
-These ran on the code before it moved into this folder; the results files name the commits.
+The first row ran on the code before it moved into this folder; the results files name the commits. The second row
+ran on this folder at `96f0d9e` ([results](../../../benchmarks/results/2026-12-10-ergo-decode-buckets.md)): with one
+to three subagents beside the main agent, decode steps run in a batch-2 or batch-4 graph instead of batch 8. GSM8K is
+unchanged; the cost is ~20 more minutes of compile on a cold start.
 
 Above 8 users the KV cache holds far fewer tokens than the traces reuse, so evicted prefixes are computed again; that, not the
 kernels, limits c16–c32.
