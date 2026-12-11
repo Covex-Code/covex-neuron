@@ -1,198 +1,172 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="430" viewBox="0 0 1060 430" role="img" aria-labelledby="curve-title curve-desc">
-  <title id="curve-title">Amazon Ergo on Trainium2 — AgentX P90 Progress Curve (C1 to C32)</title>
-  <desc id="curve-desc">Two-line chart comparing the December 5–6, 2026 baseline (C1: 14.0, C4: 11.5, C8: 4.34, C16: 0.97, C24: 0.57, C32: 0.46) against Covex main with decode batch buckets 2 and 4 (C1: 19.9 [+42%], C4: 12.8 [+11%]; C8–C32 unchanged graphs) in AgentX P90 tokens per second per user on one trn2.48xlarge.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="420" viewBox="0 0 1040 420" role="img" aria-labelledby="curve-title curve-desc">
+  <title id="curve-title">Amazon Ergo on Trainium2 — AgentX P90 Interactivity (C1 to C32)</title>
+  <desc id="curve-desc">Publication chart comparing the December 5–6, 2026 baseline (14.0, 11.5, 4.34, 0.97, 0.57, 0.46) against Decode buckets 2 and 4 (19.9 at C1 [+42%], 12.8 at C4 [+11%]) in AgentX P90 tokens per second per user across C1 to C32 on one AWS Trainium2 trn2.48xlarge instance.</desc>
 
-  <defs>
-    <linearGradient id="chartBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#080D1A"/>
-      <stop offset="100%" stop-color="#0D1526"/>
-    </linearGradient>
-    <linearGradient id="areaFill" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0.02"/>
-    </linearGradient>
-    <linearGradient id="lineStroke" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#2DD4BF"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-    <style>
-      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
-      .title { font-size: 17px; font-weight: 800; fill: #F8FAFC; letter-spacing: -0.2px; }
-      .sub { font-size: 11.4px; font-weight: 400; fill: #94A3B8; }
-      .axis-title { font-size: 12px; font-weight: 700; fill: #CBD5E1; text-anchor: middle; }
-      .tick { font-size: 11.2px; font-weight: 600; fill: #94A3B8; }
-      .tick-x { font-size: 11.5px; font-weight: 700; fill: #E2E8F0; text-anchor: middle; }
-      .tick-x-sub { font-size: 10px; font-weight: 500; fill: #64748B; text-anchor: middle; }
-      .grid { stroke: #1E293B; stroke-width: 1; }
-      .grid-v { stroke: #1E293B; stroke-width: 1; stroke-dasharray: 3 4; }
-      .axis-line { stroke: #475569; stroke-width: 1.4; }
+  <style>
+    .f { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+    .title { font-size: 17px; font-weight: 700; fill: #0F172A; letter-spacing: -0.25px; }
+    .sub { font-size: 12.5px; font-weight: 400; fill: #64748B; }
+    .leg-strong { font-size: 12px; font-weight: 600; fill: #0F172A; }
+    .leg-muted { font-size: 12px; font-weight: 500; fill: #64748B; }
 
-      .val-pill { fill: #0D2E3A; stroke: #14B8A6; stroke-width: 1.3; }
-      .val-txt { font-size: 11.2px; font-weight: 800; fill: #99F6E4; text-anchor: middle; }
-      .gain-txt { fill: #6EE7B7; font-weight: 800; }
+    .axis-label { font-size: 12px; font-weight: 600; fill: #475569; text-anchor: middle; }
+    .tick-y { font-size: 11.5px; font-weight: 500; fill: #64748B; text-anchor: end; }
+    .tick-x { font-size: 12px; font-weight: 600; fill: #0F172A; text-anchor: middle; }
+    .tick-x-sub { font-size: 10.5px; font-weight: 400; fill: #64748B; text-anchor: middle; }
 
-      .base-pill { fill: #11192C; stroke: #475569; stroke-width: 1; }
-      .base-txt { font-size: 10.6px; font-weight: 700; fill: #94A3B8; text-anchor: middle; }
+    .grid { stroke: #EDF2F7; stroke-width: 1; }
+    .baseline-zero { stroke: #CBD5E1; stroke-width: 1.25; }
+    .tick-mark { stroke: #CBD5E1; stroke-width: 1.25; }
 
-      .pt-live { fill: #080D1A; stroke: #2DD4BF; stroke-width: 3; }
-      .pt-shared { fill: #080D1A; stroke: #38BDF8; stroke-width: 2.4; }
-      .pt-base { fill: #0F172A; stroke: #64748B; stroke-width: 2.2; }
-      .leg { font-size: 11px; font-weight: 600; fill: #CBD5E1; }
-      .leg-muted { font-size: 11px; font-weight: 500; fill: #94A3B8; }
-    </style>
-  </defs>
+    .halo-val {
+      font-size: 12.5px; font-weight: 700; fill: #1D4ED8;
+      paint-order: stroke; stroke: #FFFFFF; stroke-width: 5px; stroke-linejoin: round;
+    }
+    .halo-gain {
+      font-size: 11.5px; font-weight: 700; fill: #059669;
+      paint-order: stroke; stroke: #FFFFFF; stroke-width: 5px; stroke-linejoin: round;
+    }
+    .halo-base {
+      font-size: 11.5px; font-weight: 600; fill: #64748B;
+      paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round;
+    }
+  </style>
 
-  <!-- Outer Card -->
-  <rect x="1" y="1" width="1058" height="428" rx="14" fill="url(#chartBg)" stroke="#1E293B" stroke-width="2"/>
+  <!-- Crisp Editorial White Surface -->
+  <rect x="0.5" y="0.5" width="1039" height="419" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 
-  <!-- Title & Legend -->
-  <text x="28" y="32" class="f title">Amazon Ergo — AgentX P90 Progress Curve (C1–C32)</text>
-  <text x="28" y="50" class="f sub">16 Trainium2 chips (one trn2.48xlarge · TP=64, DCP=8 · BF16 KV · 512K context · 1 hour per point)</text>
+  <!-- Header -->
+  <text x="32" y="34" class="f title">Amazon Ergo on Trainium2 — AgentX P90 Interactivity</text>
+  <text x="32" y="53" class="f sub">Tokens per second per user (higher is better) · 16 Trainium2 chips (one trn2.48xlarge, TP=64, DCP=8, BF16 KV, 512K context, 1h/point)</text>
 
-  <!-- Legend Item 1: Covex main (#11) -->
-  <line x1="590" y1="30" x2="618" y2="30" stroke="url(#lineStroke)" stroke-width="3.2" stroke-linecap="round"/>
-  <circle cx="604" cy="30" r="4.5" class="pt-live"/>
-  <text x="626" y="34" class="f leg">Decode buckets 2, 4 (#11)</text>
+  <!-- Inline Editorial Legend -->
+  <line x1="32" y1="74" x2="56" y2="74" stroke="#2563EB" stroke-width="2.6" stroke-linecap="butt"/>
+  <circle cx="44" cy="74" r="4" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="64" y="78" class="f leg-strong">Decode buckets 2, 4 (#11)</text>
 
-  <!-- Legend Item 2: Dec 5-6 Baseline -->
-  <line x1="802" y1="30" x2="830" y2="30" stroke="#64748B" stroke-width="2.2" stroke-dasharray="5 4" stroke-linecap="round"/>
-  <circle cx="816" cy="30" r="4" class="pt-base"/>
-  <text x="838" y="34" class="f leg-muted">Dec 5–6, 2026 baseline</text>
+  <line x1="252" y1="74" x2="276" y2="74" stroke="#94A3B8" stroke-width="1.8" stroke-dasharray="5 3.5"/>
+  <circle cx="264" cy="74" r="3.6" fill="#FFFFFF" stroke="#64748B" stroke-width="1.6"/>
+  <text x="284" y="78" class="f leg-muted">Dec 5–6, 2026 baseline (buckets 1, 8, 16, 32)</text>
 
-  <!-- Plot Frame: axis_left=98, axis_right=1022, data x=[124..996] (span=872),
-       Y=[0..22] mapped to y=[340..87] (height=253 -> 11.5 px per unit):
-       y(v) = 340 - v * 11.5
-       v=22 -> 87.0
-       v=20 -> 110.0
-       v=16 -> 156.0
-       v=12 -> 202.0
-       v=8  -> 248.0
-       v=4  -> 294.0
-       v=0  -> 340.0
-  -->
-  <line x1="98" y1="87"  x2="1022" y2="87"  class="grid"/>
-  <line x1="98" y1="110" x2="1022" y2="110" class="grid"/>
-  <line x1="98" y1="156" x2="1022" y2="156" class="grid"/>
-  <line x1="98" y1="202" x2="1022" y2="202" class="grid"/>
-  <line x1="98" y1="248" x2="1022" y2="248" class="grid"/>
-  <line x1="98" y1="294" x2="1022" y2="294" class="grid"/>
-
-  <!-- Vertical X Guide Lines at C1, C4, C8, C16, C24, C32 -->
-  <line x1="124.00" y1="87" x2="124.00" y2="340" class="grid-v"/>
-  <line x1="208.39" y1="87" x2="208.39" y2="340" class="grid-v"/>
-  <line x1="320.90" y1="87" x2="320.90" y2="340" class="grid-v"/>
-  <line x1="545.94" y1="87" x2="545.94" y2="340" class="grid-v"/>
-  <line x1="770.97" y1="87" x2="770.97" y2="340" class="grid-v"/>
-  <line x1="996.00" y1="87" x2="996.00" y2="340" class="grid-v"/>
-
-  <!-- Y-Axis Labels -->
-  <text x="86" y="114" text-anchor="end" class="f tick">20</text>
-  <text x="86" y="160" text-anchor="end" class="f tick">16</text>
-  <text x="86" y="206" text-anchor="end" class="f tick">12</text>
-  <text x="86" y="252" text-anchor="end" class="f tick">8</text>
-  <text x="86" y="298" text-anchor="end" class="f tick">4</text>
-  <text x="86" y="344" text-anchor="end" class="f tick">0</text>
-
-  <!-- Y-Axis Title -->
-  <text x="30" y="214" transform="rotate(-90 30 214)" class="f axis-title">P90 Interactivity (tokens / sec / user)</text>
-
-  <!-- Data Coordinates (y = 340 - v * 11.5):
-       Baseline (Dec 5–6):
-         C1  (14.0): (124.00, 179.00)
-         C4  (11.5): (208.39, 207.75)
-         C8  (4.34): (320.90, 290.09)
-         C16 (0.97): (545.94, 328.85)
-         C24 (0.57): (770.97, 333.45)
-         C32 (0.46): (996.00, 334.71)
-       Decode buckets 2, 4 (#11):
-         C1  (19.9): (124.00, 111.15)
-         C4  (12.8): (208.39, 192.80)
-         C8–C32: joins unchanged batch 8/16/32 baseline points
+  <!-- Plot Geometry:
+       left = 86, right = 1004; data x in [116 .. 978] (span = 862 across 31 units):
+         C1  (1):  116.00
+         C4  (4):  199.42
+         C8  (8):  310.65
+         C16 (16): 533.10
+         C24 (24): 755.55
+         C32 (32): 978.00
+       Y in [0 .. 22] mapped to y in [346 .. 104] (height = 242 -> 11.0 px per unit):
+         y(v) = 346 - v * 11.0
+         v = 20 -> 126.0
+         v = 15 -> 181.0
+         v = 10 -> 236.0
+         v = 5  -> 291.0
+         v = 0  -> 346.0
   -->
 
-  <!-- Area Under Current Curve -->
-  <polygon points="124.00,340 124.00,111.15 208.39,192.80 320.90,290.09 545.94,328.85 770.97,333.45 996.00,334.71 996.00,340"
-           fill="url(#areaFill)"/>
+  <!-- Horizontal Hairline Gridlines (0, 5, 10, 15, 20) -->
+  <line x1="86" y1="126" x2="1004" y2="126" class="grid"/>
+  <line x1="86" y1="181" x2="1004" y2="181" class="grid"/>
+  <line x1="86" y1="236" x2="1004" y2="236" class="grid"/>
+  <line x1="86" y1="291" x2="1004" y2="291" class="grid"/>
 
-  <!-- Baseline Dashed Curve (Dec 5–6, 2026) -->
-  <polyline points="124.00,179.00 208.39,207.75 320.90,290.09 545.94,328.85 770.97,333.45 996.00,334.71"
-            fill="none" stroke="#64748B" stroke-width="2.3" stroke-dasharray="6 4" stroke-linejoin="round" stroke-linecap="round"/>
+  <!-- Y-Axis Ticks -->
+  <text x="76" y="130" class="f tick-y">20</text>
+  <text x="76" y="185" class="f tick-y">15</text>
+  <text x="76" y="240" class="f tick-y">10</text>
+  <text x="76" y="295" class="f tick-y">5</text>
+  <text x="76" y="350" class="f tick-y">0</text>
 
-  <!-- Unchanged C4 -> C32 Continuation (fine dotted cyan) -->
-  <polyline points="208.39,192.80 320.90,290.09 545.94,328.85 770.97,333.45 996.00,334.71"
-            fill="none" stroke="#38BDF8" stroke-width="2.4" stroke-dasharray="3 4" opacity="0.75" stroke-linejoin="round" stroke-linecap="round"/>
+  <!-- Y-Axis Label -->
+  <text x="26" y="232" transform="rotate(-90 26 232)" class="f axis-label">P90 tok/s/user</text>
+
+  <!-- Subtle Whisper Tint Under Active Curve
+       Baseline (y = 346 - v * 11):
+         C1  (14.0): 192.00
+         C4  (11.5): 219.50
+         C8  (4.34): 298.26
+         C16 (0.97): 335.33
+         C24 (0.57): 339.73
+         C32 (0.46): 340.94
+       PR #11:
+         C1  (19.9): 127.10
+         C4  (12.8): 205.20
+  -->
+  <polygon points="116.00,346 116.00,127.10 199.42,205.20 310.65,298.26 533.10,335.33 755.55,339.73 978.00,340.94 978.00,346"
+           fill="#2563EB" fill-opacity="0.055"/>
+
+  <!-- Zero Baseline & X Tick Marks -->
+  <line x1="86" y1="346" x2="1004" y2="346" class="baseline-zero"/>
+  <line x1="116.00" y1="346" x2="116.00" y2="352" class="tick-mark"/>
+  <line x1="199.42" y1="346" x2="199.42" y2="352" class="tick-mark"/>
+  <line x1="310.65" y1="346" x2="310.65" y2="352" class="tick-mark"/>
+  <line x1="533.10" y1="346" x2="533.10" y2="352" class="tick-mark"/>
+  <line x1="755.55" y1="346" x2="755.55" y2="352" class="tick-mark"/>
+  <line x1="978.00" y1="346" x2="978.00" y2="352" class="tick-mark"/>
+
+  <!-- Dec 5–6, 2026 Baseline Line -->
+  <polyline points="116.00,192.00 199.42,219.50 310.65,298.26 533.10,335.33 755.55,339.73 978.00,340.94"
+            fill="none" stroke="#94A3B8" stroke-width="1.9" stroke-dasharray="5 4" stroke-linejoin="round"/>
+
+  <!-- Unchanged C4 -> C32 Continuation -->
+  <polyline points="199.42,205.20 310.65,298.26 533.10,335.33 755.55,339.73 978.00,340.94"
+            fill="none" stroke="#2563EB" stroke-width="2.0" stroke-dasharray="2.5 3.5" opacity="0.65" stroke-linejoin="round"/>
 
   <!-- Measured #11 Solid Lift Segment (C1 -> C4) -->
-  <polyline points="124.00,111.15 208.39,192.80"
-            fill="none" stroke="url(#lineStroke)" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <polyline points="116.00,127.10 199.42,205.20"
+            fill="none" stroke="#2563EB" stroke-width="2.9" stroke-linejoin="round"/>
 
-  <!-- Upward Gain Connector at C1 -->
-  <line x1="124.00" y1="171.0" x2="124.00" y2="120.0" stroke="#10B981" stroke-width="1.5" stroke-dasharray="2 2"/>
+  <!-- Thin Vertical Delta Indicator at C1 -->
+  <line x1="116.00" y1="185.0" x2="116.00" y2="134.5" stroke="#93C5FD" stroke-width="1.2" stroke-dasharray="2 2"/>
 
-  <!-- Axes Lines -->
-  <line x1="98" y1="87"  x2="98"   y2="340" class="axis-line"/>
-  <line x1="98" y1="340" x2="1022" y2="340" class="axis-line"/>
+  <!-- Baseline Markers (Open Circles) -->
+  <circle cx="116.00" cy="192.00" r="4.0" fill="#FFFFFF" stroke="#64748B" stroke-width="1.8"/>
+  <circle cx="199.42" cy="219.50" r="4.0" fill="#FFFFFF" stroke="#64748B" stroke-width="1.8"/>
 
-  <!-- Baseline Dots at C1 & C4 -->
-  <circle cx="124.00" cy="179.00" r="4.5" class="pt-base"/>
-  <circle cx="208.39" cy="207.75" r="4.5" class="pt-base"/>
+  <!-- Shared C8–C32 Markers -->
+  <circle cx="310.65" cy="298.26" r="4.2" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.0"/>
+  <circle cx="533.10" cy="335.33" r="4.2" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.0"/>
+  <circle cx="755.55" cy="339.73" r="4.2" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.0"/>
+  <circle cx="978.00" cy="340.94" r="4.2" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.0"/>
 
-  <!-- Shared C8–C32 Dots -->
-  <circle cx="320.90" cy="290.09" r="5" class="pt-shared"/>
-  <circle cx="545.94" cy="328.85" r="5" class="pt-shared"/>
-  <circle cx="770.97" cy="333.45" r="5" class="pt-shared"/>
-  <circle cx="996.00" cy="334.71" r="5" class="pt-shared"/>
+  <!-- Active #11 Measured Markers (Solid Royal Blue w/ White Ring) -->
+  <circle cx="116.00" cy="127.10" r="5.0" fill="#2563EB" stroke="#FFFFFF" stroke-width="2.0"/>
+  <circle cx="199.42" cy="205.20" r="5.0" fill="#2563EB" stroke="#FFFFFF" stroke-width="2.0"/>
 
-  <!-- Measured #11 C1 & C4 Dots -->
-  <circle cx="124.00" cy="111.15" r="6" class="pt-live"/>
-  <circle cx="208.39" cy="192.80" r="6" class="pt-live"/>
+  <!-- Direct Typographic Annotations (No Pill Boxes!) -->
+  <!-- C1: 19.9 (+42%) above, 14.0 below -->
+  <text x="116.00" y="113" text-anchor="middle" class="f halo-val">19.9 <tspan class="halo-gain">+42%</tspan></text>
+  <text x="116.00" y="210" text-anchor="middle" class="f halo-base">14.0</text>
 
-  <!-- Baseline Callout Pills (C1=14.0 below dot at y=189; C4=11.5 below dot at y=217) -->
-  <rect x="103.00" y="188" width="42" height="19" rx="4" class="base-pill"/>
-  <text x="124.00" y="201" class="f base-txt">14.0</text>
+  <!-- C4: 12.8 (+11%) upper-right clear of incoming slope, 11.5 below -->
+  <text x="226.00" y="195" text-anchor="middle" class="f halo-val">12.8 <tspan class="halo-gain">+11%</tspan></text>
+  <text x="199.42" y="238" text-anchor="middle" class="f halo-base">11.5</text>
 
-  <rect x="187.39" y="216" width="42" height="19" rx="4" class="base-pill"/>
-  <text x="208.39" y="229" class="f base-txt">11.5</text>
+  <!-- C8–C32 Labels -->
+  <text x="310.65" y="286" text-anchor="middle" class="f halo-base">4.34</text>
+  <text x="533.10" y="323" text-anchor="middle" class="f halo-base">0.97</text>
+  <text x="755.55" y="327" text-anchor="middle" class="f halo-base">0.57</text>
+  <text x="978.00" y="328" text-anchor="middle" class="f halo-base">0.46</text>
 
-  <!-- #11 Measured Callout Pills (C1=19.9 +42%; C4=12.8 +11%) -->
-  <rect x="100.00" y="81"  width="84" height="21" rx="5" class="val-pill"/>
-  <text x="142.00" y="95"  class="f val-txt">19.9 <tspan class="gain-txt">(+42%)</tspan></text>
+  <!-- X-Axis Labels -->
+  <text x="116.00" y="370" class="f tick-x">C1</text>
+  <text x="116.00" y="384" class="f tick-x-sub">1 user</text>
 
-  <rect x="166.39" y="163" width="84" height="21" rx="5" class="val-pill"/>
-  <text x="208.39" y="177" class="f val-txt">12.8 <tspan class="gain-txt">(+11%)</tspan></text>
+  <text x="199.42" y="370" class="f tick-x">C4</text>
+  <text x="199.42" y="384" class="f tick-x-sub">4 users</text>
 
-  <!-- C8–C32 Value Pills -->
-  <rect x="299.90" y="262" width="42" height="20" rx="5" class="base-pill"/>
-  <text x="320.90" y="276" class="f base-txt">4.34</text>
+  <text x="310.65" y="370" class="f tick-x">C8</text>
+  <text x="310.65" y="384" class="f tick-x-sub">8 users</text>
 
-  <rect x="524.94" y="301" width="42" height="20" rx="5" class="base-pill"/>
-  <text x="545.94" y="315" class="f base-txt">0.97</text>
+  <text x="533.10" y="370" class="f tick-x">C16</text>
+  <text x="533.10" y="384" class="f tick-x-sub">16 users</text>
 
-  <rect x="749.97" y="305" width="42" height="20" rx="5" class="base-pill"/>
-  <text x="770.97" y="319" class="f base-txt">0.57</text>
+  <text x="755.55" y="370" class="f tick-x">C24</text>
+  <text x="755.55" y="384" class="f tick-x-sub">24 users</text>
 
-  <rect x="975.00" y="307" width="42" height="20" rx="5" class="base-pill"/>
-  <text x="996.00" y="321" class="f base-txt">0.46</text>
+  <text x="978.00" y="370" class="f tick-x">C32</text>
+  <text x="978.00" y="384" class="f tick-x-sub">32 users</text>
 
-  <!-- X-Axis Ticks & Labels -->
-  <text x="124.00" y="361" class="f tick-x">C1</text>
-  <text x="124.00" y="375" class="f tick-x-sub">1 user</text>
-
-  <text x="208.39" y="361" class="f tick-x">C4</text>
-  <text x="208.39" y="375" class="f tick-x-sub">4 users</text>
-
-  <text x="320.90" y="361" class="f tick-x">C8</text>
-  <text x="320.90" y="375" class="f tick-x-sub">8 users</text>
-
-  <text x="545.94" y="361" class="f tick-x">C16</text>
-  <text x="545.94" y="375" class="f tick-x-sub">16 users</text>
-
-  <text x="770.97" y="361" class="f tick-x">C24</text>
-  <text x="770.97" y="375" class="f tick-x-sub">24 users</text>
-
-  <text x="996.00" y="361" class="f tick-x">C32</text>
-  <text x="996.00" y="375" class="f tick-x-sub">32 users</text>
-
-  <!-- X-Axis Title -->
-  <text x="560" y="406" class="f axis-title">Concurrent Users (C1 – C32)</text>
+  <text x="545" y="407" class="f axis-label">Concurrent Users</text>
 </svg>

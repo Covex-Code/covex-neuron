@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="88" viewBox="0 0 460 88" role="img" aria-label="Covex Neuron">
+  <!-- Flat Two-Polygon Prism Blade Mark (scaled cleanly to 68x68 at x=8, y=10) -->
+  <g transform="translate(6, 6) scale(0.074)">
+    <polygon points="344,232 486,232 356,648 744,648 698,792 182,792" fill="#1D4ED8"/>
+    <polygon points="522,232 858,176 812,324 476,380" fill="#2EA3FF"/>
+  </g>
+  <!-- Crisp Architectural Wordmark (Light Mode) -->
+  <text x="88" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-1.4" fill="#0F172A">Covex<tspan font-weight="400" fill="#64748B" dx="6">Neuron</tspan></text>
+</svg>
