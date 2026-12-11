@@ -235,3 +235,60 @@ def test_decode_reads_packed_cache_and_writes_new_token(scale):
         ErgoAttention._write_kv(attn, k_rows, v_rows, slots, BLOCK, prescaled=True)
     assert torch.equal(_bytes(_unswizzle_packed_k(fp8.k_cache)[1:]), _bytes(fp8_plain.k_cache[1:]))
     assert torch.equal(_bytes(fp8.v_cache[1:]), _bytes(fp8_plain.v_cache[1:]))
+
+
+from ergo_neuron.model import _widen_block_table_for_packed_fp8  # noqa: E402
+from vllm_neuron.functional.attention.attention_decode import packed_fp8_viable_for_bucket  # noqa: E402
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 32])
+def test_sliding_decode_table_is_widened_to_a_packed_viable_width(batch):
+    """The runner's sliding-window table (24 x 32 = 768) fails the packed kernel's check (NCC_INKI016)."""
+    assert not packed_fp8_viable_for_bucket(BLOCK, batch, 1, 1, 24 * BLOCK)
+    table = torch.arange(batch * 24, dtype=torch.int32).view(batch, 24) + 1
+    wide = _widen_block_table_for_packed_fp8(table, BLOCK, 1, 1)
+    assert wide.shape == (batch, 32) and wide.dtype == torch.int32
+    assert torch.equal(wide[:, :24], table) and not wide[:, 24:].any()  # extra entries: null block
+    assert packed_fp8_viable_for_bucket(BLOCK, batch, 1, 1, wide.shape[1] * BLOCK)
+    assert _widen_block_table_for_packed_fp8(wide, BLOCK, 1, 1) is wide  # already viable: unchanged
+
+
+def test_widened_table_does_not_change_the_decode_output():
+    """The extra null-block entries sit past every position, so the mask hides them."""
+    torch.manual_seed(4)
+    H, B = 256, 2
+    priors = [45, 200]
+    blocks = [[2, 4], [3, 5, 6, 7, 8, 9, 10]]
+    fp8 = _attn(packed=True, fp8=True)
+    for n, ids in zip(priors, blocks):
+        _fill(fp8, torch.randn(n, D, dtype=torch.bfloat16), torch.randn(n, D, dtype=torch.bfloat16), ids)
+    # Garbage in the null block: if the mask let the padding through, the output would move.
+    fp8.k_cache[0] = (torch.randn(fp8.k_cache[0].shape) * 50).clamp(-200, 200).to(FP8)
+    fp8.v_cache[0] = torch.full(fp8.v_cache[0].shape, 200.0).to(FP8)
+    table = torch.zeros(B, 24, dtype=torch.int32)  # the runner's sliding-window width
+    for r, ids in enumerate(blocks):
+        table[r, : len(ids)] = torch.tensor(ids, dtype=torch.int32)
+    X = torch.randn(B, 1, H, dtype=torch.bfloat16)
+    W_qkv = (torch.randn(H, 3 * D) / math.sqrt(H)).to(torch.bfloat16)
+    W_o = (torch.randn(D, H) / math.sqrt(D)).to(torch.bfloat16)
+    ones = torch.ones(1, D, dtype=torch.bfloat16)
+    pos = torch.tensor(priors, dtype=torch.float32).view(B, 1)
+
+    def run(t):
+        out, _, _ = NF.attention_decode(
+            X=X, X_hidden_dim_actual=H, rmsnorm_X_enabled=False, W_qkv=W_qkv, bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=1e-6,
+            rmsnorm_QK_pre_rope_W_Q=ones, rmsnorm_QK_pre_rope_W_K=ones,
+            rmsnorm_QK_post_rope_enabled=False, cos=None, sin=None, rope_contiguous_layout=True,
+            K_cache_transposed=False, active_blocks_table=t, K_cache=fp8.k_cache.squeeze(1),
+            V_cache=fp8.v_cache.squeeze(1), pos_ids=pos, swa_start_pos_ids=torch.zeros(B, 1),
+            softmax_scale=1.0 / math.sqrt(D), update_cache=False, W_out=W_o, bias_out=None,
+            transposed_out=False, out_in_sb=False, k_scale=fp8.k_scale, v_scale=fp8.v_scale,
+            fp8_packed=True,
+        )
+        return out
+
+    narrow = run(table)
+    wide = run(_widen_block_table_for_packed_fp8(table, BLOCK, 1, 1))
+    assert torch.isfinite(wide.float()).all()
+    assert torch.allclose(wide.float(), narrow.float(), atol=1e-3, rtol=1e-3)
