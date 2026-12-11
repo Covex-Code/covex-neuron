@@ -23,9 +23,9 @@ Amazon Ergo AgentX P90 tokens/sec/user across `C1–C32` (`C8` means eight concu
 | Release | C1 | C4 | C8 | C16 | C24 | C32 |
 |---|---:|---:|---:|---:|---:|---:|
 | [Dec 5–6, 2026 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) (`buckets 1, 8, 16, 32`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |
-| [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) (`buckets 1, 2, 4, 8, 16, 32`) | **19.9** (+42%) | **12.8** (+11%) | — | — | — | — |
+| [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) *(preliminary)* | **19.9** (+42%) | **12.8** (+11%) | — | — | — | — |
 
-Dashes denote concurrencies not rerun for small-batch decode buckets. Sources: [C1–C16 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) · [C24–C32 baseline](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) · [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) · [scoring script](benchmarks/agentx/score.py) · [all benchmarks](benchmarks/README.md)
+Preliminary: `Decode buckets 2, 4` was measured against the Dec 5–6 baseline on a separate `trn2.48xlarge` instance (with 1 profiling error at `C1` and `C4`, pending same-instance A/B validation); dashes denote concurrencies not rerun. Sources: [C1–C16 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) · [C24–C32 baseline](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) · [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) · [scoring script](benchmarks/agentx/score.py) · [all benchmarks](benchmarks/README.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ergo-agentx-curve-dark.svg">
@@ -56,11 +56,12 @@ pip install -e contrib/models/ergo
 
 ### 2. Serve Amazon Ergo on `trn2.48xlarge`
 
-Prepare the fast tokenizer folder once as shown in the [Amazon Ergo Serving Guide](contrib/models/ergo/README.md#usage), then launch the OpenAI-compatible server:
+Download the [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) checkpoint to local NVMe and prepare the fast tokenizer folder once as shown in the [Amazon Ergo Serving Guide](contrib/models/ergo/README.md#usage). First startup takes ~47 minutes on an empty compile cache (~29 minutes warm when caching converted weights via `VLLM_NEURON_ERGO_SHARD_CACHE`):
 
 ```bash
 export NEURON_SKIP_EFA_AFFINITY=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400
+export VLLM_NEURON_ERGO_SHARD_CACHE=/path/to/ergo-shards
 
 vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo \
     --tensor-parallel-size 64 --decode-context-parallel-size 8 \
@@ -78,10 +79,17 @@ vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo 
 
 ### 3. Send a Request
 
+Pass `"enable_thinking": false` and a `max_tokens` cap for a quick non-reasoning check:
+
 ```bash
 curl http://localhost:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
-    -d '{"model": "ergo", "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}]}'
+    -d '{
+        "model": "ergo",
+        "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}],
+        "max_tokens": 64,
+        "chat_template_kwargs": {"enable_thinking": false}
+    }'
 ```
 
 ## Documentation
