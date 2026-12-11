@@ -430,8 +430,22 @@ class NeuronScheduler(Scheduler):
                 "prefill_chunks_per_decode_step must be >= 0, got "
                 f"{self.prefill_chunks_per_decode_step}"
             )
-        # Prefill-chunk steps scheduled since the last step that ran decodes.
+        # Decode steps to run each time the decodes get their turn (merlin's
+        # prefill_every): a decoding request's time per token is about
+        # (N x chunk + M x decode step) / M, so M > 1 lowers it at the cost of a
+        # slower prefill. 1 (default) is one decode step per turn.
+        self.decode_steps_per_prefill = int(
+            neuron_config.get("decode_steps_per_prefill", 1)
+        )
+        if self.decode_steps_per_prefill < 1:
+            raise ValueError(
+                "decode_steps_per_prefill must be >= 1, got "
+                f"{self.decode_steps_per_prefill}"
+            )
+        # Prefill-chunk steps scheduled since the decodes last had their turn,
+        # and interleaved decode steps run in the current turn.
         self._prefill_steps_since_decode: int = 0
+        self._interleave_decode_steps: int = 0
         if self.prefill_chunks_per_decode_step:
             logger.info(
                 "Decode step after every %d prefill chunk step(s) while a prefill is "
@@ -2383,10 +2397,18 @@ class NeuronScheduler(Scheduler):
         # Step 8: Update states
         self._update_state(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
-            if interleave_decode_step or self._state == SchedulerState.ACTIVE_DECODE:
+            if interleave_decode_step:
+                # The decodes' turn lasts decode_steps_per_prefill steps.
+                self._interleave_decode_steps += 1
+                if self._interleave_decode_steps >= self.decode_steps_per_prefill:
+                    self._prefill_steps_since_decode = 0
+                    self._interleave_decode_steps = 0
+            elif self._state == SchedulerState.ACTIVE_DECODE:
                 self._prefill_steps_since_decode = 0
+                self._interleave_decode_steps = 0
             elif self._state == SchedulerState.ACTIVE_PREFILL:
                 self._prefill_steps_since_decode += 1
+                self._interleave_decode_steps = 0
 
         # Prefill-async pipeline: a producer whose prefill is now fully dispatched
         # no longer needs the batch-1 compute slot -- park it in the send-lane so

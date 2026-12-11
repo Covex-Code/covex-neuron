@@ -67,7 +67,12 @@ def model_dir(tmp_path):
 
 
 def make_scheduler(
-    model_dir, interleave=0, max_num_seqs=8, num_blocks=4096, async_scheduling=False
+    model_dir,
+    interleave=0,
+    max_num_seqs=8,
+    num_blocks=4096,
+    async_scheduling=False,
+    decodes=None,
 ):
     model_config = ModelConfig(
         model=model_dir,
@@ -99,6 +104,8 @@ def make_scheduler(
     }
     if interleave:
         neuron_config["prefill_chunks_per_decode_step"] = interleave
+    if decodes is not None:
+        neuron_config["decode_steps_per_prefill"] = decodes
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
         model_config=model_config,
@@ -453,3 +460,60 @@ def test_tight_kv_with_preemption(model_dir, n, async_scheduling):
 def test_negative_value_rejected(model_dir):
     with pytest.raises(ValueError):
         make_scheduler(model_dir, interleave=-1)
+
+
+def long_prompt_pattern(s):
+    """P / D kinds from the long prompt's first chunk until its first token."""
+    kinds = []
+    while "long" in s.requests and s.requests["long"].num_output_tokens == 0:
+        prefill, decode, _out = step(s)
+        assert not (prefill and decode)
+        if prefill:
+            assert prefill == ["long"]
+            kinds.append("P")
+        elif decode:
+            kinds.append("D")
+    return kinds[kinds.index("P") :]
+
+
+@pytest.mark.parametrize("n, m", [(1, 2), (1, 3), (2, 2)])
+def test_m_decode_steps_after_every_n_chunks(model_dir, n, m):
+    s = make_scheduler(model_dir, interleave=n, decodes=m)
+    setup_decodes_then_long_prefill(s)
+    kinds = long_prompt_pattern(s)
+    assert kinds.count("P") == 6  # the prompt's six chunks, none lost
+    # Runs alternate: n chunks, then m decode steps, until the prompt's last chunk.
+    runs = []
+    for k in kinds:
+        if runs and runs[-1][0] == k:
+            runs[-1][1] += 1
+        else:
+            runs.append([k, 1])
+    for k, length in runs[:-1]:
+        assert length == (n if k == "P" else m), kinds
+    assert runs[-1][0] == "P" and runs[-1][1] <= n, kinds
+
+
+def test_one_decode_step_is_the_default(model_dir):
+    a = make_scheduler(model_dir, interleave=1)
+    b = make_scheduler(model_dir, interleave=1, decodes=1)
+    setup_decodes_then_long_prefill(a)
+    setup_decodes_then_long_prefill(b)
+    assert a.decode_steps_per_prefill == 1
+    assert long_prompt_pattern(a) == long_prompt_pattern(b) == ["P", "D"] * 5 + ["P"]
+
+
+@pytest.mark.parametrize("m", [1, 3])
+def test_m_decode_steps_mixed_workload_drains(model_dir, m):
+    s = make_scheduler(
+        model_dir, interleave=1, decodes=m, max_num_seqs=8, num_blocks=2048
+    )
+    for i in range(6):
+        s.add_request(make_request(f"r{i}", 32 + 300 * i, 20 + 7 * i))
+    trace = run_until_idle(s)
+    assert longest_wait(trace) <= 1
+
+
+def test_decode_steps_below_one_rejected(model_dir):
+    with pytest.raises(ValueError):
+        make_scheduler(model_dir, interleave=1, decodes=0)
