@@ -413,6 +413,32 @@ class NeuronScheduler(Scheduler):
         # The prefill end of each resumed request. See _prefill_end().
         self._resumed_prefill_end: dict[str, int] = {}
 
+        # Optional decode steps between prefill chunks. Neuron cannot mix a
+        # prefill and decodes in one batch, so branch 3.1 of schedule() hides
+        # every running decode until the prefill's last chunk is done: with a
+        # 100K-token prompt and 2,048-token chunks that is 50 steps in a row
+        # with no decode token for anyone. With N > 0, after N prefill-chunk
+        # steps the next step runs the waiting decodes instead (the prefill is
+        # hidden for that step), so each decode waits at most N chunks. The
+        # prefill work is the same; it finishes later. 0 (default) keeps the
+        # old behaviour.
+        self.prefill_chunks_per_decode_step = int(
+            neuron_config.get("prefill_chunks_per_decode_step", 0)
+        )
+        if self.prefill_chunks_per_decode_step < 0:
+            raise ValueError(
+                "prefill_chunks_per_decode_step must be >= 0, got "
+                f"{self.prefill_chunks_per_decode_step}"
+            )
+        # Prefill-chunk steps scheduled since the last step that ran decodes.
+        self._prefill_steps_since_decode: int = 0
+        if self.prefill_chunks_per_decode_step:
+            logger.info(
+                "Decode step after every %d prefill chunk step(s) while a prefill is "
+                "in progress (prefill_chunks_per_decode_step).",
+                self.prefill_chunks_per_decode_step,
+            )
+
         if not self.kv_cache_overcommit and 0 < max_concurrent < self.max_num_seqs:
             logger.warning(
                 "max_num_seqs (%d) exceeds worst-case KV cache capacity (%d "
@@ -2130,7 +2156,37 @@ class NeuronScheduler(Scheduler):
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
-        if self.has_prefill_in_running:
+        interleave_decode_step = False
+        running_decodes = (
+            [req for req in self.running if not self._is_prefill_request(req)]
+            if self.prefill_chunks_per_decode_step
+            else []
+        )
+        if (
+            running_decodes
+            and self._prefill_steps_since_decode >= self.prefill_chunks_per_decode_step
+            and (self.has_prefill_in_running or can_start_prefill)
+        ):
+            # 3.0 The decodes have waited prefill_chunks_per_decode_step prefill
+            # steps, either for chunks of one prompt (3.1) or for prompts started
+            # back to back (3.2): run them this step and hide any prefill in
+            # progress. The override keeps the base scheduler from admitting a
+            # waiting request (or a grammar waiter) into this batch, so it holds
+            # decodes only; the waiting prompt starts on the next step.
+            interleave_decode_step = True
+            running_holdback = [
+                req for req in self.running if self._is_prefill_request(req)
+            ]
+            self.running = running_decodes
+            max_num_running_reqs_override = len(self.running)
+            logger.debug(
+                "Scheduling interleaved decode step: %d decode(s) after %d prefill "
+                "chunk step(s), hiding %d prefill",
+                len(self.running),
+                self._prefill_steps_since_decode,
+                len(running_holdback),
+            )
+        elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)
@@ -2326,6 +2382,11 @@ class NeuronScheduler(Scheduler):
 
         # Step 8: Update states
         self._update_state(scheduler_output)
+        if scheduler_output.total_num_scheduled_tokens > 0:
+            if interleave_decode_step or self._state == SchedulerState.ACTIVE_DECODE:
+                self._prefill_steps_since_decode = 0
+            elif self._state == SchedulerState.ACTIVE_PREFILL:
+                self._prefill_steps_since_decode += 1
 
         # Prefill-async pipeline: a producer whose prefill is now fully dispatched
         # no longer needs the batch-1 compute slot -- park it in the send-lane so
