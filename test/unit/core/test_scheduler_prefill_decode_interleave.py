@@ -73,6 +73,7 @@ def make_scheduler(
     num_blocks=4096,
     async_scheduling=False,
     decodes=None,
+    target_ms=None,
 ):
     model_config = ModelConfig(
         model=model_dir,
@@ -106,6 +107,8 @@ def make_scheduler(
         neuron_config["prefill_chunks_per_decode_step"] = interleave
     if decodes is not None:
         neuron_config["decode_steps_per_prefill"] = decodes
+    if target_ms is not None:
+        neuron_config["decode_target_ms"] = target_ms
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
         model_config=model_config,
@@ -148,9 +151,12 @@ def make_request(rid, prompt_len, max_tokens):
     )
 
 
-def step(scheduler):
-    """Run one schedule() + fake model step. Returns (prefill ids, decode ids, tokens)."""
+def step(scheduler, on_scheduled=None):
+    """Run one schedule() + fake model step. Returns (prefill ids, decode ids, tokens).
+    on_scheduled(out) runs between the two, e.g. to advance a fake clock."""
     out = scheduler.schedule()
+    if on_scheduled is not None:
+        on_scheduled(out)
     pre_computed = {}
     for nr in out.scheduled_new_reqs:
         pre_computed[nr.req_id] = nr.num_computed_tokens
@@ -517,3 +523,127 @@ def test_m_decode_steps_mixed_workload_drains(model_dir, m):
 def test_decode_steps_below_one_rejected(model_dir):
     with pytest.raises(ValueError):
         make_scheduler(model_dir, interleave=1, decodes=0)
+
+
+class FakeStepTimes:
+    """A fake clock for decode_target_ms: a step with a prefill chunk takes
+    prefill_s, a decode step decode_s. Pass .advance as step()'s on_scheduled."""
+
+    def __init__(self, scheduler, prefill_s, decode_s):
+        self.now = 0.0
+        self.prefill_s = prefill_s
+        self.decode_s = decode_s
+        self.on_long = None
+        scheduler._clock = lambda: self.now
+
+    def advance(self, out):
+        if self.on_long is not None and "long" in out.num_scheduled_tokens:
+            self.prefill_s = self.on_long
+        if out.total_num_scheduled_tokens > len(out.num_scheduled_tokens):
+            self.now += self.prefill_s
+        elif out.total_num_scheduled_tokens:
+            self.now += self.decode_s
+
+
+def decode_runs(s, times, long_len):
+    """Set up three decodes and a long prompt; return the lengths of the decode
+    runs between its chunks (until its first token)."""
+    for i in range(3):
+        s.add_request(make_request(f"d{i}", 32, 400))
+    for _ in range(50):
+        prefill, decode, _ = step(s, times.advance)
+        if not prefill and len(decode) == 3:
+            break
+    s.add_request(make_request("long", long_len, 4))
+    kinds = []
+    while "long" in s.requests and s.requests["long"].num_output_tokens == 0:
+        prefill, decode, _ = step(s, times.advance)
+        assert not (prefill and decode)
+        kinds.append("P" if prefill else "D" if decode else "-")
+    kinds = kinds[kinds.index("P") :]
+    assert kinds.count("P") == -(-long_len // CHUNK)
+    runs, n = [], 0
+    for k in kinds:
+        if k == "D":
+            n += 1
+        elif n:
+            runs.append(n)
+            n = 0
+    return runs
+
+
+@pytest.mark.parametrize(
+    "prefill_s, decode_s, target_ms, floor, want",
+    [
+        # (1 x 0.5 + M x 0.1) / M <= 0.3 -> M >= 2.5 -> 3
+        (0.5, 0.1, 300, 1, 3),
+        # target far above: the floor holds
+        (0.5, 0.1, 2000, 2, 2),
+        # target below a decode step: divisor 0.25 x 0.1, 0.5 / 0.025 = 20 -> cap 16
+        (0.5, 0.1, 50, 1, 16),
+    ],
+)
+def test_target_sets_decode_steps_per_turn(
+    model_dir, prefill_s, decode_s, target_ms, floor, want
+):
+    s = make_scheduler(model_dir, interleave=1, decodes=floor, target_ms=target_ms)
+    times = FakeStepTimes(s, prefill_s, decode_s)
+    runs = decode_runs(s, times, CHUNK * 4)
+    assert runs == [want] * 3, runs
+    assert s._step_time_ema["prefill"] == pytest.approx(prefill_s)
+    assert s._step_time_ema["decode"] == pytest.approx(decode_s)
+
+
+def test_target_follows_slower_prefill(model_dir):
+    # Prefill steps take 0.1 s (M 1 meets 300 ms) until the long prompt's first
+    # chunk, then 1.0 s: the decode runs grow towards 1.0 / 0.2 = 5.
+    s = make_scheduler(model_dir, interleave=1, target_ms=300)
+    times = FakeStepTimes(s, 0.1, 0.1)
+    times.on_long = 1.0
+    runs = decode_runs(s, times, CHUNK * 12)
+    assert runs[0] <= 2, runs
+    assert runs[-1] == 5, runs
+    assert runs == sorted(runs), runs
+
+
+def test_target_without_measurements_uses_the_floor(model_dir):
+    s = make_scheduler(model_dir, interleave=1, decodes=2, target_ms=300)
+    assert s._step_time_ema == {}
+    assert s._decode_steps_this_turn() == 2
+
+
+def test_no_target_no_timing(model_dir):
+    s = make_scheduler(model_dir, interleave=1)
+    setup_decodes_then_long_prefill(s)
+    for _ in range(5):
+        step(s)
+    assert s._step_time_ema == {} and s._pending_step_kinds == {}
+
+
+def test_target_with_async_scheduler(model_dir):
+    # Ergo serves with the async scheduler: two steps in flight. All requests
+    # finish with their token counts, both step kinds get measured, and no
+    # scheduled step stays pending.
+    s = make_scheduler(model_dir, interleave=1, async_scheduling=True, target_ms=300)
+    lengths = [40, 700, 1500, 90, 2600, 300, 1200, 50, 3000, 512, 33, 1800]
+    max_tokens = [30, 5, 12, 60, 3, 25, 8, 40, 2, 16, 50, 9]
+    want, got = {}, {}
+    for i, (pl, mt) in enumerate(zip(lengths, max_tokens)):
+        want[f"r{i}"] = mt
+        s.add_request(make_request(f"r{i}", pl, mt))
+    orig_free = s._free_request
+
+    def record(request, *a, **k):
+        got[request.request_id] = request.num_output_tokens
+        return orig_free(request, *a, **k)
+
+    s._free_request = record
+    run_async_until_idle(s)
+    assert got == want
+    assert set(s._step_time_ema) == {"prefill", "decode"}
+    assert s._pending_step_kinds == {}
+
+
+def test_negative_target_rejected(model_dir):
+    with pytest.raises(ValueError):
+        make_scheduler(model_dir, interleave=1, target_ms=-1)
