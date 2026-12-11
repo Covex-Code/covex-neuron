@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="606" viewBox="0 0 1060 606" role="img" aria-labelledby="covex-stack-title covex-stack-desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="584" viewBox="0 0 1060 584" role="img" aria-labelledby="covex-stack-title covex-stack-desc">
   <title id="covex-stack-title">Trainium Software Stack — Where covex-neuron Fits Today</title>
-  <desc id="covex-stack-desc">Seven-layer AWS Trainium software stack from Workloads, ML Libraries, Developer Interfaces, Profiling and Benchmark Tools, Deployment and Observability, Neuron Compiler and Runtime Base, down to AWS Trainium Hardware, highlighting where covex-neuron operates today for production inference.</desc>
+  <desc id="covex-stack-desc">Seven-layer AWS Trainium software stack from Workloads, ML Libraries, Developer Interfaces, Developer Tools, Deployment and Observability, Neuron Base, down to AWS Trainium Hardware, highlighting where covex-neuron runs today for production inference.</desc>
 
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -24,24 +24,23 @@
     <style>
       .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
       .title { font-size: 18px; font-weight: 800; fill: #F8FAFC; letter-spacing: -0.2px; }
-      .subtitle { font-size: 11.8px; font-weight: 400; fill: #94A3B8; }
+      .subtitle { font-size: 11.6px; font-weight: 400; fill: #94A3B8; }
       .leg-txt { font-size: 11.2px; font-weight: 600; fill: #CBD5E1; }
 
       .rail { fill: #11192C; stroke: #293548; stroke-width: 1.2; }
-      .rail-txt { font-size: 12px; font-weight: 700; fill: #E2E8F0; text-anchor: middle; }
-      .rail-sub { font-size: 10px; font-weight: 500; fill: #64748B; text-anchor: middle; }
+      .rail-txt { font-size: 12.2px; font-weight: 700; fill: #E2E8F0; text-anchor: middle; }
 
       .live-card { fill: url(#liveGrad); stroke: #14B8A6; stroke-width: 1.7; }
       .next-card { fill: url(#nextGrad); stroke: #6366F1; stroke-width: 1.3; stroke-dasharray: 5 3; }
       .base-card { fill: #0F172A; stroke: #334155; stroke-width: 1.2; }
       .hw-card { fill: url(#hwGrad); stroke: #38BDF8; stroke-width: 1.5; }
 
-      .card-h { font-size: 12.4px; font-weight: 700; fill: #F8FAFC; }
-      .card-h-next { font-size: 12.4px; font-weight: 700; fill: #E2E8F0; }
-      .card-h-base { font-size: 12.4px; font-weight: 600; fill: #CBD5E1; }
-      .card-p-live { font-size: 10.5px; font-weight: 500; fill: #99F6E4; }
-      .card-p-next { font-size: 10.5px; font-weight: 400; fill: #A5B4FC; }
-      .card-p-base { font-size: 10.5px; font-weight: 400; fill: #94A3B8; }
+      .card-h { font-size: 12.6px; font-weight: 700; fill: #F8FAFC; }
+      .card-h-next { font-size: 12.6px; font-weight: 700; fill: #E2E8F0; }
+      .card-h-base { font-size: 12.6px; font-weight: 600; fill: #CBD5E1; }
+      .card-p-live { font-size: 10.6px; font-weight: 500; fill: #99F6E4; }
+      .card-p-next { font-size: 10.6px; font-weight: 400; fill: #A5B4FC; }
+      .card-p-base { font-size: 10.6px; font-weight: 400; fill: #94A3B8; }
 
       .pill-live { fill: #064E3B; stroke: #10B981; stroke-width: 1; }
       .pill-live-t { font-size: 8.6px; font-weight: 800; fill: #6EE7B7; text-anchor: middle; letter-spacing: 0.3px; }
@@ -49,7 +48,7 @@
       .pill-next { fill: #1E1B4B; stroke: #6366F1; stroke-width: 1; }
       .pill-next-t { font-size: 8.6px; font-weight: 700; fill: #C7D2FE; text-anchor: middle; letter-spacing: 0.3px; }
 
-      .hw-title { font-size: 13.5px; font-weight: 800; fill: #F8FAFC; text-anchor: middle; letter-spacing: 0.1px; }
+      .hw-title { font-size: 13.5px; font-weight: 800; fill: #F8FAFC; text-anchor: middle; }
       .hw-sub { font-size: 11px; font-weight: 500; fill: #7DD3FC; text-anchor: middle; }
       .footer { font-size: 10.8px; font-weight: 500; fill: #64748B; }
       .footer-brand { font-size: 11px; font-weight: 700; fill: #94A3B8; text-anchor: end; }
@@ -57,11 +56,11 @@
   </defs>
 
   <!-- Outer Frame -->
-  <rect x="1" y="1" width="1058" height="604" rx="14" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+  <rect x="1" y="1" width="1058" height="582" rx="14" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
 
   <!-- Header -->
   <text x="28" y="34" class="f title">Trainium Software Stack — Where covex-neuron Fits Today</text>
-  <text x="28" y="53" class="f subtitle">End-to-end AWS Trainium developer layers, highlighting active production inference in covex-neuron and upcoming tracks</text>
+  <text x="28" y="53" class="f subtitle">AWS Trainium developer layers, highlighting active production inference in covex-neuron</text>
 
   <!-- Legend -->
   <rect x="590" y="21" width="14" height="14" rx="3" class="live-card"/>
@@ -75,152 +74,145 @@
 
   <line x1="28" y1="68" x2="1032" y2="68" stroke="#1E293B" stroke-width="1.2"/>
 
-  <!-- ==================== TIER 1: WORKLOADS (4 cols x 200px: x=202, 412, 622, 832) ==================== -->
-  <rect x="28" y="80" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="107" class="f rail-txt">Workloads</text>
-  <text x="109" y="123" class="f rail-sub">AI Applications</text>
+  <!-- TIER 1: WORKLOADS -->
+  <rect x="28" y="80" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="113" class="f rail-txt">Workloads</text>
 
-  <rect x="202" y="80" width="200" height="60" rx="8" class="base-card"/>
-  <text x="215" y="104" class="f card-h-base">Pre-Training</text>
-  <text x="215" y="124" class="f card-p-base">Foundation Model Training</text>
+  <rect x="202" y="80" width="200" height="56" rx="8" class="base-card"/>
+  <text x="216" y="103" class="f card-h-base">Pre-Training</text>
+  <text x="216" y="121" class="f card-p-base">Foundation Models</text>
 
-  <rect x="412" y="80" width="200" height="60" rx="8" class="next-card"/>
-  <text x="425" y="104" class="f card-h-next">Post-Training &amp; RL</text>
-  <rect x="565" y="89" width="37" height="15" rx="4" class="pill-next"/>
-  <text x="583.5" y="100" class="f pill-next-t">NEXT</text>
-  <text x="425" y="124" class="f card-p-next">RL Rollouts &amp; Fine-Tuning</text>
+  <rect x="412" y="80" width="200" height="56" rx="8" class="next-card"/>
+  <text x="426" y="103" class="f card-h-next">Post-Training &amp; RL</text>
+  <rect x="565" y="88" width="37" height="15" rx="4" class="pill-next"/>
+  <text x="583.5" y="99" class="f pill-next-t">NEXT</text>
+  <text x="426" y="121" class="f card-p-next">RL Rollouts &amp; Tuning</text>
 
-  <rect x="622" y="80" width="200" height="60" rx="8" class="live-card"/>
-  <text x="635" y="104" class="f card-h">Online Inference</text>
-  <rect x="772" y="89" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="792" y="100" class="f pill-live-t">TODAY</text>
-  <text x="635" y="124" class="f card-p-live">Agentic, Ergo, Chat &amp; Speech</text>
+  <rect x="622" y="80" width="200" height="56" rx="8" class="live-card"/>
+  <text x="636" y="103" class="f card-h">Online Inference</text>
+  <rect x="772" y="88" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="792" y="99" class="f pill-live-t">TODAY</text>
+  <text x="636" y="121" class="f card-p-live">Agentic &amp; Ergo 512K</text>
 
-  <rect x="832" y="80" width="200" height="60" rx="8" class="next-card"/>
-  <text x="845" y="104" class="f card-h-next">Offline Inference</text>
-  <rect x="985" y="89" width="37" height="15" rx="4" class="pill-next"/>
-  <text x="1003.5" y="100" class="f pill-next-t">NEXT</text>
-  <text x="845" y="124" class="f card-p-next">Batch &amp; Corpus Processing</text>
+  <rect x="832" y="80" width="200" height="56" rx="8" class="next-card"/>
+  <text x="846" y="103" class="f card-h-next">Offline Inference</text>
+  <rect x="985" y="88" width="37" height="15" rx="4" class="pill-next"/>
+  <text x="1003.5" y="99" class="f pill-next-t">NEXT</text>
+  <text x="846" y="121" class="f card-p-next">Batch Throughput</text>
 
-  <!-- ==================== TIER 2: ML LIBRARIES (3 cols x 270px: x=202, 482, 762) ==================== -->
-  <rect x="28" y="150" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="177" class="f rail-txt">ML Libraries</text>
-  <text x="109" y="193" class="f rail-sub">Engines &amp; Kernels</text>
+  <!-- TIER 2: ML LIBRARIES -->
+  <rect x="28" y="146" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="179" class="f rail-txt">ML Libraries</text>
 
-  <rect x="202" y="150" width="270" height="60" rx="8" class="base-card"/>
-  <text x="216" y="174" class="f card-h-base">Training &amp; Model Libraries</text>
-  <text x="216" y="194" class="f card-p-base">TorchTitan &amp; Hugging Face Ecosystem</text>
+  <rect x="202" y="146" width="270" height="56" rx="8" class="base-card"/>
+  <text x="216" y="169" class="f card-h-base">Training Libraries</text>
+  <text x="216" y="187" class="f card-p-base">TorchTitan &amp; Hugging Face</text>
 
-  <rect x="482" y="150" width="270" height="60" rx="8" class="live-card"/>
-  <text x="496" y="174" class="f card-h">covex-neuron (vLLM Engine)</text>
-  <rect x="702" y="159" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="722" y="170" class="f pill-live-t">TODAY</text>
-  <text x="496" y="194" class="f card-p-live">vLLM Serving · Hybrid DCP · KV Overcommit</text>
+  <rect x="482" y="146" width="270" height="56" rx="8" class="live-card"/>
+  <text x="496" y="169" class="f card-h">covex-neuron (vLLM)</text>
+  <rect x="702" y="154" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="722" y="165" class="f pill-live-t">TODAY</text>
+  <text x="496" y="187" class="f card-p-live">Hybrid DCP · KV Overcommit</text>
 
-  <rect x="762" y="150" width="270" height="60" rx="8" class="live-card"/>
-  <text x="776" y="174" class="f card-h">NKI Kernel Library</text>
-  <rect x="982" y="159" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="1002" y="170" class="f pill-live-t">TODAY</text>
-  <text x="776" y="194" class="f card-p-live">Block-Sparse &amp; Decode MoE · FlashAttention</text>
+  <rect x="762" y="146" width="270" height="56" rx="8" class="live-card"/>
+  <text x="776" y="169" class="f card-h">NKI Kernel Library</text>
+  <rect x="982" y="154" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="1002" y="165" class="f pill-live-t">TODAY</text>
+  <text x="776" y="187" class="f card-p-live">Sparse &amp; Decode MoE · Attention</text>
 
-  <!-- ==================== TIER 3: DEVELOPER INTERFACES (3 cols x 270px: x=202, 482, 762) ==================== -->
-  <rect x="28" y="220" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="247" class="f rail-txt">Interfaces</text>
-  <text x="109" y="263" class="f rail-sub">Programming APIs</text>
+  <!-- TIER 3: INTERFACES -->
+  <rect x="28" y="212" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="245" class="f rail-txt">Interfaces</text>
 
-  <rect x="202" y="220" width="270" height="60" rx="8" class="live-card"/>
-  <text x="216" y="244" class="f card-h">PyTorch &amp; TorchNeuron</text>
-  <rect x="422" y="229" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="442" y="240" class="f pill-live-t">TODAY</text>
-  <text x="216" y="264" class="f card-p-live">Model Execution · Exact MXFP4→FP8 Sharding</text>
+  <rect x="202" y="212" width="270" height="56" rx="8" class="live-card"/>
+  <text x="216" y="235" class="f card-h">PyTorch &amp; TorchNeuron</text>
+  <rect x="422" y="220" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="442" y="231" class="f pill-live-t">TODAY</text>
+  <text x="216" y="253" class="f card-p-live">Graph Capture · MXFP4→FP8</text>
 
-  <rect x="482" y="220" width="270" height="60" rx="8" class="base-card"/>
-  <text x="496" y="244" class="f card-h-base">JAX NeuronX</text>
-  <text x="496" y="264" class="f card-p-base">JAX &amp; XLA Graph Lowering</text>
+  <rect x="482" y="212" width="270" height="56" rx="8" class="base-card"/>
+  <text x="496" y="235" class="f card-h-base">JAX NeuronX</text>
+  <text x="496" y="253" class="f card-p-base">XLA Lowering</text>
 
-  <rect x="762" y="220" width="270" height="60" rx="8" class="live-card"/>
-  <text x="776" y="244" class="f card-h">NKI (Neuron Kernel Interface)</text>
-  <rect x="982" y="229" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="1002" y="240" class="f pill-live-t">TODAY</text>
-  <text x="776" y="264" class="f card-p-live">Direct SBUF, PSUM &amp; TensorEngine Kernels</text>
+  <rect x="762" y="212" width="270" height="56" rx="8" class="live-card"/>
+  <text x="776" y="235" class="f card-h">Neuron Kernel Interface (NKI)</text>
+  <rect x="982" y="220" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="1002" y="231" class="f pill-live-t">TODAY</text>
+  <text x="776" y="253" class="f card-p-live">SBUF, PSUM &amp; TensorEngine</text>
 
-  <!-- ==================== TIER 4: DEVELOPER TOOLS (3 cols x 270px: x=202, 482, 762) ==================== -->
-  <rect x="28" y="290" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="317" class="f rail-txt">Developer Tools</text>
-  <text x="109" y="333" class="f rail-sub">Profile &amp; Benchmark</text>
+  <!-- TIER 4: DEVELOPER TOOLS -->
+  <rect x="28" y="278" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="311" class="f rail-txt">Developer Tools</text>
 
-  <rect x="202" y="290" width="270" height="60" rx="8" class="live-card"/>
-  <text x="216" y="314" class="f card-h">Profiling &amp; Step Diagnostics</text>
-  <rect x="422" y="299" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="442" y="310" class="f pill-live-t">TODAY</text>
-  <text x="216" y="334" class="f card-p-live">Neuron Explorer · NEFF &amp; Bandwidth Audits</text>
+  <rect x="202" y="278" width="270" height="56" rx="8" class="live-card"/>
+  <text x="216" y="301" class="f card-h">Neuron Profiler</text>
+  <rect x="422" y="286" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="442" y="297" class="f pill-live-t">TODAY</text>
+  <text x="216" y="319" class="f card-p-live">Step &amp; HBM Bandwidth Audits</text>
 
-  <rect x="482" y="290" width="270" height="60" rx="8" class="live-card"/>
-  <text x="496" y="314" class="f card-h">System &amp; Benchmark Tools</text>
-  <rect x="702" y="299" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="722" y="310" class="f pill-live-t">TODAY</text>
-  <text x="496" y="334" class="f card-p-live">1h AgentX C1–C32 P90 · Accuracy &amp; CI Gates</text>
+  <rect x="482" y="278" width="270" height="56" rx="8" class="live-card"/>
+  <text x="496" y="301" class="f card-h">System &amp; Benchmark Tools</text>
+  <rect x="702" y="286" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="722" y="297" class="f pill-live-t">TODAY</text>
+  <text x="496" y="319" class="f card-p-live">AgentX C1–C32 P90 · CI Gate</text>
 
-  <rect x="762" y="290" width="270" height="60" rx="8" class="next-card"/>
-  <text x="776" y="314" class="f card-h-next">Agentic Kernel Development</text>
-  <rect x="985" y="299" width="37" height="15" rx="4" class="pill-next"/>
-  <text x="1003.5" y="310" class="f pill-next-t">NEXT</text>
-  <text x="776" y="334" class="f card-p-next">Hardware-Verified NKI Auto-Tuning</text>
+  <rect x="762" y="278" width="270" height="56" rx="8" class="next-card"/>
+  <text x="776" y="301" class="f card-h-next">Agentic Kernel Tuning</text>
+  <rect x="985" y="286" width="37" height="15" rx="4" class="pill-next"/>
+  <text x="1003.5" y="297" class="f pill-next-t">NEXT</text>
+  <text x="776" y="319" class="f card-p-next">Automated NKI Optimization</text>
 
-  <!-- ==================== TIER 5: DEPLOYMENT & OBSERVABILITY (4 cols x 200px: x=202, 412, 622, 832) ==================== -->
-  <rect x="28" y="360" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="387" class="f rail-txt">Deployment &amp; Ops</text>
-  <text x="109" y="403" class="f rail-sub">Serve &amp; Observe</text>
+  <!-- TIER 5: DEPLOYMENT & OPS -->
+  <rect x="28" y="344" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="377" class="f rail-txt">Deployment &amp; Ops</text>
 
-  <rect x="202" y="360" width="200" height="60" rx="8" class="base-card"/>
-  <text x="215" y="384" class="f card-h-base">Clusters &amp; Images</text>
-  <text x="215" y="404" class="f card-p-base">EC2 AMIs, DLCs &amp; Host Setup</text>
+  <rect x="202" y="344" width="200" height="56" rx="8" class="base-card"/>
+  <text x="216" y="367" class="f card-h-base">Clusters &amp; Images</text>
+  <text x="216" y="385" class="f card-p-base">AMIs &amp; Containers</text>
 
-  <rect x="412" y="360" width="200" height="60" rx="8" class="next-card"/>
-  <text x="425" y="384" class="f card-h-next">Orchestration</text>
-  <rect x="565" y="369" width="37" height="15" rx="4" class="pill-next"/>
-  <text x="583.5" y="380" class="f pill-next-t">NEXT</text>
-  <text x="425" y="404" class="f card-p-next">Kubernetes, Slurm &amp; Scaling</text>
+  <rect x="412" y="344" width="200" height="56" rx="8" class="next-card"/>
+  <text x="426" y="367" class="f card-h-next">Orchestration</text>
+  <rect x="565" y="352" width="37" height="15" rx="4" class="pill-next"/>
+  <text x="583.5" y="363" class="f pill-next-t">NEXT</text>
+  <text x="426" y="385" class="f card-p-next">Kubernetes &amp; Slurm</text>
 
-  <rect x="622" y="360" width="200" height="60" rx="8" class="live-card"/>
-  <text x="635" y="384" class="f card-h">Production Serving</text>
-  <rect x="772" y="369" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="792" y="380" class="f pill-live-t">TODAY</text>
-  <text x="635" y="404" class="f card-p-live">OpenAI APIs &amp; Replica Routing</text>
+  <rect x="622" y="344" width="200" height="56" rx="8" class="live-card"/>
+  <text x="636" y="367" class="f card-h">Production Serving</text>
+  <rect x="772" y="352" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="792" y="363" class="f pill-live-t">TODAY</text>
+  <text x="636" y="385" class="f card-p-live">OpenAI API &amp; Replicas</text>
 
-  <rect x="832" y="360" width="200" height="60" rx="8" class="live-card"/>
-  <text x="845" y="384" class="f card-h">Observability</text>
-  <rect x="982" y="369" width="40" height="15" rx="4" class="pill-live"/>
-  <text x="1002" y="380" class="f pill-live-t">TODAY</text>
-  <text x="845" y="404" class="f card-p-live">Health &amp; Prometheus /metrics</text>
+  <rect x="832" y="344" width="200" height="56" rx="8" class="live-card"/>
+  <text x="846" y="367" class="f card-h">Observability</text>
+  <rect x="982" y="352" width="40" height="15" rx="4" class="pill-live"/>
+  <text x="1002" y="363" class="f pill-live-t">TODAY</text>
+  <text x="846" y="385" class="f card-p-live">Health &amp; /metrics</text>
 
-  <!-- ==================== TIER 6: NEURON BASE (3 cols x 270px: x=202, 482, 762) ==================== -->
-  <rect x="28" y="430" width="162" height="60" rx="8" class="rail"/>
-  <text x="109" y="457" class="f rail-txt">Neuron Base</text>
-  <text x="109" y="473" class="f rail-sub">Compiler &amp; Runtime</text>
+  <!-- TIER 6: NEURON BASE -->
+  <rect x="28" y="410" width="162" height="56" rx="8" class="rail"/>
+  <text x="109" y="443" class="f rail-txt">Neuron Base</text>
 
-  <rect x="202" y="430" width="270" height="60" rx="8" class="base-card"/>
-  <text x="216" y="454" class="f card-h-base">Runtime &amp; Collectives</text>
-  <text x="216" y="474" class="f card-p-base">Neuron Runtime · Drivers · NeuronLink &amp; EFA</text>
+  <rect x="202" y="410" width="270" height="56" rx="8" class="base-card"/>
+  <text x="216" y="433" class="f card-h-base">Runtime &amp; Collectives</text>
+  <text x="216" y="451" class="f card-p-base">Neuron Runtime · EFA · NeuronLink</text>
 
-  <rect x="482" y="430" width="270" height="60" rx="8" class="base-card"/>
-  <text x="496" y="454" class="f card-h-base">Neuron Graph Compiler</text>
-  <text x="496" y="474" class="f card-p-base">neuronx-cc · HLO Lowering · NEFF Cache</text>
+  <rect x="482" y="410" width="270" height="56" rx="8" class="base-card"/>
+  <text x="496" y="433" class="f card-h-base">Neuron Graph Compiler</text>
+  <text x="496" y="451" class="f card-p-base">neuronx-cc · NEFF Cache</text>
 
-  <rect x="762" y="430" width="270" height="60" rx="8" class="base-card"/>
-  <text x="776" y="454" class="f card-h-base">NKI Compiler</text>
-  <text x="776" y="474" class="f card-p-base">ISA Scheduling &amp; SBUF/PSUM Allocation</text>
+  <rect x="762" y="410" width="270" height="56" rx="8" class="base-card"/>
+  <text x="776" y="433" class="f card-h-base">NKI Compiler</text>
+  <text x="776" y="451" class="f card-p-base">ISA Scheduling &amp; Allocation</text>
 
-  <!-- ==================== TIER 7: HARDWARE (1 col x 830px) ==================== -->
-  <rect x="28" y="500" width="162" height="54" rx="8" class="rail"/>
-  <text x="109" y="524" class="f rail-txt">Hardware</text>
-  <text x="109" y="540" class="f rail-sub">AWS Silicon</text>
+  <!-- TIER 7: HARDWARE -->
+  <rect x="28" y="476" width="162" height="52" rx="8" class="rail"/>
+  <text x="109" y="507" class="f rail-txt">Hardware</text>
 
-  <rect x="202" y="500" width="830" height="54" rx="8" class="hw-card"/>
-  <text x="617" y="523" class="f hw-title">AWS Trainium (trn2.48xlarge · 16 Trainium2 Chips · 64 LNC2 Cores · Trainium3) &amp; AWS Inferentia</text>
-  <text x="617" y="541" class="f hw-sub">Production accelerator foundation for covex-neuron serving, NKI kernels, and C1–C32 P90 benchmarks</text>
+  <rect x="202" y="476" width="830" height="52" rx="8" class="hw-card"/>
+  <text x="617" y="499" class="f hw-title">AWS Trainium2 (trn2.48xlarge · 16 Chips · 64 LNC2 Cores · HBM3e) &amp; AWS Trainium3</text>
+  <text x="617" y="517" class="f hw-sub">Accelerator foundation for covex-neuron serving, NKI kernels, and C1–C32 P90 benchmarks</text>
 
   <!-- Footer -->
-  <text x="28" y="583" class="f footer">Covex (github.com/Covex-Code) · Production inference stack for AWS Trainium · Every merged change is gated on measured P90 &amp; accuracy parity.</text>
-  <text x="1032" y="583" class="f footer-brand">covex-neuron</text>
+  <text x="28" y="560" class="f footer">Covex (github.com/Covex-Code) · Open-source inference engine for AWS Trainium</text>
+  <text x="1032" y="560" class="f footer-brand">covex-neuron</text>
 </svg>

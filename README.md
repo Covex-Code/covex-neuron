@@ -1,20 +1,29 @@
 # Covex Neuron
 
-[Covex](https://github.com/Covex-Code) builds performance-engineered production inference software for AWS Trainium. **Covex Neuron** extends [vLLM](https://docs.vllm.ai/) ([`vllm-neuron`](https://github.com/vllm-project/vllm-neuron)) with custom NKI kernels, hybrid KV-cache parallelism, and scheduler optimizations so you can serve large models on Trainium through standard OpenAI-compatible APIs.
+An open-source inference engine for **AWS Trainium**, built on [vLLM](https://docs.vllm.ai/) ([`vllm-neuron`](https://github.com/vllm-project/vllm-neuron)).
 
-**[Get started →](contrib/models/ergo/README.md#usage)** · [Trainium environment setup](docs/getting-started/setup-guide.md) · [All benchmarks](benchmarks/README.md) · [Changes vs. stock `vllm-neuron`](COVEX_CHANGES.md)
+We optimize for one thing — how fast each user receives tokens as concurrency increases.
+
+Today, Covex Neuron serves [Amazon Ergo](contrib/models/ergo/README.md), a 1.1T-parameter MoE model with 512K context, on a single `trn2.48xlarge` Trainium2 instance.
+
+**[Get started →](contrib/models/ergo/README.md#usage)** · [Trainium setup](docs/getting-started/setup-guide.md) · [All benchmarks](benchmarks/README.md) · [Changes vs. stock `vllm-neuron`](COVEX_CHANGES.md)
 
 ---
 
-## Amazon Ergo on Trainium2 (`AgentX` P90)
+## Amazon Ergo on Trainium2: AgentX P90 (`tok/s/user`)
 
-Measured on one `trn2.48xlarge` instance (16 Trainium2 chips, `TP=64, DCP=8`, BF16 KV cache, 512K context) serving [Amazon Ergo](contrib/models/ergo/README.md) (1.1T-parameter MoE) for one hour per concurrency level. Concurrency indicates simultaneous active users (`C8` means eight concurrent users). Source run: [C1–C16](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) and [C24–C32](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) ([scoring script](benchmarks/agentx/score.py)).
+Measured on one `trn2.48xlarge` instance (16 Trainium2 chips, `TP=64, DCP=8`, BF16 KV cache, 512K context) for one hour per concurrency level. Concurrency denotes simultaneous active users (`C8` means eight concurrent users). Source runs: [Dec 5–6 baseline (`C1–C16`)](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) · [Dec 5–6 baseline (`C24–C32`)](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) · [Decode buckets `2, 4` (`C1, C4`)](benchmarks/results/2026-12-10-ergo-decode-buckets.md) · [scoring script](benchmarks/agentx/score.py).
 
-| Concurrency | C1 | C4 | C8 | C16 | C24 | C32 |
+| Release | C1 | C4 | C8 | C16 | C24 | C32 |
 |---|---:|---:|---:|---:|---:|---:|
-| **AgentX P90 (`tok/s/user`)** | **14.0** | **11.5** | **4.34** | **0.97** | **0.57** | **0.46** |
+| **Dec 5–6, 2026 baseline** (`buckets [1, 8, 16, 32]`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |
+| **Decode buckets `2, 4` ([results](benchmarks/results/2026-12-10-ergo-decode-buckets.md))** | **19.9 (+42%)** | **12.8 (+11%)** | *4.34\** | *0.97\** | *0.57\** | *0.46\** |
 
-![Amazon Ergo AgentX P90 interactivity curve from C1 to C32 on one trn2.48xlarge](docs/assets/ergo-agentx-curve.svg)
+*\*`C8–C32` dispatch to the same batch-8/16/32 decode graphs and `3.16M`-token KV pool as the Dec 5–6 baseline and were not rerun for this change.*
+
+![Amazon Ergo AgentX P90 progress curve from C1 to C32 comparing the December 5-6, 2026 baseline with decode buckets 2 and 4](docs/assets/ergo-agentx-curve.svg)
+
+---
 
 ## Trainium Software Stack
 
@@ -24,27 +33,22 @@ Measured on one `trn2.48xlarge` instance (16 Trainium2 chips, `TP=64, DCP=8`, BF
 
 ---
 
-# vLLM Neuron Plugin (Beta)
-
-The vLLM Neuron plugin is the recommended serving solution for large language models on AWS Trainium. It extends [vLLM](https://docs.vllm.ai/) with a Neuron backend, providing the same vLLM APIs and configuration you are already familiar with.
-
-> **If you are using vLLM with NxD Inference (0.5.x plugin version),** see the [release-0.5.3 branch](https://github.com/aws-neuron/private-vllm-neuron/tree/release-0.5.3) and the [NxD Inference + vLLM documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html). To migrate to the plugin based on 0.21.0+, see the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
-
 ## Installation
 
 ```bash
 git clone https://github.com/Covex-Code/covex-neuron.git
 cd covex-neuron
 pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .
+
+# Optional: install the Amazon Ergo contrib package
+pip install -e contrib/models/ergo
 ```
 
-This installs the vLLM Neuron plugin from source along with vLLM and the required Neuron SDK packages. See [Version](#version) for the full compatibility matrix.
-
-**For detailed environment setup and instance selection**: See the [Setup guide](docs/getting-started/setup-guide.md).
+For Neuron SDK environment prerequisites and instance selection, see the [Setup Guide](docs/getting-started/setup-guide.md).
 
 ## Quick Start
 
-Run the following command from a shell terminal in the local or instance environment (`vllm` must be in the path) where vLLM is configured:
+Follow the [Amazon Ergo serving recipe](contrib/models/ergo/README.md#usage) for `trn2.48xlarge`, or serve an in-tree model with `vllm serve`:
 
 ```bash
 vllm serve openai/gpt-oss-20b \
@@ -54,127 +58,10 @@ vllm serve openai/gpt-oss-20b \
     --max-num-seqs 4
 ```
 
-## Supported Models
+## Documentation & Contributing
 
-Models listed below are tested end-to-end on Neuron hardware with correctness validation and performance benchmarking.
-
-| Family | Model | Type | Instance | Correctness | Perf Test | Perf Tuning |
-|---|---|---|---|---|---|---|
-| Llama 3 | 1B, 8B, 70B | Text | Trn2, Trn3 | ✅ | ✅ | In progress |
-| GPT-OSS | 20B, 120B | Text | Trn2, Trn3 | ✅ | ✅ | In progress |
-| Qwen3 | 32B (Dense) | Text | Trn2, Trn3 | ✅ | ✅ | In progress |
-| Qwen3-VL | 32B (Dense) | Multimodal | Trn2, Trn3 | ✅ | ✅ | In progress |
-| Qwen3-Embedding | 8B | Embedding | Trn2, Trn3 | ✅ | ✅ | In progress |
-| Qwen3-ASR | 1.7B | Audio | Trn2, Trn3 | ✅ | ✅ | In progress |
-
-- **Correctness** — Accuracy validation passing (logit comparison, dataset accuracy validation)
-- **Perf Test** — Performance benchmark tests tracked across releases
-- **Perf Tuning** — Active optimization work being done
-
-> **Note:** This list includes only the models currently supported in the latest plugin version and does not include models under development or on roadmap.
-
-For dense Qwen3-32B checkpoints, features, and deployment commands, see the
-[model recipe](docs/model-recipes/qwen3-32b.md).
-
-Performance improvements are delivered incrementally with each Neuron release.
-
-### Community Contributions
-
-The [`contrib/`](contrib/) folder hosts community-contributed models. These are maintained by the community and may have limited testing compared to the officially-supported models above. To use one, or to contribute your own model, see [contrib/README.md](contrib/README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Features
-
-Feature support is at the framework level. See the model cards in [`docs/model-recipes/`](docs/model-recipes/) for per-model feature availability and the [features guide](docs/guides/features-guide.md) for configuration details.
-
-| Category | Feature | Status |
-|---|---|---|
-| **Serving** | Continuous batching | ✅ |
-| | OpenAI-compatible APIs | ✅ |
-| | Embedding API (`/v1/embeddings`) | ✅ |
-| | Streaming | ✅ |
-| | Structured outputs (JSON, regex, grammar) | ✅ |
-| | Tool calling | ✅ |
-| | LoRA adapters | ❌ |
-| | Weight reload API | ❌ |
-| | Sleep mode (sleep/wake_up API) | ❌ |
-| **Parallelism** | Tensor parallelism (TP) | ✅ |
-| | Sequence parallelism (SP) | ✅ |
-| | Data parallelism (DP) | ✅ |
-| | Expert parallelism (EP) | ✅ |
-| | Encoder parallelism | ✅ |
-| | Pipeline parallelism (PP) | ❌ |
-| | Context parallelism (CP) | ✅ |
-| **Performance** | Paged KV cache | ✅ |
-| | Prefix caching | ✅ |
-| | Segmented prefill | ✅ |
-| | Chunked prefill (mixed batching) | ❌ |
-| | Disaggregated inference (1P1D, xPyD) | ✅ |
-| | Async scheduling | ✅ |
-| | On-device sampling (top-k, top-p, temperature) | ✅ |
-| | KV cache offloading | ❌ |
-| | Disaggregated encoder (EPD) | ✅ |
-| **Compilation** | torch.compile (native PyTorch) | ✅ |
-| | torch.compile (XLA backend) | ✅ |
-| | Compile cache (local/remote) | ✅ |
-| | CPU compilation | ✅ |
-| **Runtime** | Model Runner V2 (dense models) | ✅ |
-| **Speculative Decoding** | EAGLE3 | ✅ |
-| | MTP | ❌ |
-| **Quantization** | BF16 | ✅ |
-| | FP8 | ✅ |
-| | Quantized KV cache (FP8) | ✅ |
-| | MXFP4 weights (Trn3) | ✅ |
-| | MXFP8 weights (Trn3) | ✅ |
-| **Multimodal Inputs** | Images + text | ✅ |
-| | Videos + text | ✅ |
-| | Audio | ✅ |
-| **Observability** | Production metrics (`/metrics` endpoint) | ✅ |
-| | Profiler API | ✅ |
-
-**Status legend:**
-
-- ✅ Supported — integrated and tested for at least one model
-- ❌ Not supported — may be considered for future releases
-
-## Documentation
-
-Full documentation sources are found in [`docs/`](docs/). These docs are published to [awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html).
-
-**Deploying supported models:**
-
-| Folder | What's inside |
-|---|---|
-| [`docs/getting-started/`](docs/getting-started/) | Setup, quickstarts, migration from NxD Inference |
-| [`docs/guides/`](docs/guides/) | Features guide, configuration reference, metrics, profiling |
-| [`docs/model-recipes/`](docs/model-recipes/) | Per-model deployment recipes |
-| [`docs/tutorials/`](docs/tutorials/) | End-to-end walkthroughs (DI, prefix caching, etc.) |
-
-**Implementing new models & optimizing performance:**
-
-| Folder | What's inside |
-|---|---|
-| [`docs/model-dev/`](docs/model-dev/) | Model onboarding, CPU development, etc. |
-| [`docs/design/`](docs/design/) | Architecture deep dives (parallelism, DI, prefix caching, etc.) |
-
-## Version
-
-Starting with 0.21.0, the vLLM Neuron plugin version follows the format `<vLLM version>.<plugin version>` (e.g., `0.21.0.1.0.0` means vLLM 0.21.0, plugin version 1.0.0). Model implementations live directly in the plugin and NxD Inference is no longer a dependency. Customers on 0.5.x can migrate using the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
-
-| vLLM-Neuron Plugin | vLLM Version | Neuron SDK | NxD Inference | Instance Support | Status | Documentation |
-|---|---|---|---|---|---|---|
-| 0.29.0.1.2.0 (latest) | 0.29.0 | 2.33 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
-| 0.24.0.1.1.0 | 0.24.0 | 2.32 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
-| 0.21.0.1.0.0 | 0.21.0 | 2.31 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
-| 0.5.3 | 0.16.0 | 2.31 | 0.10.x | Trn1, Trn2, Trn3, Inf2 | Maintenance | [NxDI + vLLM on Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html) |
-
-## Issues
-
-Report bugs or request features in [Covex-Code/covex-neuron Issues](https://github.com/Covex-Code/covex-neuron/issues) (or [upstream vllm-neuron Issues](https://github.com/vllm-project/vllm-neuron/issues)).
-
-## Code of Conduct
-
-This project follows the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct). For more information, see the [Code of Conduct FAQ](https://aws.github.io/code-of-conduct-faq) or contact <opensource-codeofconduct@amazon.com>.
-
-## License
-
-Apache-2.0
+- **Amazon Ergo serving recipe & accuracy:** [`contrib/models/ergo/README.md`](contrib/models/ergo/README.md)
+- **Benchmark index & C1–C32 reporting standard:** [`benchmarks/README.md`](benchmarks/README.md)
+- **Covex change registry & contribution guide:** [`COVEX_CHANGES.md`](COVEX_CHANGES.md) · [`CONTRIBUTING-COVEX.md`](CONTRIBUTING-COVEX.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **vLLM-Neuron plugin guides & upstream docs:** [`docs/`](docs/) · [AWS Neuron vLLM Documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html)
+- **Issues & License:** [GitHub Issues](https://github.com/Covex-Code/covex-neuron/issues) · Apache-2.0
