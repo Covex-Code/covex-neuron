@@ -33,7 +33,10 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
-from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
+from vllm_neuron.functional.attention.attention_decode import (
+    packed_fp8_viable_for_bucket,
+    scatter_packed_k,
+)
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -83,6 +86,37 @@ def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
             torch.stack((heads, heads), dim=1).reshape(-1),
             torch.stack((base, base + 1), dim=1).reshape(-1),
         )
+
+
+def _widen_block_table_for_packed_fp8(block_table, block_size, q_heads, s_active):
+    """Pad a decode block table until the packed FP8 decode kernel can read it.
+
+    The kernel resizes block_len so that blocks_per_batch fits its tiling, and
+    the packed layout needs the resized block_len to stay >= 2. The runner
+    trims Ergo's sliding-window tables to 24 blocks of 32 (s_prior 768), where
+    it resizes to 1 for every batch size (NCC_INKI016 on device), while 32
+    blocks (s_prior 1024) resize to 4. So widen the table in steps that keep
+    s_prior a multiple of LNC * P_MAX (Ergo runs at LNC=2) until the bucket is
+    viable. The extra entries point at the null block; the decode mask already
+    hides every slot at or past a sequence's position, so they are never read
+    into the result. Shapes are static per bucket, so warm-up and runtime agree.
+    """
+    rows, width = block_table.shape
+    step = max(1, (2 * 128) // block_size)
+    target = width
+    for _ in range(16):
+        if packed_fp8_viable_for_bucket(block_size, rows, q_heads, s_active, target * block_size):
+            break
+        target += step
+    else:
+        raise NotImplementedError(
+            f"no packed FP8 decode width found from {width} blocks of {block_size} "
+            f"(batch {rows}, {q_heads} query heads)"
+        )
+    if target == width:
+        return block_table
+    pad = torch.zeros(rows, target - width, dtype=block_table.dtype, device=block_table.device)
+    return torch.cat((block_table, pad), dim=1)
 
 
 def _checkpoint_fingerprint(path: str) -> str:
@@ -470,6 +504,12 @@ class ErgoAttention(nn.Module):
         tokens, hidden = hidden_states.shape
         S = tokens // B
         assert tokens == B * S
+        if self.fp8_packed and self.dcp_size == 1:
+            # Sliding-window layers: the trimmed table (768 tokens) is too narrow
+            # for the packed FP8 kernel. Global (DCP) layers use 64K/256K buckets.
+            block_table = _widen_block_table_for_packed_fp8(
+                block_table, block_size, self.num_heads_per_rank, S
+            )
         half_d = self.head_dim // 2
 
         cos, sin = self._rope(position_embeddings)
