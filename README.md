@@ -1,4 +1,7 @@
-# Covex Neuron
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/covex-logo-dark.svg">
+  <img alt="Covex Neuron" src="docs/assets/covex-logo-light.svg" height="48">
+</picture>
 
 An open-source inference engine for **AWS Trainium**, built on [vLLM](https://docs.vllm.ai/) ([`vllm-neuron`](https://github.com/vllm-project/vllm-neuron)).
 
