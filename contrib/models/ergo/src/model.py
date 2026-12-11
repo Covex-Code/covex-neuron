@@ -318,6 +318,22 @@ class ErgoAttention(nn.Module):
         self.v_dequant = None
         self._setup_weight_loaders(nq, nkv)
 
+    def set_kv_cache_scales(self, k_scale: float, v_scale: float, device) -> None:
+        """Set every form of the K/V cache scales together.
+
+        k_scale / v_scale multiply K / V before the FP8 cast (write side);
+        k_scale_float / v_scale_float fold the inverse into softmax_scale and
+        W_out (decode, sliding prefill); k_dequant / v_dequant are the [128, 1]
+        dequant tensors segmented_attention_cp multiplies the cache by (global
+        prefill), i.e. 1 / scale. Any loader of calibrated scales must use this
+        method so the forms cannot disagree.
+        """
+        self.k_scale = torch.full((1, 1), k_scale, dtype=torch.bfloat16, device=device)
+        self.v_scale = torch.full((1, 1), v_scale, dtype=torch.bfloat16, device=device)
+        self.k_scale_float, self.v_scale_float = float(k_scale), float(v_scale)
+        self.k_dequant = torch.full((128, 1), 1.0 / k_scale, dtype=torch.float32, device=device)
+        self.v_dequant = torch.full((128, 1), 1.0 / v_scale, dtype=torch.float32, device=device)
+
     def _setup_weight_loaders(self, nq: int, nkv: int):
         D, hpr, kvpr = self.head_dim, self.num_heads_per_rank, self.num_kv_heads_per_rank
         reps, perm = self.num_kv_replicas, _rope_perm(self.head_dim)
@@ -414,6 +430,10 @@ class ErgoAttention(nn.Module):
             # Non-owned tokens were written to the null block (slot mapping);
             # attend gathered Q heads to the local token shard, LSE-merge.
             prior = md.get("cached_seq_len")
+            if self.fp8_packed and (self.k_dequant is None or self.v_dequant is None):
+                raise RuntimeError(
+                    "packed FP8 KV cache without dequant scales; set them with set_kv_cache_scales"
+                )
             out = NF.segmented_attention_cp(
                 q=q,
                 k_cache=self.k_cache,
@@ -506,7 +526,9 @@ class ErgoAttention(nn.Module):
         assert tokens == B * S
         if self.fp8_packed and self.dcp_size == 1:
             # Sliding-window layers: the trimmed table (768 tokens) is too narrow
-            # for the packed FP8 kernel. Global (DCP) layers use 64K/256K buckets.
+            # for the packed FP8 kernel. Global (DCP) layers use the 64K/256K
+            # decode_context_length_buckets, which are viable; widening them would
+            # also have to widen the shared DCP decode mask, so it is not done here.
             block_table = _widen_block_table_for_packed_fp8(
                 block_table, block_size, self.num_heads_per_rank, S
             )
@@ -931,10 +953,5 @@ class ErgoForCausalLM(nn.Module):
         if get_current_vllm_config().cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
             return
         for layer in self.model.layers:
-            attn = layer.self_attn
-            attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-            attn.v_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-            attn.k_scale_float = attn.v_scale_float = 1.0
-            # segmented_attention_cp multiplies the cache by these (1 / k_scale).
-            attn.k_dequant = torch.full((128, 1), 1.0 / attn.k_scale_float, dtype=torch.float32, device=device)
-            attn.v_dequant = torch.full((128, 1), 1.0 / attn.v_scale_float, dtype=torch.float32, device=device)
+            # The checkpoint has no KV scales; a calibrated loader would pass them here.
+            layer.self_attn.set_kv_cache_scales(1.0, 1.0, device)

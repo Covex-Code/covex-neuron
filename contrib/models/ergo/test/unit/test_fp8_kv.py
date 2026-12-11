@@ -292,3 +292,15 @@ def test_widened_table_does_not_change_the_decode_output():
     wide = run(_widen_block_table_for_packed_fp8(table, BLOCK, 1, 1))
     assert torch.isfinite(wide.float()).all()
     assert torch.allclose(wide.float(), narrow.float(), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("k_scale,v_scale", [(1.0, 1.0), (2.0, 0.5)])
+def test_set_kv_cache_scales_keeps_every_form_consistent(k_scale, v_scale):
+    """Write multipliers, folded floats and the CP dequant tensors come from one call."""
+    attn = types.SimpleNamespace()
+    ErgoAttention.set_kv_cache_scales(attn, k_scale, v_scale, "cpu")
+    assert attn.k_scale.shape == (1, 1) and attn.k_scale.dtype == torch.bfloat16
+    assert attn.k_scale.item() == k_scale and attn.v_scale.item() == v_scale
+    assert (attn.k_scale_float, attn.v_scale_float) == (k_scale, v_scale)
+    assert attn.k_dequant.shape == (128, 1) and attn.k_dequant.dtype == torch.float32
+    assert torch.all(attn.k_dequant == 1.0 / k_scale) and torch.all(attn.v_dequant == 1.0 / v_scale)
