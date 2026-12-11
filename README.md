@@ -1,70 +1,93 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/covex-logo-dark.svg">
-  <img alt="Covex Neuron" src="docs/assets/covex-logo-light.svg" height="48">
-</picture>
+<div align="center">
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/covex-logo-dark.svg">
+    <img alt="covex" src="docs/assets/covex-logo-light.svg" height="58">
+  </picture>
+  <p>Open-source LLM inference engine for AWS Trainium, built on <a href="https://docs.vllm.ai/">vLLM</a>.</p>
+  <p>
+    <a href="#get-started">Get Started</a> &nbsp;·&nbsp;
+    <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+    <a href="#documentation">Documentation</a>
+  </p>
+  <br>
+</div>
 
-An open-source inference engine for **AWS Trainium**, built on [vLLM](https://docs.vllm.ai/) ([`vllm-neuron`](https://github.com/vllm-project/vllm-neuron)).
+Covex Neuron optimizes per-user token delivery on AWS Trainium as concurrency increases. Today it serves [Amazon Ergo](contrib/models/ergo/README.md), a 1.1T-parameter mixture-of-experts model with 512K context, on a single `trn2.48xlarge` Trainium2 instance.
 
-We optimize for one thing — how fast each user receives tokens as concurrency increases.
+## Benchmarks
 
-Today, Covex Neuron serves [Amazon Ergo](contrib/models/ergo/README.md), a 1.1T-parameter MoE model with 512K context, on a single `trn2.48xlarge` Trainium2 instance.
-
-**[Get started →](contrib/models/ergo/README.md#usage)** · [Trainium setup](docs/getting-started/setup-guide.md) · [All benchmarks](benchmarks/README.md) · [Changes vs. stock `vllm-neuron`](COVEX_CHANGES.md)
-
----
-
-## Amazon Ergo on Trainium2: AgentX P90 (`tok/s/user`)
-
-Measured on one `trn2.48xlarge` instance (16 Trainium2 chips, `TP=64, DCP=8`, BF16 KV cache, 512K context) for one hour per concurrency level. Concurrency denotes simultaneous active users (`C8` means eight concurrent users). Source runs: [Dec 5–6 baseline (`C1–C16`)](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) · [Dec 5–6 baseline (`C24–C32`)](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) · [Decode buckets `2, 4` (`C1, C4`)](benchmarks/results/2026-12-10-ergo-decode-buckets.md) · [scoring script](benchmarks/agentx/score.py).
+Amazon Ergo AgentX P90 tokens/sec/user across `C1–C32` (`C8` means eight concurrent users), measured for one hour per concurrency level on one `trn2.48xlarge` (16 Trainium2 chips, `TP=64, DCP=8`, BF16 KV cache, 512K context).
 
 | Release | C1 | C4 | C8 | C16 | C24 | C32 |
 |---|---:|---:|---:|---:|---:|---:|
-| **Dec 5–6, 2026 baseline** (`buckets [1, 8, 16, 32]`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |
-| **Decode buckets `2, 4` ([results](benchmarks/results/2026-12-10-ergo-decode-buckets.md))** | **19.9 (+42%)** | **12.8 (+11%)** | *4.34\** | *0.97\** | *0.57\** | *0.46\** |
+| [Dec 5–6, 2026 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) (`buckets 1, 8, 16, 32`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |
+| [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) (`buckets 1, 2, 4, 8, 16, 32`) | **19.9** (+42%) | **12.8** (+11%) | — | — | — | — |
 
-*\*`C8–C32` dispatch to the same batch-8/16/32 decode graphs and `3.16M`-token KV pool as the Dec 5–6 baseline and were not rerun for this change.*
+Dashes denote concurrencies not rerun for small-batch decode buckets. Sources: [C1–C16 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) · [C24–C32 baseline](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) · [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) · [scoring script](benchmarks/agentx/score.py) · [all benchmarks](benchmarks/README.md)
 
-![Amazon Ergo AgentX P90 progress curve from C1 to C32 comparing the December 5-6, 2026 baseline with decode buckets 2 and 4](docs/assets/ergo-agentx-curve.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ergo-agentx-curve-dark.svg">
+  <img alt="Amazon Ergo AgentX P90 tokens per second per user from C1 to C32" src="docs/assets/ergo-agentx-curve-light.svg" width="100%">
+</picture>
 
----
+## Architecture
 
-## Trainium Software Stack
+Covex Neuron combines vLLM continuous batching, hybrid sliding-window and global KV-cache context parallelism (DCP), and custom NKI MoE and attention kernels atop the AWS Neuron runtime.
 
-`covex-neuron` focuses today on production online and agentic inference—combining vLLM serving, hybrid sliding-window and global KV-cache parallelism, custom NKI kernels, and reproducible `C1–C32` P90 gates on AWS Trainium2, while expanding across additional workloads and deployment layers of the Trainium stack.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/trainium-stack-dark.svg">
+  <img alt="AWS Trainium software stack highlighting covex-neuron" src="docs/assets/trainium-stack-light.svg" width="100%">
+</picture>
 
-![Trainium software stack highlighting where covex-neuron fits today for production inference](docs/assets/trainium-stack.svg)
+## Get Started
 
----
+### 1. Install
 
-## Installation
+Run on an AWS Neuron DLAMI environment (see the [Trainium Setup Guide](docs/getting-started/setup-guide.md) for SDK prerequisites and instance setup):
 
 ```bash
 git clone https://github.com/Covex-Code/covex-neuron.git
 cd covex-neuron
 pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .
-
-# Optional: install the Amazon Ergo contrib package
 pip install -e contrib/models/ergo
 ```
 
-For Neuron SDK environment prerequisites and instance selection, see the [Setup Guide](docs/getting-started/setup-guide.md).
+### 2. Serve Amazon Ergo on `trn2.48xlarge`
 
-## Quick Start
-
-Follow the [Amazon Ergo serving recipe](contrib/models/ergo/README.md#usage) for `trn2.48xlarge`, or serve an in-tree model with `vllm serve`:
+Prepare the fast tokenizer folder once as shown in the [Amazon Ergo Serving Guide](contrib/models/ergo/README.md#usage), then launch the OpenAI-compatible server:
 
 ```bash
-vllm serve openai/gpt-oss-20b \
-    --tensor-parallel-size 8 \
-    --max-model-len 8192 \
-    --max-num-batched-tokens 4096 \
-    --max-num-seqs 4
+export NEURON_SKIP_EFA_AFFINITY=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400
+
+vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo \
+    --tensor-parallel-size 64 --decode-context-parallel-size 8 \
+    --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+    --enable-chunked-prefill --enable-prefix-caching \
+    --kv-cache-dtype auto --gpu-memory-utilization 0.86 \
+    --additional-config '{"neuron_config": {
+        "on_device_sampling_config": {},
+        "num_batched_tokens_buckets": [2048], "kv_segment_size_buckets": [2048],
+        "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+        "decode_context_length_buckets": [65536, 262144],
+        "kv_cache_overcommit": true}}' \
+    --port 8000
 ```
 
-## Documentation & Contributing
+### 3. Send a Request
 
-- **Amazon Ergo serving recipe & accuracy:** [`contrib/models/ergo/README.md`](contrib/models/ergo/README.md)
-- **Benchmark index & C1–C32 reporting standard:** [`benchmarks/README.md`](benchmarks/README.md)
-- **Covex change registry & contribution guide:** [`COVEX_CHANGES.md`](COVEX_CHANGES.md) · [`CONTRIBUTING-COVEX.md`](CONTRIBUTING-COVEX.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- **vLLM-Neuron plugin guides & upstream docs:** [`docs/`](docs/) · [AWS Neuron vLLM Documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html)
-- **Issues & License:** [GitHub Issues](https://github.com/Covex-Code/covex-neuron/issues) · Apache-2.0
+```bash
+curl http://localhost:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model": "ergo", "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}]}'
+```
+
+## Documentation
+
+- [Amazon Ergo Serving Guide](contrib/models/ergo/README.md) — Tokenizer setup, weight shard caching, parallelism flags, and accuracy results.
+- [Trainium Setup Guide](docs/getting-started/setup-guide.md) — AWS Neuron SDK prerequisites, DLAMI environments, and instance configuration.
+- [Benchmark Suite & Standard](benchmarks/README.md) — Reproducible 1-hour AgentX `C1–C32` P90 methodology and historical runs.
+- [Engineering Changelog](COVEX_CHANGES.md) — Runtime, scheduler, and NKI kernel changes relative to upstream [`vllm-neuron`](https://github.com/vllm-project/vllm-neuron).
+- [Contributing Guide](CONTRIBUTING-COVEX.md) · [Plugin Documentation](docs/) · [GitHub Issues](https://github.com/Covex-Code/covex-neuron/issues) · [Apache-2.0 License](LICENSE)
