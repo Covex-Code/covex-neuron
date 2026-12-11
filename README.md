@@ -1,41 +1,26 @@
-**COVEX Neuron** is a throughput-optimized fork of [vllm-project/vllm-neuron](https://github.com/vllm-project/vllm-neuron) by [Covex](https://github.com/Covex-Code) for AWS Trainium (`git clone https://github.com/Covex-Code/covex-neuron.git && cd covex-neuron && pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .`). Only changes verified at **≥5% faster** than stock `vllm-neuron` with matching accuracy are included; everything else runs stock `vllm-neuron` ([benchmarks](benchmarks/README.md)).
+# Covex Neuron
 
-## Amazon Ergo AgentX Baseline Curve
+[Covex](https://github.com/Covex-Code) builds performance-engineered production inference software for AWS Trainium. **Covex Neuron** extends [vLLM](https://docs.vllm.ai/) ([`vllm-neuron`](https://github.com/vllm-project/vllm-neuron)) with custom NKI kernels, hybrid KV-cache parallelism, and scheduler optimizations so you can serve large models on Trainium through standard OpenAI-compatible APIs.
 
-16 Trainium2 chips (`trn2.48xlarge`, `TP=64, DCP=8`), 1 hour per point (results: [c1–c16](benchmarks/results/2026-12-05-ergo-agentx-baseline.md), [c24–c32](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md)):
+**[Get started →](contrib/models/ergo/README.md#usage)** · [Trainium environment setup](docs/getting-started/setup-guide.md) · [All benchmarks](benchmarks/README.md) · [Changes vs. stock `vllm-neuron`](COVEX_CHANGES.md)
 
-| Concurrency | Baseline build | Baseline (`P90 tok/s/u`) | COVEX `main` (`P90 tok/s/u`) | Gain |
-|---|---|---:|---:|---|
-| c1 | `TP=64, DCP=8`, `bf16` KV | 14.0 | 14.0 (baseline) | – |
-| c4 | `TP=64, DCP=8`, `bf16` KV | 11.5 | 11.5 (baseline) | – |
-| c8 | `TP=64, DCP=8`, `bf16` KV | 4.34 | 4.34 (baseline) | – |
-| c16 | `TP=64, DCP=8`, `bf16` KV | 0.97 | 0.97 (baseline) | – |
-| c24 | `TP=64, DCP=8`, `bf16` KV, overcommit fix | 0.57 | 0.57 (baseline) | – |
-| c32 | `TP=64, DCP=8`, `bf16` KV, overcommit fix | 0.46 | 0.46 (baseline) | – |
+---
 
-## GLM-5.3-Flash AgentX Baseline Curve
+## Amazon Ergo on Trainium2 (`AgentX` P90)
 
-8 Trainium2 chips (half `trn2.48xlarge`, `TP=32` at `LNC=2`, [`covex-trnrt`](https://github.com/HolboxAI/covex-trnrt/tree/a7df0227) fork of [RunAnywhere `trnrt`](https://github.com/RunanywhereAI/trnrt)), 1 hour per point ([results](benchmarks/results/2026-11-30-glm-5.3-flash-agentx-c32.md)):
+Measured on one `trn2.48xlarge` instance (16 Trainium2 chips, `TP=64, DCP=8`, BF16 KV cache, 512K context) serving [Amazon Ergo](contrib/models/ergo/README.md) (1.1T-parameter MoE) for one hour per concurrency level. Concurrency indicates simultaneous active users (`C8` means eight concurrent users). Source run: [C1–C16](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) and [C24–C32](benchmarks/results/2026-12-06-ergo-agentx-c24-c32.md) ([scoring script](benchmarks/agentx/score.py)).
 
-| Concurrency | Baseline build | Baseline (`P90 tok/s/u`) | COVEX `main` (`P90 tok/s/u`) | Gain |
-|---|---|---:|---:|---|
-| c1 | `latency-golden` *(synthetic AL=2.519)* | 66.3 | 66.3 (baseline) | – |
-| c4 | `latency-golden` *(synthetic AL=2.519)* | 51.3 | 51.3 (baseline) | – |
-| c8 | `latency-golden` *(synthetic AL=2.519)* | 27.6 | 27.6 (baseline) | – |
-| c16 | `balanced` | 14.2 | 14.2 (baseline) | – |
-| c24 | `throughput` | 11.5 | 11.5 (baseline) | – |
-| c32 | `throughput` + `lpm` / `tlru` / `24G` / `strided=8192` | 10.80 | 10.83 | **+0.3% P90 (+7.8% tok/$)** |
+| Concurrency | C1 | C4 | C8 | C16 | C24 | C32 |
+|---|---:|---:|---:|---:|---:|---:|
+| **AgentX P90 (`tok/s/user`)** | **14.0** | **11.5** | **4.34** | **0.97** | **0.57** | **0.46** |
 
-## Other Models (`vllm-neuron`)
+![Amazon Ergo AgentX P90 interactivity curve from C1 to C32 on one trn2.48xlarge](docs/assets/ergo-agentx-curve.svg)
 
-| Model | Stock `vllm-neuron` | COVEX Neuron | Gain |
-|---|---|---|---|
-| Llama-3.1-8B-Instruct | – | – | – |
-| gpt-oss-20b | – | – | – |
-| Qwen3-32B | – | – | – |
-| Qwen3-VL-32B-Instruct | – | – | – |
-| Qwen3-Embedding-8B | – | – | – |
-| Qwen3-ASR-1.7B (`trn2.48xlarge`, 2 chips, c8) | 565.9 ms P90 (`136.50 audio-s/s`) | 403.4 ms P90 (`184.08 audio-s/s`) | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
+## Trainium Software Stack
+
+`covex-neuron` focuses today on production online and agentic inference—combining vLLM serving, hybrid sliding-window and global KV-cache parallelism, custom NKI kernels, and reproducible `C1–C32` P90 gates on AWS Trainium2, while expanding across additional workloads and deployment layers of the Trainium stack.
+
+![Trainium software stack highlighting where covex-neuron fits today for production inference](docs/assets/trainium-stack.svg)
 
 ---
 
@@ -48,8 +33,8 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 ## Installation
 
 ```bash
-git clone -b release-0.29.0.1.2.0 https://github.com/vllm-project/vllm-neuron.git
-cd vllm-neuron
+git clone https://github.com/Covex-Code/covex-neuron.git
+cd covex-neuron
 pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .
 ```
 
