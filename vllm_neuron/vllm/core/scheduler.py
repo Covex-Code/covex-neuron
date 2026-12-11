@@ -72,6 +72,16 @@ def _kv_capacity_guidance() -> str:
     )
 
 
+def _scheduler_option(neuron_config, key: str, default):
+    """Return the scheduler option `key`: VLLM_NEURON_<KEY> when set and not
+    empty, else neuron_config[key], else `default`. The environment variable
+    leaves vLLM's config hash, and so the precompile cache, unchanged."""
+    value = getattr(envs, "VLLM_NEURON_" + key.upper())
+    if value is not None and str(value).strip() != "":
+        return value
+    return neuron_config.get(key, default)
+
+
 class SchedulerState(Enum):
     """Scheduler state for Neuron platform.
 
@@ -425,7 +435,7 @@ class NeuronScheduler(Scheduler):
         # prefill work is the same; it finishes later. 0 (default) keeps the
         # old behaviour.
         self.prefill_chunks_per_decode_step = int(
-            neuron_config.get("prefill_chunks_per_decode_step", 0)
+            _scheduler_option(neuron_config, "prefill_chunks_per_decode_step", 0)
         )
         if self.prefill_chunks_per_decode_step < 0:
             raise ValueError(
@@ -437,7 +447,7 @@ class NeuronScheduler(Scheduler):
         # (N x chunk + M x decode step) / M, so M > 1 lowers it at the cost of a
         # slower prefill. 1 (default) is one decode step per turn.
         self.decode_steps_per_prefill = int(
-            neuron_config.get("decode_steps_per_prefill", 1)
+            _scheduler_option(neuron_config, "decode_steps_per_prefill", 1)
         )
         if self.decode_steps_per_prefill < 1:
             raise ValueError(
@@ -454,7 +464,7 @@ class NeuronScheduler(Scheduler):
         # the target. decode_steps_per_prefill is the floor, 16 the cap; until
         # both step kinds have been measured the floor is used.
         self.decode_target_s = (
-            float(neuron_config.get("decode_target_ms", 0.0)) / 1e3
+            float(_scheduler_option(neuron_config, "decode_target_ms", 0.0)) / 1e3
         )
         if self.decode_target_s < 0:
             raise ValueError(

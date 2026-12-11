@@ -647,3 +647,46 @@ def test_target_with_async_scheduler(model_dir):
 def test_negative_target_rejected(model_dir):
     with pytest.raises(ValueError):
         make_scheduler(model_dir, interleave=1, target_ms=-1)
+
+
+ENV_KEYS = (
+    "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP",
+    "VLLM_NEURON_DECODE_STEPS_PER_PREFILL",
+    "VLLM_NEURON_DECODE_TARGET_MS",
+)
+
+
+def test_env_sets_options_without_neuron_config(model_dir, monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP", "1")
+    monkeypatch.setenv("VLLM_NEURON_DECODE_STEPS_PER_PREFILL", "2")
+    monkeypatch.setenv("VLLM_NEURON_DECODE_TARGET_MS", "200")
+    s = make_scheduler(model_dir)
+    assert s.prefill_chunks_per_decode_step == 1
+    assert s.decode_steps_per_prefill == 2
+    assert s.decode_target_s == pytest.approx(0.2)
+    # Same behaviour as the neuron_config route.
+    monkeypatch.delenv("VLLM_NEURON_DECODE_TARGET_MS")
+    a, b = make_scheduler(model_dir), make_scheduler(model_dir, interleave=1, decodes=2)
+    setup_decodes_then_long_prefill(a)
+    setup_decodes_then_long_prefill(b)
+    assert long_prompt_pattern(a) == long_prompt_pattern(b)
+
+
+def test_env_overrides_neuron_config(model_dir, monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP", "0")
+    s = make_scheduler(model_dir, interleave=3)
+    assert s.prefill_chunks_per_decode_step == 0
+
+
+def test_empty_env_falls_back_to_neuron_config(model_dir, monkeypatch):
+    for k in ENV_KEYS:
+        monkeypatch.setenv(k, "")
+    s = make_scheduler(model_dir, interleave=2, decodes=3, target_ms=150)
+    assert (s.prefill_chunks_per_decode_step, s.decode_steps_per_prefill) == (2, 3)
+    assert s.decode_target_s == pytest.approx(0.15)
+
+
+def test_env_values_are_validated(model_dir, monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_DECODE_STEPS_PER_PREFILL", "0")
+    with pytest.raises(ValueError):
+        make_scheduler(model_dir)
