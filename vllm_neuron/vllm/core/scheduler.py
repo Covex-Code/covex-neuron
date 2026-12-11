@@ -467,6 +467,7 @@ class NeuronScheduler(Scheduler):
         # id(SchedulerOutput) -> (kind, time it was scheduled), until its output.
         self._pending_step_kinds: dict[int, tuple[str, float]] = {}
         self._last_output_time: float | None = None
+        self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
         if self.prefill_chunks_per_decode_step:
             logger.info(
@@ -573,6 +574,15 @@ class NeuronScheduler(Scheduler):
                 / max(0.25 * dec, self.decode_target_s - dec)
             )
             steps = max(steps, min(self.max_decode_steps_per_prefill, math.ceil(need)))
+            if steps != self._logged_decode_steps:
+                self._logged_decode_steps = steps
+                logger.info(
+                    "decode_target_ms: %d decode step(s) per turn (prefill step "
+                    "%.0f ms, decode step %.0f ms, measured averages)",
+                    steps,
+                    pre * 1e3,
+                    dec * 1e3,
+                )
         return steps
 
     def update_from_output(self, scheduler_output, model_runner_output):
