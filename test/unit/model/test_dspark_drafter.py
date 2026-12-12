@@ -13,6 +13,7 @@ ring that it fills step by step. Small random weights, one TP rank, FP32.
 import contextlib
 import types
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -482,7 +483,7 @@ def _spec_vs_plain(
     accept_lens, stats = [], SpecStepStats(K)
     rids = list(prompts)
     n = len(rids)
-    seqs ={r: list(prompts[r]) for r in rids}
+    seqs = {r: list(prompts[r]) for r in rids}
     # Prefill: the target sees each prompt and samples one token.
     rows = {r: list(enumerate(seqs[r])) for r in rids}  # (position, token) fed next
     raw = {r: [target_next(seqs[r])] for r in rids}
@@ -647,42 +648,52 @@ def test_spec_step_stats_counts_unspeculated_rows_and_the_histogram(caplog):
     assert "accept_hist(0..3)=[1, 0, 0, 1]" in caplog.text
 
 
-def test_spec_stats_are_off_by_default_and_gated_in_the_runner(monkeypatch):
-    import inspect
+def _stats_runner(NeuronModelRunner, computed, prompts):
+    """A stand-in runner for _note_spec_stats: rows a, b, c, d in batch order, with the
+    runner's own _is_decode_row and sampler-output parser bound to it."""
+    ids = ["a", "b", "c", "d"]
+    runner = types.SimpleNamespace(
+        drafter=types.SimpleNamespace(num_speculative_tokens=3),
+        input_batch=types.SimpleNamespace(
+            req_ids=ids,
+            req_id_to_index={r: i for i, r in enumerate(ids)},
+            num_computed_tokens_cpu=np.array(computed),
+            vocab_size=96,
+        ),
+        requests={r: types.SimpleNamespace(num_prompt_tokens=p) for r, p in zip(ids, prompts)},
+    )
+    for name in ("_parse_rejection_sampling_output", "_is_decode_row"):
+        setattr(runner, name, getattr(NeuronModelRunner, name).__get__(runner))
+    return runner
 
+
+def test_spec_stats_are_off_by_default_and_record_nothing(monkeypatch):
     from vllm_neuron import envs
     from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
 
     monkeypatch.delenv("VLLM_NEURON_SPEC_STATS_EVERY", raising=False)
     assert envs.VLLM_NEURON_SPEC_STATS_EVERY == 0
+    runner = _stats_runner(NeuronModelRunner, [10, 20, 0, 30], [10, 10, 10, 10])
+    sched = types.SimpleNamespace(
+        num_scheduled_tokens={"a": 4, "b": 4}, scheduled_spec_decode_tokens={"a": [1, 2, 3]}
+    )
+    NeuronModelRunner._note_spec_stats(runner, sched, None, torch.zeros(4, 4, dtype=torch.long))
+    assert not hasattr(runner, "_spec_stats")  # the hook returned before recording anything
     monkeypatch.setenv("VLLM_NEURON_SPEC_STATS_EVERY", "50")
     assert envs.VLLM_NEURON_SPEC_STATS_EVERY == 50
-    src = inspect.getsource(NeuronModelRunner)
-    assert "if envs.VLLM_NEURON_SPEC_STATS_EVERY > 0:\n                self._note_spec_stats(" in src
 
 
 def test_runner_spec_stats_count_decode_rows_only(monkeypatch, caplog):
-    """The runner hook: a prefill row is not a decode row; a decode row scheduled
-    without drafts counts as not speculated; accept lengths come from the sampler
-    output of the rows in batch order."""
+    """The runner hook: a prefill row (including the last prefill chunk) is not a decode
+    row; a decode row scheduled without drafts counts as not speculated; accept lengths
+    come from the sampler output of the rows in batch order."""
     from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
 
     monkeypatch.setenv("VLLM_NEURON_SPEC_STATS_EVERY", "1")
-    req = lambda done, prompt: types.SimpleNamespace(  # noqa: E731
-        num_computed_tokens=done, num_prompt_tokens=prompt
-    )
-    runner = types.SimpleNamespace(
-        drafter=types.SimpleNamespace(num_speculative_tokens=3),
-        input_batch=types.SimpleNamespace(
-            req_id_to_index={"a": 0, "b": 1, "c": 2, "d": 3}, vocab_size=96
-        ),
-        requests={"a": req(10, 10), "b": req(20, 10), "c": req(0, 10), "d": req(30, 10)},
-    )
-    runner._parse_rejection_sampling_output = (
-        NeuronModelRunner._parse_rejection_sampling_output.__get__(runner)
-    )
+    # a, b, d: decode (prompt fully computed); c: last prefill chunk (5 of 10 done, 5 scheduled)
+    runner = _stats_runner(NeuronModelRunner, [10, 20, 5, 30], [10, 10, 10, 10])
     sched = types.SimpleNamespace(
-        num_scheduled_tokens={"d": 1, "a": 4, "b": 4, "c": 10},
+        num_scheduled_tokens={"d": 1, "a": 4, "b": 4, "c": 5},
         scheduled_spec_decode_tokens={"a": [1, 2, 3], "b": [4, 5, 6]},
     )
     raw = torch.tensor(
