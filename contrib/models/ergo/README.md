@@ -21,6 +21,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
+| Speculative decoding (optional) | DSpark drafter [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) in BF16; see [Speculative decoding with DSpark](#speculative-decoding-with-dspark-not-yet-run-on-trainium). CPU-tested only |
 
 ## Usage
 
@@ -88,12 +89,33 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
     "chat_template_kwargs": {"enable_thinking": false}}'
 ```
 
+### Speculative decoding with DSpark (not yet run on Trainium)
+
+The code is in place and passes the CPU tests, but it has not been served on a `trn2.48xlarge` yet: there are no
+accuracy or speed results for it. To try it, add the drafter to the serve command above:
+
+```bash
+    --speculative-config '{"method": "dspark", "model": "/path/to/Ergo-dspark"}'
+```
+
+- The drafter is a 5-layer model that reads Ergo's hidden states entering layers 2, 17, 32, 47 and 62 and proposes a block of
+  drafts in one pass; Ergo then checks all of them in one decode step. The drafter borrows Ergo's embedding and LM head.
+- **Drafts per step:** the checkpoint's `block_size` (8), lowered so that `max-num-seqs × (drafts + 1) ≤ 256`, the most
+  tokens the on-device rejection sampler takes in one step. With `--max-num-seqs 32` that is 7; at 28 or fewer it is 8.
+  A smaller `num_speculative_tokens` in `--speculative-config` is also accepted.
+- **Async scheduling is turned off** for DSpark with DCP (the server logs a warning).
+- **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint was trained with 32768).
+  The drafter keeps its own KV in device memory, `window + 8` positions per sequence slot, outside vLLM's KV cache.
+- **Prefix caching:** a prompt prefix served from the cache has no Ergo hidden states, so the drafter sees no context there.
+  The output is still exactly greedy; only fewer drafts are accepted until new tokens fill the window.
+
 ### Settings
 
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+| `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; only with `--speculative-config` method `dspark` |
 
 ## Compatibility Matrix
 
@@ -154,6 +176,13 @@ CPU tests (no Neuron devices, no weights), from the repository root:
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ergo/test/unit -v
+```
+
+The DSpark drafter's CPU tests (a plain-torch reference of vLLM's DSpark math, and speculative greedy decoding equal to plain
+greedy decoding on a small model) are with the drafter, outside this folder:
+
+```bash
+VLLM_NEURON_CPU_MODE=1 pytest test/unit/model/test_dspark_drafter.py -v
 ```
 
 The integration test serves the real checkpoint with the configuration above on a `trn2.48xlarge` and checks answers, a passkey

@@ -112,6 +112,25 @@ Key source files:
 | `vllm_neuron/nn/rejection_sampler.py` | On-device greedy rejection sampler (shared with EAGLE3) |
 | `vllm_neuron/vllm/worker/neuron_model_runner.py` | Integration: orchestrates target verification, rejection, and draft proposal; aliases target weights; supplies and remaps async correction inputs |
 | `vllm_neuron/model/registry.py` | Model registry (maps `"DFlashDraftModel"` to `DFlashQwen3ForCausalLM`) |
+| `vllm_neuron/vllm/spec_decode/dspark.py`, `vllm_neuron/model/qwen3/dspark_model.py` | The DSpark variant (method `"dspark"`); see [DSpark](#dspark-a-dflash-variant) |
+
+### DSpark, a DFlash variant
+
+Method `"dspark"` (vLLM's `Qwen3DSparkModel`, e.g. `Amazon-FMR/Ergo-dspark` for the contrib Ergo model) runs through the same
+runner path: `DSparkProposer` subclasses `DFlashProposer`, and the runner treats it as DFlash for auxiliary states, rejection
+and async correction. The drafter differs in three ways:
+
+- **Query block.** `[anchor, mask × (K − 1)]` at positions `s … s + K − 1`, where the anchor is the last accepted token at
+  position `s`; every query predicts its next token. Attention inside the block is causal, so any `K ≤ block_size` is exact.
+  The platform lowers `K` until `max_num_seqs × (K + 1) ≤ 256`.
+- **Markov head.** Draft `i` is the argmax of `lm_head(h_i) + markov_w2(markov_w1[previous token])`, taken in order from the
+  anchor.
+- **Draft KV in a per-request ring.** The drafter attends over a sliding window (`VLLM_NEURON_DSPARK_WINDOW`, capped by the
+  checkpoint's `sliding_window`), so it keeps its KV in its own buffers of `window + block_size` positions per request slot,
+  not in vLLM's paged KV cache (`get_kv_spec()` returns no layers). `DSparkProposer` assigns one slot per running request,
+  clears it for a new owner and frees it when the request finishes; padding rows write to a scratch slot. Each step writes
+  the accepted tokens' context K/V and then the block's own K/V, so rows of rejected drafts are overwritten before anyone
+  reads them.
 
 ## Implementation Details
 
