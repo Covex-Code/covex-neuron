@@ -141,7 +141,10 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   The output is still exactly greedy; only fewer drafts are accepted until new tokens fill the window.
 - **Known cost at long context:** a verify step runs each request's `K + 1` tokens as one-token rows of the DCP decode
   kernel, so the 16 global layers read each request's KV `K + 1` times and the DCP mask is `K + 1` times larger than in a
-  plain decode step. At long contexts this can cancel the gain from accepted drafts. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
+  plain decode step. At long contexts this can cancel the gain from accepted drafts. The DCP decode kernel (nkilib
+  `attention_block_tkg`, Neuron SDK 2.34) takes at most 64 such rows per call (one batch tile per core; its DCP
+  softmax-statistics export does not cover batch tiling), so a verify step of 32 sequences x 8 tokens runs 4 calls
+  per global layer. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
   speculation off for a batch once its longest sequence reaches that length (it then decodes one token per step, as near
   `--max-model-len`), to compare both on the same server.
 

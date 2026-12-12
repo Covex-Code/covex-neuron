@@ -267,6 +267,34 @@ def test_sliding_layer_verify_block_equals_token_by_token_decode(
     assert torch.equal(block.v_cache[1:], ref.v_cache[1:])
 
 
+@pytest.mark.parametrize("limit", [4, 6])
+def test_verify_rows_in_kernel_sized_chunks_equal_token_by_token_decode(per_thread_groups, monkeypatch, limit):
+    """On device one DCP kernel call takes the row counts of dcp_row_chunks (at most 64 for Ergo); a verify step with
+    more rows runs in chunks. Here the limit is 4 or 6 rows, so 4 requests x 8 tokens run as 8 or 6 calls (the last
+    one shorter), and the result must still equal token-by-token decode."""
+    monkeypatch.setattr(
+        ergo_model, "dcp_row_chunks",
+        lambda rows, q_heads, s_prior: [limit] * (rows // limit) + ([rows % limit] if rows % limit else []),
+    )
+    calls = []
+    real = ergo_model.NF.attention_decode
+
+    def spy(*a, **kw):
+        calls.append(kw["X"].shape[0])
+        assert kw["attention_mask"] is None or kw["attention_mask"].shape[1] == kw["X"].shape[0]
+        assert kw["active_blocks_table"].shape[0] == kw["X"].shape[0] == kw["cos"].shape[1]
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy)
+    results = _run_ranks(_case([45, 77, 3, 90], 8))
+    assert max(calls) <= limit
+    chunks = [min(limit, 32 - i) for i in range(0, 32, limit)]
+    assert calls.count(chunks[-1]) >= W  # the short last chunk ran on every rank
+    for ref_out, rows_out, ref, rows in results:
+        torch.testing.assert_close(rows_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+        assert torch.equal(rows.k_cache[1:], ref.k_cache[1:])
+
+
 def test_rows_read_earlier_block_tokens(per_thread_groups):
     """Changing token 0 of a block changes the output of its later rows: they attend to it."""
     priors, S = [40], 4
