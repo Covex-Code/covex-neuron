@@ -948,10 +948,19 @@ class ErgoForCausalLM(nn.Module):
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            kv_cache_dtype_for_layer,
+        )
 
-        if get_current_vllm_config().cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
-            return
+        cache_config = get_current_vllm_config().cache_config
         for layer in self.model.layers:
+            attn = layer.self_attn
+            # Only layers whose KV cache is quantized (the same rule as the runner's
+            # specs). A BF16 layer (--kv-cache-dtype-skip-layers) keeps no scales,
+            # so its read never divides by a scale its write did not apply.
+            dtype = kv_cache_dtype_for_layer(cache_config, attn.layer_idx, attn.sliding_window)
+            if dtype not in QUANTIZED_KV_CACHE_DTYPES:
+                continue
             # The checkpoint has no KV scales; a calibrated loader would pass them here.
-            layer.self_attn.set_kv_cache_scales(1.0, 1.0, device)
+            attn.set_kv_cache_scales(1.0, 1.0, device)
