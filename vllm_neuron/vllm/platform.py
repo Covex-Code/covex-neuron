@@ -719,6 +719,7 @@ class NeuronPlatform(Platform):
         cls._maybe_enable_moe_for_component_dp(vllm_config)
 
         cls._validate_dcp_config(vllm_config)
+        cls._validate_kv_cache_dtype_skip_layers(vllm_config)
         cls._auto_set_neuron_connector_module_path(vllm_config)
         cls._auto_set_neuron_ec_connector_module_path(vllm_config)
         cls._validate_quantization_config(vllm_config)
@@ -996,6 +997,57 @@ class NeuronPlatform(Platform):
                 f"Component DP ({active}) requires --data-parallel-size >= 2. "
                 f"Component DP shards modules across DP replicas and needs "
                 f"multiple DP ranks to function."
+            )
+
+    @classmethod
+    def _validate_kv_cache_dtype_skip_layers(cls, vllm_config) -> None:
+        """Validate --kv-cache-dtype-skip-layers for the Neuron runner.
+
+        The runner gives a skipped layer the model dtype and a smaller block
+        size, so all layers keep one page size (see
+        ``NeuronModelRunner._skip_layers_kv_geometry``). The block size and the
+        DCP interleave stay as they are here.
+
+        - Entries must be "sliding_window" or layer indices.
+        - Without an FP8 KV cache the flag changes nothing: log and return.
+        - DCP > 1 with the "uni" executor is refused. The engine core then sets
+          ``cache_config.block_size`` to the smallest group block size (16),
+          and ``validate_block_size`` fails if the engine shares the worker's
+          config, where the DCP interleave is the worker block size (32).
+
+        Raises:
+            ValueError: For an entry that is neither "sliding_window" nor an
+                integer, or for DCP > 1 with the "uni" executor.
+        """
+        cache_config = vllm_config.cache_config
+        skip = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+        if not skip:
+            return
+        bad = [s for s in skip if s != "sliding_window" and not str(s).isdigit()]
+        if bad:
+            raise ValueError(
+                f"--kv-cache-dtype-skip-layers accepts 'sliding_window' and layer "
+                f"indices on Neuron, got {bad}."
+            )
+        if not str(cache_config.cache_dtype).startswith("fp8"):
+            logger.info(
+                "--kv-cache-dtype-skip-layers %s has no effect with "
+                "--kv-cache-dtype %s: every layer already uses the model dtype.",
+                skip,
+                cache_config.cache_dtype,
+            )
+            return
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config.decode_context_parallel_size > 1
+            and parallel_config.distributed_executor_backend == "uni"
+        ):
+            raise ValueError(
+                "--kv-cache-dtype-skip-layers with --decode-context-parallel-size "
+                f"{parallel_config.decode_context_parallel_size} needs the 'mp' "
+                "executor: with 'uni' the engine and the worker share one config, "
+                "and the engine's smaller block size fails the DCP interleave "
+                "check. Use --distributed-executor-backend mp."
             )
 
     @classmethod
