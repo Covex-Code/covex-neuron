@@ -310,74 +310,135 @@ def test_set_kv_cache_scales_keeps_every_form_consistent(k_scale, v_scale):
 # -- --kv-cache-dtype-skip-layers sliding_window: BF16 sliding layers at block 16 ------------------
 
 
-def _causal_reference(q, k, v, prior, scaling):
-    """softmax(q k^T) v over the first prior + i + 1 tokens for query i; [Nh, D, S_q] like tp_out=True."""
+def _window_reference(q, k, v, prior, scaling, window):
+    """softmax(q k^T) v for query i at position prior + i over keys in (pos - window, pos].
+
+    q [Nh, S_q, D], k/v [prior + S_q, D]; returns [Nh, D, S_q] like tp_out=True.
+    """
     s_q = q.shape[1]
     scores = torch.einsum("hqd,kd->hqk", q.float(), k.float()) * scaling
     q_pos = prior + torch.arange(s_q).view(s_q, 1)
     k_pos = torch.arange(k.shape[0]).view(1, -1)
-    scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+    scores = scores.masked_fill((k_pos > q_pos) | (k_pos <= q_pos - window), float("-inf"))
     out = torch.einsum("hqk,kd->hqd", scores.softmax(-1), v.float())
     return out.transpose(1, 2)
 
 
 @pytest.mark.parametrize("block", [16, 32])
 def test_sliding_bf16_prefill_at_block_16_and_32(block):
-    """segmented_attention on a BF16 cache (a sliding layer under the skip flag) at both block sizes."""
+    """segmented_attention on a BF16 cache (a sliding layer under the skip flag) vs a windowed reference.
+
+    640 prior tokens and 64 new ones against window 512, so the window binds for every query,
+    over 3 KV segments of 256 tokens.
+    """
     torch.manual_seed(5)
-    prior, s_q, n_heads = 64, 64, 2
+    prior, s_q, n_heads, window = 640, 64, 2, 512
     tokens = prior + s_q
     k = torch.randn(tokens, D, dtype=torch.bfloat16)
     v = torch.randn(tokens, D, dtype=torch.bfloat16)
     q = torch.randn(n_heads, s_q, D, dtype=torch.bfloat16)
-    block_ids = [2, 4, 6, 9, 11, 13, 15, 17][: tokens // block]
-    attn = _attn(packed=False, fp8=False, block=block, num_blocks=20)
+    n_blocks = tokens // block
+    block_ids = [1 + 2 * j for j in range(n_blocks)]  # not contiguous
+    attn = _attn(packed=False, fp8=False, block=block, num_blocks=2 * n_blocks + 2)
     _fill(attn, k, v, block_ids, block=block)
     scaling = 1.0 / math.sqrt(D)
     got = NF.segmented_attention(
         q, k_cache=attn.k_cache, v_cache=attn.v_cache,
         block_tables=torch.tensor([block_ids], dtype=torch.int32),
         prior_tokens=torch.full((n_heads, 1), prior, dtype=torch.int32), block_size=block,
-        kv_segment_size=2048, scale=scaling, sliding_window=512, tp_q=True, tp_out=True,
+        kv_segment_size=256, scale=scaling, sliding_window=window, tp_q=True, tp_out=True,
         fp8_packed=False,
     )
-    want = _causal_reference(q, k, v, prior, scaling)
+    want = _window_reference(q, k, v, prior, scaling, window)
     assert _rel_err(got, want) < 2e-2
+    # The window binds: full causal attention is far from the windowed result.
+    full = _window_reference(q, k, v, prior, scaling, tokens + 1)
+    assert _rel_err(full, want) > 0.1
 
 
-def test_sliding_bf16_decode_same_at_block_16_and_32():
-    """attention_decode on the same BF16 tokens paged at block 16 and at block 32 (128-slot tables)."""
+def _rms(x, eps=1e-6):
+    x = x.float()
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+@pytest.mark.parametrize("block", [16, 32])
+def test_sliding_bf16_decode_on_the_trimmed_table(block):
+    """attention_decode on a BF16 sliding cache, the way forward_decode calls it, vs a torch reference.
+
+    The table is trimmed to the runner's sliding width (_compute_swa_num_blocks: 48 blocks at 16,
+    24 at 32, both 768 tokens); positions are shifted by swa_kv_pos_offset like forward_decode.
+    One sequence is shorter than the window, one is past it (1000 prior tokens).
+    """
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
     torch.manual_seed(6)
-    H, B = 256, 2
-    priors = [45, 70]
-    data = [(torch.randn(n, D, dtype=torch.bfloat16), torch.randn(n, D, dtype=torch.bfloat16)) for n in priors]
+    H, window = 256, 512
+    priors = [45, 1000]
+    B = len(priors)
+    data = [
+        (torch.randn(n, D, dtype=torch.bfloat16), torch.randn(n, D, dtype=torch.bfloat16))
+        for n in priors
+    ]
     X = torch.randn(B, 1, H, dtype=torch.bfloat16)
     W_qkv = (torch.randn(H, 3 * D) / math.sqrt(H)).to(torch.bfloat16)
     W_o = (torch.randn(D, H) / math.sqrt(D)).to(torch.bfloat16)
     ones = torch.ones(1, D, dtype=torch.bfloat16)
-    pos = torch.tensor(priors, dtype=torch.float32).view(B, 1)
+    scaling = 1.0 / math.sqrt(D)
 
-    def run(block):
-        per_seq = 128 // block
-        tables = [[1 + r * per_seq + j for j in range(per_seq)] for r in range(B)]
-        attn = _attn(packed=False, fp8=False, block=block, num_blocks=1 + B * per_seq)
-        for (k, v), ids in zip(data, tables):
-            _fill(attn, k, v, ids, block=block)
+    runner = types.SimpleNamespace(max_model_len=4096)
+    width = NeuronModelRunner._compute_swa_num_blocks(runner, window, block, B)
+    assert width * block == 768
+
+    # Full per-sequence tables, then the runner's trim (_compute_swa_decode_tensors):
+    # start block and position offset.
+    tables, next_id = [], 1
+    for n in priors:
+        n_blocks = n // block + width
+        tables.append(list(range(next_id, next_id + n_blocks)))
+        next_id += n_blocks
+    starts = [max(n // block - width + 1, 0) for n in priors]
+    trimmed = [t[s : s + width] for t, s in zip(tables, starts)]
+    offsets = torch.tensor([s * block for s in starts], dtype=torch.float32).view(B, 1)
+    assert starts[0] == 0 and starts[1] > 0  # the long sequence is trimmed
+
+    def run(zero_cache=False):
+        attn = _attn(packed=False, fp8=False, block=block, num_blocks=next_id)
+        if not zero_cache:
+            for (k, v), ids in zip(data, tables):
+                _fill(attn, k, v, ids, block=block)
+        pos = torch.tensor(priors, dtype=torch.float32).view(B, 1) - offsets
         out, _, _ = NF.attention_decode(
             X=X, X_hidden_dim_actual=H, rmsnorm_X_enabled=False, W_qkv=W_qkv, bias_qkv=None,
             rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=1e-6,
             rmsnorm_QK_pre_rope_W_Q=ones, rmsnorm_QK_pre_rope_W_K=ones,
             rmsnorm_QK_post_rope_enabled=False, cos=None, sin=None, rope_contiguous_layout=True,
-            K_cache_transposed=False, active_blocks_table=torch.tensor(tables, dtype=torch.int32),
+            K_cache_transposed=False, active_blocks_table=torch.tensor(trimmed, dtype=torch.int32),
             K_cache=attn.k_cache.squeeze(1), V_cache=attn.v_cache.squeeze(1), pos_ids=pos,
-            softmax_scale=1.0 / math.sqrt(D), update_cache=False, W_out=W_o, bias_out=None,
+            swa_start_pos_ids=torch.clamp(pos - window + 1, min=0),
+            softmax_scale=scaling, update_cache=False, W_out=W_o, bias_out=None,
             transposed_out=False, out_in_sb=False, k_scale=None, v_scale=None, fp8_packed=False,
         )
-        return out
+        return out.reshape(B, H)
 
-    b16, b32 = run(16), run(32)
-    assert torch.isfinite(b16.float()).all()
-    assert _rel_err(b16, b32) < 1e-2
+    # Reference: Q, K, V of the new token from W_qkv ([Q | K | V] columns), RMSNorm on Q and K,
+    # softmax over the window (the last window - 1 cached tokens plus the new token), then W_out.
+    qkv = X.view(B, H).float() @ W_qkv.float()
+    q_new, k_new, v_new = _rms(qkv[:, :D]), _rms(qkv[:, D : 2 * D]), qkv[:, 2 * D :]
+    want = []
+    for b, (k, v) in enumerate(data):
+        n = priors[b]
+        lo = max(n - window + 1, 0)
+        keys = torch.cat([k[lo:n].float(), k_new[b : b + 1]])
+        vals = torch.cat([v[lo:n].float(), v_new[b : b + 1]])
+        p = ((keys @ q_new[b]) * scaling).softmax(-1)
+        want.append((p @ vals) @ W_o.float())
+    want = torch.stack(want)
+
+    got = run()
+    assert torch.isfinite(got.float()).all()
+    assert _rel_err(got, want) < 2e-2
+    # Negative control: the output depends on the cached tokens.
+    assert _rel_err(run(zero_cache=True), want) > 0.1
 
 
 def _scale_model(n_layers=8, every=4):
@@ -432,7 +493,12 @@ def test_kv_scales_only_on_fp8_layers(monkeypatch, cache_dtype, skip, scaled):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_dcp_decode_ownership_with_interleave_32(monkeypatch, rank):
-    """Global FP8 layers keep block 32 = DCP interleave 32: _dcp_decode_mask's per-rank token counts and owner."""
+    """Characterization of the existing _dcp_decode_mask at block 32 = DCP interleave 32.
+
+    This diff does not change the mask. That the global layers keep block 32 (= --block-size, the
+    interleave) under the skip flag is asserted by the runner tests in
+    test/unit/vllm/test_kv_cache_dtype_skip_layers.py.
+    """
     W, block = 2, BLOCK
     priors = [0, 31, 32, 63, 64, 100, 200]
     captured = {}
