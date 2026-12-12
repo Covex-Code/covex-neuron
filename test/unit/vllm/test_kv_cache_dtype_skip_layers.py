@@ -296,27 +296,87 @@ def test_mixed_dtype_views_of_one_buffer(monkeypatch):
     gk, gv = caches[G_NAME]
     sk, sv = caches[S_NAME]
     nb = NUM_BLOCKS
-    # The FP8 global layer is bound as a BF16 carrier of the same bytes (AOTAutograd
-    # refuses mutated aliased inputs of different dtypes): one graph-input dtype per
-    # buffer. The model reinterprets it (runner.model._kv_cache_views).
-    assert (gk.shape, gk.dtype) == ((nb, 1, 16, D), BF16)
-    assert (gv.shape, gv.dtype) == ((nb, 1, 16, D), BF16)
+    # The FP8 global layer is bound as uint8 (1 byte, like FP8) over a second storage
+    # object of the same bytes: AOTAutograd refuses mutated inputs that share a storage
+    # object and bytes across dtypes, so each storage object has one dtype. The model
+    # bitcasts uint8 -> FP8 (same width) in the graph (runner.model._kv_cache_views).
+    assert (gk.shape, gk.dtype) == ((nb, 1, 16, D, 2), torch.uint8)  # packed K
+    assert (gv.shape, gv.dtype) == ((nb, 1, BLOCK, D), torch.uint8)
     assert (sk.shape, sk.dtype) == ((nb, 1, 16, D), BF16)
     assert (sv.shape, sv.dtype) == ((nb, 1, 16, D), BF16)
     assert gk.untyped_storage().data_ptr() == sk.untyped_storage().data_ptr()
+    assert gk.untyped_storage()._cdata != sk.untyped_storage()._cdata
+    assert gk.untyped_storage()._cdata == gv.untyped_storage()._cdata
     assert runner.model._kv_cache_views == {G_NAME: (FP8, True)}
     assert S_NAME not in runner.model._kv_cache_views
-    gk8 = gk.view(FP8).view(nb, 1, 16, D, 2)  # packed K, as ErgoAttention.k_cache gives it
-    gv8 = gv.view(FP8).view(nb, 1, BLOCK, D)
 
     # Block 2 of the global group. vLLM gives a block id to one group at a time, so the
     # other group's block 2 shares these bytes; every other block must stay untouched.
-    gk8[2].view(torch.uint8).fill_(0x38)  # 1.0 in e4m3fn
-    gv8[2].view(torch.uint8).fill_(0x38)
+    gk[2].fill_(0x38)  # 1.0 in e4m3fn
+    gv[2].fill_(0x38)
     for j in range(nb):
         if j != 2:
             assert not sk[j].any() and not sv[j].any()
     assert sk[2].any() and sv[2].any()
+    # ... and a BF16 write to the sliding layer is seen by the FP8 layer's bytes.
+    sk[3].fill_(1.0)
+    assert gk[3].any()
+
+
+def test_bf16_carrier_is_kept_behind_an_env_var(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_FP8_KV_CARRIER", "bf16")
+    runner = init_runner(monkeypatch)
+    caches = runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+    gk, gv = caches[G_NAME]
+    sk, _ = caches[S_NAME]
+    assert (gk.shape, gk.dtype) == ((NUM_BLOCKS, 1, 16, D), BF16)
+    assert gk.untyped_storage()._cdata == sk.untyped_storage()._cdata
+    assert runner.model._kv_cache_views == {G_NAME: (FP8, True)}
+
+
+def test_unknown_carrier_is_refused(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_FP8_KV_CARRIER", "int4")
+    runner = init_runner(monkeypatch)
+    with pytest.raises(ValueError, match="VLLM_NEURON_FP8_KV_CARRIER"):
+        runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+
+
+def test_uint8_carrier_refuses_a_backend_that_cannot_alias_the_storage(monkeypatch):
+    runner = init_runner(monkeypatch)
+    # DLPack handing back the same storage object: the AOT error would come back.
+    monkeypatch.setattr(torch, "from_dlpack", lambda raw: raw)
+    with pytest.raises(RuntimeError, match="own storage object"):
+        runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+
+    def no_dlpack(raw):
+        raise BufferError("no dlpack for this device")
+
+    monkeypatch.setattr(torch, "from_dlpack", no_dlpack)
+    with pytest.raises(RuntimeError, match="DLPack export failed"):
+        runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+
+
+def test_aot_accepts_the_runner_layout(monkeypatch):
+    """The inputs the runner binds are legal under aot_eager (the FP8 and BF16 views on one
+    storage object are not: the device error, test_kv_carrier.py). Only the FP8 pair is
+    mutated here: aot_eager writes whole tensors back, which cannot model two mutated
+    inputs over the same bytes (the Neuron post-AOT pass aliases each output to its
+    input and scatters in place; test_kv_carrier_u8.py emulates that)."""
+    runner = init_runner(monkeypatch)
+    caches = runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+    gk, gv = caches[G_NAME]
+    sk, sv = caches[S_NAME]
+    idx = torch.tensor([1, 4])
+
+    def step(gk, gv, sk, sv, idx):
+        gk.index_put_((idx,), torch.full((2, 1, 16, D, 2), 7, dtype=torch.uint8))
+        gv.index_put_((idx,), torch.full((2, 1, BLOCK, D), 9, dtype=torch.uint8))
+        return sk.float().sum() + sv.float().sum()
+
+    torch._dynamo.reset()
+    torch.compile(step, backend="aot_eager", fullgraph=True)(gk, gv, sk, sv, idx)
+    assert gk[1].eq(7).all() and gv[4].eq(9).all()
+    assert sk[1].any() and sv[4].any()  # the same bytes seen through the BF16 inputs
 
 
 def test_padded_page_is_refused(monkeypatch):
