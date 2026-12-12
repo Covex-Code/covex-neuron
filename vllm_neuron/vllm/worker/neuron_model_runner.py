@@ -32,11 +32,15 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.sampling_params import SamplingType
 from vllm.tasks import SupportedTask
 from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
+from vllm_neuron.utils.dtype_utils import (
+    kv_cache_dtype_for_layer,
+    kv_cache_dtype_str_to_dtype,
+)
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.lnc import get_explicit_compiler_lnc_arg
 from vllm.v1.kv_cache_interface import (
@@ -11218,6 +11222,119 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return self._kv_cache_full_tensors
         return kv_caches
 
+    def _skip_layers_kv_geometry(self, layers) -> dict[str, tuple[torch.dtype, int]]:
+        """Per-layer KV dtype and block size under --kv-cache-dtype-skip-layers.
+
+        A skipped layer keeps the model dtype (``kv_cache_dtype_for_layer``), so
+        it stores more bytes per token than a quantized layer. Its block size is
+        cut by the same factor, so every layer has the same page size and vLLM's
+        page unification changes nothing (no larger block, no padding). The
+        layers with the fewest bytes per token keep ``cache_config.block_size``.
+        Ergo: global FP8 layers 32 x 256 B and sliding BF16 layers 16 x 512 B,
+        both 8,192 B per page.
+
+        Args:
+            layers: The target model's ``LayerSpec`` list.
+
+        Returns:
+            Layer name -> (KV cache dtype, block size).
+
+        Raises:
+            ValueError: If a smaller block size is not a whole number, is below
+                16, does not divide P_MAX (128) or ``cache_config.block_size``,
+                or does not divide the layer's sliding window or a
+                kv_segment_size bucket.
+        """
+        cache_config = self.vllm_config.cache_config
+        block_size = cache_config.block_size
+        dtypes: dict[str, torch.dtype] = {}
+        bytes_per_token: dict[str, int] = {}
+        for layer in layers:
+            dtype = kv_cache_dtype_str_to_dtype(
+                kv_cache_dtype_for_layer(
+                    cache_config,
+                    extract_layer_index(layer.name),
+                    layer.sliding_window_size,
+                ),
+                self.vllm_config.model_config,
+            )
+            dtypes[layer.name] = dtype
+            # K and V per token, or K only for a key-only cache.
+            num_caches = 1 if layer.key_only else 2
+            bytes_per_token[layer.name] = (
+                num_caches * layer.num_kv_heads * layer.head_size * dtype.itemsize
+            )
+
+        page_bytes = block_size * min(bytes_per_token.values())
+        segment_buckets = self.neuron_config.kv_segment_size_buckets or []
+        geometry: dict[str, tuple[torch.dtype, int]] = {}
+        for layer in layers:
+            layer_bytes = bytes_per_token[layer.name]
+            layer_block_size = page_bytes // layer_bytes
+            if layer_block_size != block_size:
+                window = layer.sliding_window_size
+                problems = [
+                    (page_bytes % layer_bytes != 0, "it is not a whole number"),
+                    (layer_block_size < 16, "it is below 16"),
+                    (
+                        layer_block_size > 0 and 128 % layer_block_size != 0,
+                        "it does not divide P_MAX (128)",
+                    ),
+                    (
+                        layer_block_size > 0 and block_size % layer_block_size != 0,
+                        f"it does not divide --block-size {block_size}",
+                    ),
+                    (
+                        window is not None
+                        and layer_block_size > 0
+                        and window % layer_block_size != 0,
+                        f"it does not divide the sliding window {window}",
+                    ),
+                    (
+                        layer_block_size > 0
+                        and any(b % layer_block_size != 0 for b in segment_buckets),
+                        f"it does not divide every kv_segment_size bucket "
+                        f"{segment_buckets}",
+                    ),
+                ]
+                for failed, reason in problems:
+                    if failed:
+                        raise ValueError(
+                            f"--kv-cache-dtype-skip-layers "
+                            f"{cache_config.kv_cache_dtype_skip_layers}: layer "
+                            f"{layer.name} ({dtypes[layer.name]}, {layer_bytes} B "
+                            f"per token) needs block size {page_bytes} / "
+                            f"{layer_bytes} to match the {page_bytes} B page of "
+                            f"the other layers, and {reason}."
+                        )
+            geometry[layer.name] = (dtypes[layer.name], layer_block_size)
+        return geometry
+
+    def _check_and_log_skip_layers_kv_specs(
+        self, specs: dict[str, KVCacheSpec]
+    ) -> None:
+        """Require one page size over the target layers' specs, and log the layout.
+
+        Raises:
+            ValueError: If the specs have more than one page size (the V1 KV
+                views cannot read padded or mixed pages).
+        """
+        pages = {spec.page_size_bytes for spec in specs.values()}
+        if len(pages) != 1:
+            raise ValueError(
+                "--kv-cache-dtype-skip-layers: the KV cache specs have different "
+                f"page sizes {sorted(pages)}; the Neuron runner needs one page size."
+            )
+        counts: dict[tuple[str, int], int] = {}
+        for spec in specs.values():
+            key = (str(spec.dtype).removeprefix("torch."), spec.block_size)
+            counts[key] = counts.get(key, 0) + 1
+        logger.info(
+            "KV: %s, page %d B",
+            ", ".join(f"{n} layers {d} b{b}" for (d, b), n in counts.items()),
+            pages.pop(),
+        )
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Get KV cache specifications for all model layers.
@@ -11232,8 +11349,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         target_kv_spec = self.model.get_kv_spec()
+        # --kv-cache-dtype-skip-layers: per-layer dtype and block size. Without
+        # the flag every layer keeps the cache dtype and block size.
+        skip_layers = bool(self.vllm_config.cache_config.kv_cache_dtype_skip_layers)
+        layer_geometry = (
+            self._skip_layers_kv_geometry(target_kv_spec.layers)
+            if skip_layers
+            else {}
+        )
         for layer in target_kv_spec.layers:
             layer_name = layer.name
+            layer_dtype, layer_block_size = layer_geometry.get(
+                layer_name, (kv_cache_dtype, block_size)
+            )
             # Use SlidingWindowSpec for SWA layers so HMA can create separate
             # KV cache groups. When --no-disable-hybrid-kv-cache-manager is set,
             # this enables block clipping in the NiXL connector.
@@ -11242,32 +11370,48 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # for a K/V pair, and keeps caches of different widths (e.g. MLA
                 # 576 vs indexer 128) in separate groups. See KeyOnlyAttentionSpec.
                 spec = KeyOnlyAttentionSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
                     attention_chunk_size=layer.chunk_size,
                 )
             elif layer.sliding_window_size is None:
                 spec = FullAttentionSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
                     attention_chunk_size=layer.chunk_size,
                 )
             else:
                 spec = SlidingWindowSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
+                )
+            # The DCP interleave and ownership stride equal cache_config.block_size,
+            # so a sharded (full-attention) layer must keep that block size. On
+            # vLLM 0.29 DCP shards exactly the FullAttentionSpec groups
+            # (dcp_world_size_for_kv_cache_spec; KeyOnlyAttentionSpec is one).
+            if isinstance(spec, FullAttentionSpec) and layer_block_size != block_size:
+                raise ValueError(
+                    f"--kv-cache-dtype-skip-layers "
+                    f"{self.vllm_config.cache_config.kv_cache_dtype_skip_layers} "
+                    f"gives the full-attention layer {layer_name} block size "
+                    f"{layer_block_size}, but full-attention layers must keep "
+                    f"--block-size {block_size} (the DCP interleave and ownership "
+                    f"stride). Skip only sliding-window layers "
+                    f"(--kv-cache-dtype-skip-layers sliding_window)."
                 )
             all_kv_cache_specs[layer_name] = spec
         self._check_dcp_shards_some_kv(all_kv_cache_specs.values())
+        if skip_layers:
+            self._check_and_log_skip_layers_kv_specs(all_kv_cache_specs)
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))
