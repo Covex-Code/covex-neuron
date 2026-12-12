@@ -151,8 +151,8 @@ def _rope(x, pos):  # x [T, heads, HD]
     return x * emb.cos() + rot * emb.sin()
 
 
-def reference(ck, target, history, anchor, anchor_pos, window):
-    """Base logits [K, V] and greedy drafts [K] for one request.
+def reference(ck, target, history, anchor, anchor_pos, window, k=K):
+    """Base logits [k, V] and greedy drafts [k] for one request (k <= block_size).
 
     ``history`` maps each context position (< anchor_pos) to its aux states.
     """
@@ -163,22 +163,22 @@ def reference(ck, target, history, anchor, anchor_pos, window):
         else torch.zeros(0, NAUX * H)
     )
     ctx = _rms(ctx @ ck["fc.weight"].T, ck["hidden_norm.weight"])
-    q_pos = anchor_pos + torch.arange(K)
+    q_pos = anchor_pos + torch.arange(k)
     emb = target.model.embed_tokens.weight
-    x = emb[torch.tensor([anchor] + [MASK] * (K - 1))]
+    x = emb[torch.tensor([anchor] + [MASK] * (k - 1))]
     g = NH // NKV
     for i in range(L):
         p = f"layers.{i}"
         h = _rms(x, ck[f"{p}.input_layernorm.weight"])
         q = _rms(
-            (h @ ck[f"{p}.self_attn.q_proj.weight"].T).view(K, NH, HD),
+            (h @ ck[f"{p}.self_attn.q_proj.weight"].T).view(k, NH, HD),
             ck[f"{p}.self_attn.q_norm.weight"],
         )
         kb = _rms(
-            (h @ ck[f"{p}.self_attn.k_proj.weight"].T).view(K, NKV, HD),
+            (h @ ck[f"{p}.self_attn.k_proj.weight"].T).view(k, NKV, HD),
             ck[f"{p}.self_attn.k_norm.weight"],
         )
-        vb = (h @ ck[f"{p}.self_attn.v_proj.weight"].T).view(K, NKV, HD)
+        vb = (h @ ck[f"{p}.self_attn.v_proj.weight"].T).view(k, NKV, HD)
         kc = _rms(
             (ctx @ ck[f"{p}.self_attn.k_proj.weight"].T).view(-1, NKV, HD),
             ck[f"{p}.self_attn.k_norm.weight"],
@@ -187,13 +187,13 @@ def reference(ck, target, history, anchor, anchor_pos, window):
         q, kb, kc = _rope(q, q_pos), _rope(kb, q_pos), _rope(kc, ctx_pos)
         keys, vals = torch.cat([kc, kb]), torch.cat([vc, vb])
         key_pos = torch.cat([ctx_pos, q_pos])
-        out = torch.zeros(K, NH, HD)
-        for j in range(K):
+        out = torch.zeros(k, NH, HD)
+        for j in range(k):
             see = (key_pos <= q_pos[j]) & (key_pos > q_pos[j] - window)
             for hh in range(NH):
                 s = (keys[see, hh // g] @ q[j, hh]) * HD**-0.5
                 out[j, hh] = torch.softmax(s, 0) @ vals[see, hh // g]
-        x = x + out.reshape(K, NH * HD) @ ck[f"{p}.self_attn.o_proj.weight"].T
+        x = x + out.reshape(k, NH * HD) @ ck[f"{p}.self_attn.o_proj.weight"].T
         h = _rms(x, ck[f"{p}.post_attention_layernorm.weight"])
         mlp = torch.nn.functional.silu(h @ ck[f"{p}.mlp.gate_proj.weight"].T) * (
             h @ ck[f"{p}.mlp.up_proj.weight"].T
@@ -201,7 +201,7 @@ def reference(ck, target, history, anchor, anchor_pos, window):
         x = x + mlp @ ck[f"{p}.mlp.down_proj.weight"].T
     base = _rms(x, ck["norm.weight"]) @ target.lm_head.weight.T
     drafts, prev = [], anchor
-    for i in range(K):
+    for i in range(k):
         bias = (
             ck["markov_head.markov_w2.weight"]
             @ ck["markov_head.markov_w1.weight"][prev]
@@ -236,10 +236,10 @@ class _Req:
         tokens = [anchor] + drafts
         self.rows = [
             (self.anchor_pos + j, torch.randn(NAUX * H, generator=self.g))
-            for j in range(K + 1)
+            for j in range(len(drafts) + 1)
         ]
         bonus = int(torch.randint(5, V, (1,), generator=self.g))
-        self.raw = tokens[1 : accept + 1] + [bonus] + [-1] * (K - accept)
+        self.raw = tokens[1 : accept + 1] + [bonus] + [-1] * (len(drafts) - accept)
         self.verify_accept = accept
 
     @property
@@ -268,7 +268,9 @@ def _step(m, reqs, pad_rows=2, verify=False):
         prev_sampled_token_ids=None,
         prev_num_draft_tokens=None,
         req_indices_per_token=None,
-        cur_num_draft_tokens=torch.full((len(reqs),), K, dtype=torch.int32)
+        cur_num_draft_tokens=torch.full(
+            (len(reqs),), raw.shape[1] - 1, dtype=torch.int32
+        )
         if verify
         else None,
         ring_slots=torch.tensor([r.slot for r in reqs], dtype=torch.int32),
@@ -283,19 +285,22 @@ def _step(m, reqs, pad_rows=2, verify=False):
     return out, drafts, base
 
 
-@pytest.mark.parametrize("window", [8, 64])
-def test_drafter_matches_reference_across_steps(tmp_path, window):
+@pytest.mark.parametrize("window,k", [(8, K), (64, K), (8, 2), (64, 3)])
+def test_drafter_matches_reference_across_steps(tmp_path, window, k):
+    """``k`` drafts per step, at most the block size (the K = 3 of a first device run
+    against a block of 8 is the k < K case)."""
     ck, target = _checkpoint(0), _target(0)
     m = _drafter(tmp_path, ck, target, window=window, slots=3)
+    m.num_speculative_tokens = k
     # Request 0 has a prompt longer than the ring at window 8 (ring = 8 + 4).
     reqs = [_Req(slot=2, prompt_len=20, seed=1), _Req(slot=0, prompt_len=5, seed=2)]
-    accepts = [[2, 0], [4, 1], [0, 3]]
+    accepts = [[min(a, k) for a in row] for row in [[2, 0], [4, 1], [0, 3]]]
     for step in range(len(accepts) + 1):
         verify = step > 0
         out, drafts, base = _step(m, reqs, verify=verify)
         for b, r in enumerate(reqs):
             ref_base, ref_drafts = reference(
-                ck, target, r.history, r.anchor, r.anchor_pos, window
+                ck, target, r.history, r.anchor, r.anchor_pos, window, k
             )
             torch.testing.assert_close(base[b], ref_base, atol=2e-4, rtol=2e-4)
             assert drafts[b].tolist() == ref_drafts, f"step {step} request {b}"
@@ -303,6 +308,38 @@ def test_drafter_matches_reference_across_steps(tmp_path, window):
         if step < len(accepts):
             for b, (r, a) in enumerate(zip(reqs, accepts[step])):
                 r.verify(drafts[b].tolist(), a)
+
+
+@pytest.mark.parametrize("ods", [False, True])
+def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
+    """Four ranks over gloo: one query head and one replicated KV head per rank (as
+    Ergo-dspark's 64 / 8 heads at TP 64), vocabulary-sharded LM head and Markov
+    head, with and without on-device (distributed) greedy sampling. Each rank
+    checks every draft of a prefill and three verify steps against the reference;
+    see ``dspark_tp_worker.py``."""
+    import os
+    import subprocess
+    import sys
+
+    world = 4
+    save_file(_checkpoint(21), str(tmp_path / "model.safetensors"))
+    worker = os.path.join(os.path.dirname(__file__), "dspark_tp_worker.py")
+    procs = [
+        subprocess.Popen(
+            [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods))],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for r in range(world)
+    ]
+    logs = [p.communicate(timeout=300)[0] for p in procs]
+    for r, (p, log) in enumerate(zip(procs, logs)):
+        assert p.returncode == 0, f"rank {r} failed:\n{log[-3000:]}"
+    outs = [(tmp_path / f"rank{r}.txt").read_text().splitlines() for r in range(world)]
+    for r, (status, _) in enumerate(outs):
+        assert status == "ok", f"rank {r}: {status}"
+    assert len({drafts for _, drafts in outs}) == 1  # every rank drafts the same
 
 
 def test_reused_slot_does_not_read_the_previous_request(tmp_path):

@@ -228,7 +228,8 @@ class DSparkQwen3Model(DFlashQwen3Model):
         out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
         out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
         if attn.world_size > 1:
-            attn.tp_group.all_reduce(out)
+            # Use the result: GroupCoordinator.all_reduce may be out of place.
+            out = attn.tp_group.all_reduce(out)
         return out
 
     @torch.no_grad()
