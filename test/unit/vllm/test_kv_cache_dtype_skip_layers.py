@@ -7,6 +7,7 @@ on Ergo per rank, global FP8 32 x 256 B and sliding BF16 16 x 512 B are both 8,1
     VLLM_NEURON_CPU_MODE=1 pytest test/unit/vllm/test_kv_cache_dtype_skip_layers.py
 """
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,14 @@ def test_dtype_rule_without_the_field():
     assert kv_cache_dtype_for_layer(SimpleNamespace(cache_dtype="fp8"), 0, WINDOW) == "fp8"
 
 
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "float16", "float32"])
+@pytest.mark.parametrize("index, window", [(0, WINDOW), (3, None)])
+def test_dtype_rule_ignores_the_list_without_an_fp8_cache(dtype, index, window):
+    # The platform logs that the flag has no effect here, so no layer may change.
+    config = cache_config(dtype, SKIP_SLIDING + [str(index)])
+    assert kv_cache_dtype_for_layer(config, index, window) == dtype
+
+
 # -- runner specs ---------------------------------------------------------------
 
 
@@ -77,7 +86,12 @@ def ergo_layers(window=WINDOW, sliding_head_size=D):
 
 
 def make_runner(
-    dtype="fp8_e4m3", skip=(), block_size=BLOCK, layers=None, segment_buckets=(2048,)
+    dtype="fp8_e4m3",
+    skip=(),
+    block_size=BLOCK,
+    layers=None,
+    segment_buckets=(2048,),
+    **model_attrs,
 ):
     runner = NeuronModelRunner.__new__(NeuronModelRunner)
     runner.vllm_config = SimpleNamespace(
@@ -86,7 +100,8 @@ def make_runner(
         parallel_config=SimpleNamespace(decode_context_parallel_size=DCP),
     )
     kv_spec = KVSpec(layers=layers if layers is not None else ergo_layers())
-    runner.model = SimpleNamespace(get_kv_spec=lambda: kv_spec)
+    model_attrs.setdefault("supports_kv_cache_dtype_skip_layers", True)
+    runner.model = SimpleNamespace(get_kv_spec=lambda: kv_spec, **model_attrs)
     runner.speculative_config = None
     runner.cp_world_size = DCP
     runner.neuron_config = SimpleNamespace(
@@ -162,6 +177,57 @@ def test_window_not_divisible_by_the_derived_block_is_refused():
 def test_derived_block_below_16_is_refused():
     with pytest.raises(ValueError, match="below 16"):
         make_runner("fp8_e4m3", SKIP_SLIDING, block_size=16).get_kv_cache_spec()
+
+
+def test_derived_block_that_does_not_divide_p_max_is_refused():
+    # --block-size 48: the FP8 page is 48 x 256 B, so the BF16 block is 12,288 / 512 = 24.
+    with pytest.raises(ValueError, match="P_MAX"):
+        make_runner("fp8_e4m3", SKIP_SLIDING, block_size=48).get_kv_cache_spec()
+
+
+def test_derived_block_that_does_not_divide_the_cache_block_is_refused():
+    # --block-size 48, sliding head 96: 12,288 / 384 = 32, which passes the whole-number,
+    # >= 16, P_MAX, window 512 and bucket 2048 checks but does not divide 48.
+    runner = make_runner(
+        "fp8_e4m3",
+        SKIP_SLIDING,
+        block_size=48,
+        layers=ergo_layers(sliding_head_size=96),
+    )
+    with pytest.raises(ValueError, match="does not divide --block-size 48"):
+        runner.get_kv_cache_spec()
+
+
+def test_model_without_the_opt_in_is_refused():
+    runner = make_runner(
+        "fp8_e4m3", SKIP_SLIDING, supports_kv_cache_dtype_skip_layers=False
+    )
+    with pytest.raises(ValueError, match="supports_kv_cache_dtype_skip_layers"):
+        runner.get_kv_cache_spec()
+
+
+def test_stacked_kv_cache_is_refused():
+    # The stacked cache builds every buffer from group 0's dtype and block size.
+    runner = make_runner("fp8_e4m3", SKIP_SLIDING, use_stacked_kv_cache=True)
+    with pytest.raises(ValueError, match="stacked KV cache"):
+        runner.get_kv_cache_spec()
+
+
+@pytest.mark.parametrize("dtype", ["auto", "float32"])
+def test_skip_without_fp8_cache_keeps_the_specs_of_heterogeneous_layers(dtype):
+    # Global head 128, sliding head 256 (different bytes per token). Without an FP8 cache
+    # the flag must leave the specs exactly as without it, and refuse nothing, even for a
+    # model that has not opted in.
+    layers = ergo_layers(sliding_head_size=256)
+    without = make_runner(dtype, layers=layers).get_kv_cache_spec()
+    with_flag = make_runner(
+        dtype,
+        SKIP_SLIDING + ["3"],
+        layers=layers,
+        supports_kv_cache_dtype_skip_layers=False,
+    ).get_kv_cache_spec()
+    assert with_flag == without
+    assert {s.block_size for s in with_flag.values()} == {BLOCK}
 
 
 # -- allocation -------------------------------------------------------------------
@@ -268,12 +334,24 @@ def test_mixed_page_sizes_are_refused(monkeypatch):
 validate_platform = NeuronPlatform._validate_kv_cache_dtype_skip_layers
 
 
-def platform_config(dtype="fp8_e4m3", skip=SKIP_SLIDING, dcp=DCP, backend="mp"):
+def platform_config(
+    dtype="fp8_e4m3",
+    skip=SKIP_SLIDING,
+    dcp=DCP,
+    backend="mp",
+    interleave=1,
+    use_v2=False,
+    speculative=None,
+):
     return SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_dtype_skip_layers=list(skip)),
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp, distributed_executor_backend=backend
+            decode_context_parallel_size=dcp,
+            distributed_executor_backend=backend,
+            cp_kv_cache_interleave_size=interleave,
         ),
+        use_v2_model_runner=use_v2,
+        speculative_config=speculative,
     )
 
 
@@ -287,19 +365,62 @@ def test_platform_accepts_mp_or_no_dcp(backend, dcp):
     validate_platform(platform_config(backend=backend, dcp=dcp))
 
 
+@pytest.mark.parametrize("interleave", [BLOCK, 16])
+def test_platform_refuses_explicit_dcp_interleave(interleave):
+    # Under mp the engine keeps an explicit interleave; its block size becomes 16.
+    with pytest.raises(ValueError, match="omit --cp-kv-cache-interleave-size"):
+        validate_platform(platform_config(interleave=interleave))
+
+
+def test_platform_accepts_explicit_interleave_without_dcp():
+    validate_platform(platform_config(dcp=1, interleave=BLOCK))
+
+
+def test_platform_refuses_model_runner_v2():
+    with pytest.raises(ValueError, match="only on Neuron Model Runner V1"):
+        validate_platform(platform_config(use_v2=True))
+
+
+def test_platform_refuses_speculative_decoding():
+    with pytest.raises(ValueError, match="speculative decoding"):
+        validate_platform(platform_config(speculative=SimpleNamespace(method="eagle")))
+
+
 @pytest.mark.parametrize("skip", [["full_attention"], ["sliding_window", "-1"]])
 def test_platform_refuses_unknown_skip_entries(skip):
     with pytest.raises(ValueError, match="sliding_window"):
         validate_platform(platform_config(skip=skip))
 
 
-def test_platform_logs_and_keeps_config_with_bf16_cache(monkeypatch):
+@pytest.mark.parametrize(
+    "skip", [SKIP_SLIDING, ["full_attention"], ["sliding_window", "-1"]]
+)
+def test_platform_logs_and_keeps_config_with_bf16_cache(monkeypatch, skip):
     logged = []
     monkeypatch.setattr(
         neuron_platform.logger, "info", lambda msg, *args: logged.append(msg % args)
     )
-    config = platform_config(dtype="auto", backend="uni")  # no FP8: uni is not refused either
+    # No FP8: nothing is refused (not uni, V2, speculative decoding or unknown entries).
+    config = platform_config(
+        dtype="auto",
+        skip=skip,
+        backend="uni",
+        interleave=BLOCK,
+        use_v2=True,
+        speculative=SimpleNamespace(method="eagle"),
+    )
     validate_platform(config)
     assert len(logged) == 1 and "no effect" in logged[0]
-    assert config.cache_config.kv_cache_dtype_skip_layers == SKIP_SLIDING
+    assert config.cache_config.kv_cache_dtype_skip_layers == list(skip)
     assert config.cache_config.cache_dtype == "auto"
+
+
+def test_check_and_update_config_runs_the_validator_after_the_runner_decision():
+    # check_and_update_config needs a full VllmConfig, so check the call in its source:
+    # after the cached runner decision (read by the V2 refusal) and next to the DCP checks.
+    source = inspect.getsource(NeuronPlatform.check_and_update_config)
+    call = "cls._validate_kv_cache_dtype_skip_layers(vllm_config)"
+    assert source.count(call) == 1
+    decision = source.index("cache_neuron_model_runner_decision(vllm_config)")
+    dcp = source.index("cls._validate_dcp_config(vllm_config)")
+    assert decision < dcp < source.index(call)

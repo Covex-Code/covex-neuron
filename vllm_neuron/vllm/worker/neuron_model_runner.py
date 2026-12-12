@@ -39,6 +39,7 @@ from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm_neuron.utils.dtype_utils import (
     kv_cache_dtype_for_layer,
+    kv_cache_dtype_skip_layers_apply,
     kv_cache_dtype_str_to_dtype,
 )
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
@@ -11327,6 +11328,40 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             geometry[layer.name] = (dtypes[layer.name], layer_block_size)
         return geometry
 
+    def _check_model_supports_kv_cache_dtype_skip_layers(self) -> None:
+        """Refuse --kv-cache-dtype-skip-layers for a model that has not opted in.
+
+        A model opts in with the class attribute
+        ``supports_kv_cache_dtype_skip_layers = True``. It then promises that
+        its own KV code (scales, writes, reads) follows
+        ``kv_cache_dtype_for_layer`` per layer, and that it binds each layer to
+        its own group's cache. Models that set KV scales from the global cache
+        dtype would read a BF16 layer with scales its write never applied. The
+        stacked KV cache builds every buffer from the first group's spec, so it
+        cannot hold groups of different dtypes or block sizes.
+
+        Raises:
+            ValueError: If the model uses the stacked KV cache or has not opted in.
+        """
+        model = getattr(self.model, "_orig_mod", self.model)
+        flag = (
+            f"--kv-cache-dtype-skip-layers "
+            f"{self.vllm_config.cache_config.kv_cache_dtype_skip_layers}"
+        )
+        if getattr(model, "use_stacked_kv_cache", False):
+            raise ValueError(
+                f"{flag} is not supported with the stacked KV cache: it builds "
+                "every KV buffer from one group's dtype and block size. Drop the "
+                "flag."
+            )
+        if not getattr(model, "supports_kv_cache_dtype_skip_layers", False):
+            raise ValueError(
+                f"{flag} is not supported by {type(model).__name__} on Neuron: the "
+                "model has not declared per-layer KV cache dtypes "
+                "(supports_kv_cache_dtype_skip_layers). Drop the flag, or use "
+                "--kv-cache-dtype auto."
+            )
+
     def _check_and_log_skip_layers_kv_specs(
         self, specs: dict[str, KVCacheSpec]
     ) -> None:
@@ -11366,9 +11401,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         target_kv_spec = self.model.get_kv_spec()
-        # --kv-cache-dtype-skip-layers: per-layer dtype and block size. Without
-        # the flag every layer keeps the cache dtype and block size.
-        skip_layers = bool(self.vllm_config.cache_config.kv_cache_dtype_skip_layers)
+        # --kv-cache-dtype-skip-layers with an FP8 cache: per-layer dtype and
+        # block size. Without the flag, or with a non-FP8 cache (where the
+        # platform logs that the flag has no effect), every layer keeps the
+        # cache dtype and block size.
+        skip_layers = kv_cache_dtype_skip_layers_apply(self.vllm_config.cache_config)
+        if skip_layers:
+            self._check_model_supports_kv_cache_dtype_skip_layers()
         layer_geometry = (
             self._skip_layers_kv_geometry(target_kv_spec.layers)
             if skip_layers

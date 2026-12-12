@@ -756,6 +756,10 @@ class ErgoModel(nn.Module):
 
 
 class ErgoForCausalLM(nn.Module):
+    # --kv-cache-dtype-skip-layers: _load_kv_cache_scales and the attention
+    # read/write follow kv_cache_dtype_for_layer per layer (the runner checks this).
+    supports_kv_cache_dtype_skip_layers = True
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
