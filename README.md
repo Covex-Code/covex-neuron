@@ -2,7 +2,7 @@
   <br>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/covex-logo-dark.svg">
-    <img alt="covex" src="docs/assets/covex-logo-light.svg" height="58">
+    <img alt="covexcode" src="docs/assets/covex-logo-light.svg" height="58">
   </picture>
   <p>Open-source LLM inference engine for AWS Trainium, built on <a href="https://docs.vllm.ai/">vLLM</a>.</p>
   <p>
