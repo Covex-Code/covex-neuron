@@ -2794,6 +2794,22 @@ class NeuronPlatform(Platform):
                 "DCP only on a target that verifies as one-token rows, such as "
                 "contrib Ergo.)"
             )
+        # Async scheduling corrects positions and slot mappings on device for the
+        # previous step's rejected drafts (NF.correct_spec_decode_positions_and_
+        # slot_mapping). That correction knows neither DCP block ownership nor
+        # the trimmed sliding-window tables, so DSpark with DCP runs synchronous.
+        # vLLM turns async scheduling on by default for DSpark before this runs.
+        if (
+            vllm_config.speculative_config is not None
+            and vllm_config.scheduler_config.async_scheduling
+        ):
+            logger.warning(
+                "DSpark with decode_context_parallel_size=%d runs with synchronous "
+                "scheduling: the async draft correction does not handle DCP. "
+                "Turning async scheduling off.",
+                dcp_size,
+            )
+            vllm_config.scheduler_config.async_scheduling = False
 
         # NOTE: whether a DCP prefill can consume an FP8 KV cache is model
         # specific (it depends on the attention kernel the model routes to and

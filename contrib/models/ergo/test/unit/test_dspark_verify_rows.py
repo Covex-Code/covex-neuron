@@ -242,3 +242,39 @@ def test_platform_allows_dcp_speculation_only_for_row_verify(method, arch, allow
         model_config=types.SimpleNamespace(architectures=[arch]),
     )
     assert NeuronPlatform._dcp_spec_allowed(cfg) is allowed
+
+
+def _dcp_server_config(method, async_scheduling, dcp=8):
+    ns = types.SimpleNamespace
+    return ns(
+        speculative_config=ns(method=method) if method else None,
+        model_config=ns(
+            architectures=["ErgoForCausalLM"],
+            get_total_num_kv_heads=lambda: 8,
+            hf_config=ns(num_attention_heads=64),
+        ),
+        parallel_config=ns(
+            decode_context_parallel_size=dcp, tensor_parallel_size=64,
+            cp_kv_cache_interleave_size=32,
+        ),
+        cache_config=ns(block_size=32),
+        scheduler_config=ns(long_prefill_token_threshold=0, async_scheduling=async_scheduling),
+        kv_transfer_config=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "method,dcp,before,after",
+    [
+        ("dspark", 8, True, False),  # the async draft correction does not know DCP
+        ("dspark", 8, False, False),
+        (None, 8, True, True),  # plain DCP decode keeps async scheduling
+        ("dspark", 1, True, True),  # no DCP: the check does not run
+    ],
+)
+def test_platform_turns_async_off_for_dspark_with_dcp(method, dcp, before, after):
+    from vllm_neuron.vllm.platform import NeuronPlatform
+
+    cfg = _dcp_server_config(method, before, dcp=dcp)
+    NeuronPlatform._validate_dcp_config(cfg)
+    assert cfg.scheduler_config.async_scheduling is after

@@ -29,6 +29,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
@@ -39,6 +40,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -650,8 +652,13 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
+        # Layers whose input stream a speculative drafter reads (set by the runner).
+        self.aux_hidden_state_layers: list[int] = []
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
+        """Returns ``(hidden_states, aux)``: the final normed states of all tokens,
+        and the residual stream entering each layer of ``aux_hidden_state_layers``
+        (BF16, all tokens), concatenated on the last dim, or None."""
         sp = not is_decode and self.world_size > 1
         hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank).float()
         position_embeddings = self.rotary_emb(positions, dtype=self.config.torch_dtype)
@@ -661,17 +668,29 @@ class ErgoModel(nn.Module):
         # expert (decode skips idle experts; prefill runs routed blocks only).
         md0 = attn_metadata.get(self.layers[0].self_attn.layer_name) if attn_metadata else None
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
-        for layer in self.layers:
+        aux = []
+        for idx, layer in enumerate(self.layers):
+            if idx in self.aux_hidden_state_layers:
+                aux.append(hidden_states.to(self.config.torch_dtype))
             hidden_states = layer(
                 hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
             )
         hidden_states = self.norm(hidden_states)
+        aux = torch.cat(aux, dim=-1) if aux else None
         if sp:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return hidden_states
+            if aux is not None:  # one gather for all captured layers
+                aux = self.tp_group.all_gather(aux, dim=0)
+        return hidden_states, aux
 
 
-class ErgoForCausalLM(nn.Module):
+@async_speculative_decoding
+class ErgoForCausalLM(nn.Module, SupportsEagle3):
+    """Ergo target. SupportsEagle3 here means "returns auxiliary hidden states":
+    a DSpark drafter reads the residual stream of the layers it names
+    (set_aux_hidden_state_layers). @async_speculative_decoding appends the last
+    accepted token on verify steps, as the runner expects."""
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
@@ -733,7 +752,7 @@ class ErgoForCausalLM(nn.Module):
         if not is_decode and self.world_size > 1 and T % self.world_size:
             raise ValueError(f"prefill bucket {T} must be a multiple of TP={self.world_size}")
 
-        hidden_states = self.model(input_ids, positions, attn_metadata, rank, is_decode)
+        hidden_states, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode)
         if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
             hidden_states.shape[0] == sampling_positions.shape[0]
         ):
@@ -742,15 +761,30 @@ class ErgoForCausalLM(nn.Module):
             h = torch.index_select(hidden_states, 0, sampling_positions)
         logits = self.lm_head(h.to(self.config.torch_dtype))
 
+        # Return shapes the V1 runner parses (neuron_model_runner, model output
+        # parsing): with aux states the runner expects them in second place.
         if self.on_device_sampling_config is None:
-            return logits.float()
+            return (logits.float(), aux) if aux is not None else logits.float()
         sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled)
+            accepted = rejection_sampler(spec_decode_metadata, sampled)
+            return (accepted, aux, gathered) if aux is not None else accepted
+        if aux is not None:
+            return sampled, aux, gathered
         return sampled, gathered
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers is not None:
+            self.model.aux_hidden_state_layers = list(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.model.aux_hidden_state_layers:
+            return tuple(self.model.aux_hidden_state_layers)
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     # -- KV cache -------------------------------------------------------------
 
