@@ -11,12 +11,11 @@ stream entering layer i is ``embed + i * (i + 1) / 2``.
 import threading
 import types
 
+import ergo_neuron.model as ergo_model
 import pytest
 import torch
-from torch import nn
-
-import ergo_neuron.model as ergo_model
 from ergo_neuron.model import ErgoForCausalLM, ErgoModel
+from torch import nn
 
 H, V, L = 16, 64, 8
 
@@ -45,7 +44,11 @@ class _Embed(nn.Module):
 
 class _Comm:
     def __init__(self, world):
-        self.world, self.barrier, self.buf = world, threading.Barrier(world), [None] * world
+        self.world, self.barrier, self.buf = (
+            world,
+            threading.Barrier(world),
+            [None] * world,
+        )
 
     def all_gather(self, rank, x, dim):
         self.buf[rank] = x
@@ -126,7 +129,11 @@ class _StubBody(nn.Module):
         self.layers = [None] * 64
 
     def forward(self, input_ids, positions, md, rank, is_decode):
-        aux = torch.ones(self.T, 2 * H, dtype=torch.bfloat16) if self.aux_hidden_state_layers else None
+        aux = (
+            torch.ones(self.T, 2 * H, dtype=torch.bfloat16)
+            if self.aux_hidden_state_layers
+            else None
+        )
         return torch.randn(self.T, H), aux
 
 
@@ -140,15 +147,21 @@ def _lm(T, aux_layers, ods):
     lm.lm_head = nn.Linear(H, V, bias=False)
     lm.on_device_sampling_config = object() if ods else None
     lm._gather_logits = False
-    lm.sampler = lambda logits, params, logit_mask=None, tp_rank=None: logits.argmax(-1).to(torch.int32)
+    lm.sampler = lambda logits, params, logit_mask=None, tp_rank=None: logits.argmax(
+        -1
+    ).to(torch.int32)
     return lm
 
 
 def _run(lm, T, spec=None, mql=1):
     md = {"layers.0.self_attn": {"max_query_len": mql, "decode_token_threshold": 16}}
     return lm(
-        torch.zeros(T, dtype=torch.int32), positions=torch.arange(T), attn_metadata=md,
-        sampling_positions=torch.arange(T), spec_decode_metadata=spec, rank=0,
+        torch.zeros(T, dtype=torch.int32),
+        positions=torch.arange(T),
+        attn_metadata=md,
+        sampling_positions=torch.arange(T),
+        spec_decode_metadata=spec,
+        rank=0,
     )
 
 

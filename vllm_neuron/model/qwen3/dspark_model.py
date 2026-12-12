@@ -132,10 +132,17 @@ class DSparkQwen3Model(DFlashQwen3Model):
             attn0.head_dim,
         )
         dtype = self.config.torch_dtype
-        self.k_ring = [torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers]
-        self.v_ring = [torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers]
+        self.k_ring = [
+            torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers
+        ]
+        self.v_ring = [
+            torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers
+        ]
         self.ring_pos = torch.full(
-            (self.num_slots + 1, self.ring_len), RING_EMPTY, dtype=torch.int32, device=device
+            (self.num_slots + 1, self.ring_len),
+            RING_EMPTY,
+            dtype=torch.int32,
+            device=device,
         )
         self._build_fused_kv_buffers()
 
@@ -151,7 +158,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
         self.ring_pos.index_put_(idx, positions.to(torch.int32))
 
     @torch.no_grad()
-    def write_context_kv_to_ring(self, context_states, context_positions, context_slots):
+    def write_context_kv_to_ring(
+        self, context_states, context_positions, context_slots
+    ):
         """Project target auxiliary states into every draft layer's ring.
 
         Args:
@@ -166,7 +175,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
         C = context_states.shape[0]
         ctx = self.hidden_norm(self.fc(context_states.to(self.config.torch_dtype)))
         kv = nn.functional.linear(ctx, self._fused_kv_weight).view(C, L, 2, nkv, hd)
-        cos, sin = self.rotary_emb(context_positions, device=ctx.device, dtype=ctx.dtype)
+        cos, sin = self.rotary_emb(
+            context_positions, device=ctx.device, dtype=ctx.dtype
+        )
         cos, sin = cos[:, None, :], sin[:, None, :]
         for i, layer in enumerate(self.layers):
             k = layer.self_attn.k_norm(kv[:, i, 0])
@@ -184,7 +195,11 @@ class DSparkQwen3Model(DFlashQwen3Model):
         B = ring_slots.shape[0]
         T = x.shape[0]
         N = T // B
-        nh, nkv, hd = attn.num_attention_heads_per_rank, attn.num_key_value_heads_per_rank, attn.head_dim
+        nh, nkv, hd = (
+            attn.num_attention_heads_per_rank,
+            attn.num_key_value_heads_per_rank,
+            attn.head_dim,
+        )
         qkv = x.to(attn.dtype) @ attn.qkv_proj_weight
         q, k, v = torch.tensor_split(qkv, attn.qkv_split_indices, dim=-1)
         q = attn.q_norm(q.reshape(T, nh, hd))
@@ -206,7 +221,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
         g = nh // nkv
         qh = q.view(B, N, nkv, g, hd).float()
         scores = torch.einsum("bnkgd,brkd->bkgnr", qh, K.float()) * attn.scaling
-        scores = scores.masked_fill(~visible[:, None, None], torch.finfo(scores.dtype).min)
+        scores = scores.masked_fill(
+            ~visible[:, None, None], torch.finfo(scores.dtype).min
+        )
         probs = torch.softmax(scores, dim=-1)
         out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
         out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
@@ -230,7 +247,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
         for i, layer in enumerate(self.layers):
             residual = hidden_states
             h = layer.input_layernorm(hidden_states)
-            h = self._ring_attention(i, layer.self_attn, h, cos, sin, ring_slots, positions)
+            h = self._ring_attention(
+                i, layer.self_attn, h, cos, sin, ring_slots, positions
+            )
             hidden_states = residual + h
             residual = hidden_states
             h = layer.post_attention_layernorm(hidden_states)
@@ -290,8 +309,13 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             )
 
     @classmethod
-    def from_configs(cls, config, start_layer_idx: int = 0, neuron_config: NeuronConfig | None = None):
-        return cls(DSparkConfig.from_configs(config, neuron_config), start_layer_idx=start_layer_idx)
+    def from_configs(
+        cls, config, start_layer_idx: int = 0, neuron_config: NeuronConfig | None = None
+    ):
+        return cls(
+            DSparkConfig.from_configs(config, neuron_config),
+            start_layer_idx=start_layer_idx,
+        )
 
     # -- proposal ----------------------------------------------------------
 
@@ -363,15 +387,25 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         )
         scratch = torch.full_like(ctx_req, backbone.scratch_slot)
         ctx_slots = torch.where(keep, ring_slots.to(ctx_req.dtype)[ctx_req], scratch)
-        backbone.write_context_kv_to_ring(target_hidden_states, target_positions, ctx_slots)
+        backbone.write_context_kv_to_ring(
+            target_hidden_states, target_positions, ctx_slots
+        )
 
         # Query block [anchor, mask x (K - 1)] at anchor_pos .. anchor_pos + K - 1.
         last = torch.clamp(valid_count - 1, min=0)
-        anchor = raw_sampled_token_ids.gather(1, last.unsqueeze(1).long()).squeeze(1).to(torch.int32)
+        anchor = (
+            raw_sampled_token_ids.gather(1, last.unsqueeze(1).long())
+            .squeeze(1)
+            .to(torch.int32)
+        )
         anchor = torch.where(valid_count > 0, anchor, torch.zeros_like(anchor))
-        masks = torch.full((B, K - 1), self.config.mask_token_id, dtype=torch.int32, device=device)
+        masks = torch.full(
+            (B, K - 1), self.config.mask_token_id, dtype=torch.int32, device=device
+        )
         input_ids = torch.cat([anchor.view(B, 1), masks], dim=1).reshape(-1)
-        positions = (anchor_pos[:, None] + torch.arange(K, device=device)[None, :]).reshape(-1)
+        positions = (
+            anchor_pos[:, None] + torch.arange(K, device=device)[None, :]
+        ).reshape(-1)
 
         hidden = backbone(input_ids, positions, ring_slots)
         base_logits = self.lm_head(hidden).view(B, K, -1)
@@ -388,7 +422,9 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     # -- weights and caches ------------------------------------------------
 
-    def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None) -> None:
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None
+    ) -> None:
         """Load a DSpark checkpoint: DFlash backbone weights plus the Markov head."""
         from vllm.distributed import (
             get_tensor_model_parallel_rank,
@@ -430,7 +466,9 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             for proj in ("gate", "up", "down"):
                 m[f"{p}.mlp.{proj}_proj_weight"] = f"{c}.mlp.{proj}_proj.weight"
             m[f"{p}.input_layernorm.weight"] = f"{c}.input_layernorm.weight"
-            m[f"{p}.post_attention_layernorm.weight"] = f"{c}.post_attention_layernorm.weight"
+            m[f"{p}.post_attention_layernorm.weight"] = (
+                f"{c}.post_attention_layernorm.weight"
+            )
         return m
 
     def assign_checkpoint(self, result, device) -> None:
@@ -443,28 +481,44 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 and LM head is missing.
         """
         unknown = [
-            k for k in result.unexpected_keys if not k.startswith(_UNUSED_CHECKPOINT_PREFIXES)
+            k
+            for k in result.unexpected_keys
+            if not k.startswith(_UNUSED_CHECKPOINT_PREFIXES)
         ]
         if unknown:
-            raise ValueError(f"DSpark checkpoint has tensors this drafter does not map: {sorted(unknown)}")
-        missing, unexpected = self.load_state_dict(result.state_dict, strict=False, assign=True)
+            raise ValueError(
+                f"DSpark checkpoint has tensors this drafter does not map: {sorted(unknown)}"
+            )
+        missing, unexpected = self.load_state_dict(
+            result.state_dict, strict=False, assign=True
+        )
         borrowed = {"model.embed_tokens.weight", "lm_head.weight"}
         real_missing = set(missing) - borrowed
         assert not real_missing, f"missing DSpark weights: {sorted(real_missing)}"
         assert not unexpected, f"unexpected DSpark weights: {sorted(unexpected)}"
         with torch.no_grad():
             # Placeholders until alias_target_head binds the target's tensors.
-            for owner, name in ((self.model.embed_tokens, "weight"), (self.lm_head, "weight")):
+            for owner, name in (
+                (self.model.embed_tokens, "weight"),
+                (self.lm_head, "weight"),
+            ):
                 if getattr(owner, name).is_meta:
-                    setattr(owner, name, nn.Parameter(
-                        torch.empty_like(getattr(owner, name), device=device), requires_grad=False
-                    ))
+                    setattr(
+                        owner,
+                        name,
+                        nn.Parameter(
+                            torch.empty_like(getattr(owner, name), device=device),
+                            requires_grad=False,
+                        ),
+                    )
 
     def alias_target_head(self, target_model: nn.Module) -> None:
         """Borrow the target's embedding and LM head (shapes must match; dtype may not)."""
         src = target_model.model.embed_tokens.weight
         dst = self.model.embed_tokens.weight
-        assert dst.shape == src.shape, f"embed alias shape {tuple(dst.shape)} != {tuple(src.shape)}"
+        assert dst.shape == src.shape, (
+            f"embed alias shape {tuple(dst.shape)} != {tuple(src.shape)}"
+        )
         self.model.embed_tokens.weight = src
         head = target_model.lm_head
         assert (self.lm_head.in_features, self.lm_head.out_features) == (

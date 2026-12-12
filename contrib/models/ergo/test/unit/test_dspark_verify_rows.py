@@ -12,12 +12,12 @@ step at a time.
 import threading
 import types
 
+import ergo_neuron.model as ergo_model
 import numpy as np
 import pytest
 import torch
-
-import ergo_neuron.model as ergo_model
 from ergo_neuron.model import ErgoAttention
+
 from vllm_neuron.vllm.worker.neuron_slot_mapping import compute_slot_mapping_cpu
 
 W = 2  # DCP ranks (= TP ranks here: one Q head each, one KV head shared)
@@ -54,7 +54,11 @@ class _Group:
 
     def reduce_scatter(self, x, dim=0):
         total = torch.stack(self.comm.exchange(self.rank_in_group, x.float())).sum(0)
-        return total.chunk(self.world_size, dim=dim)[self.rank_in_group].to(x.dtype).contiguous()
+        return (
+            total.chunk(self.world_size, dim=dim)[self.rank_in_group]
+            .to(x.dtype)
+            .contiguous()
+        )
 
     def all_reduce(self, x):
         total = torch.stack(self.comm.exchange(self.rank_in_group, x.float())).sum(0)
@@ -75,9 +79,15 @@ def per_thread_groups(monkeypatch):
 
 def _config(world, window):
     return types.SimpleNamespace(
-        head_dim=D, hidden_size=H, torch_dtype=torch.bfloat16, rms_norm_eps=1e-6,
-        num_attention_heads=world, num_key_value_heads=1, sliding_window=window or 512,
-        is_sliding=lambda i: window is not None, rope_theta=1_000_000.0,
+        head_dim=D,
+        hidden_size=H,
+        torch_dtype=torch.bfloat16,
+        rms_norm_eps=1e-6,
+        num_attention_heads=world,
+        num_key_value_heads=1,
+        sliding_window=window or 512,
+        is_sliding=lambda i: window is not None,
+        rope_theta=1_000_000.0,
     )
 
 
@@ -95,14 +105,26 @@ def _weights(seed, world):
 def _slots(positions, req, table, rank, world):
     out = np.zeros(len(positions), dtype=np.int64)
     compute_slot_mapping_cpu(
-        table.numpy(), out, np.asarray(positions, dtype=np.int64), np.asarray(req, dtype=np.int64),
-        BLOCK, cp_world_size=world, cp_rank=rank, cp_kv_cache_interleave_size=BLOCK,
+        table.numpy(),
+        out,
+        np.asarray(positions, dtype=np.int64),
+        np.asarray(req, dtype=np.int64),
+        BLOCK,
+        cp_world_size=world,
+        cp_rank=rank,
+        cp_kv_cache_interleave_size=BLOCK,
     )
     return torch.from_numpy(out)
 
 
 def _metadata(attn, slots, table):
-    return {attn.layer_name: {"slot_mapping": slots, "block_size": BLOCK, "block_table_tensor": table}}
+    return {
+        attn.layer_name: {
+            "slot_mapping": slots,
+            "block_size": BLOCK,
+            "block_table_tensor": table,
+        }
+    }
 
 
 def _rank(rank, comm, case, results):
@@ -116,22 +138,34 @@ def _rank(rank, comm, case, results):
     def fresh():
         attn = ErgoAttention(_config(world, window), layer_idx=3)
         # Sliding layers are never DCP-sharded; global ones shard over the whole group.
-        assert attn.dcp_size == (1 if window else world) and attn.num_heads_per_rank == 1
-        attn.qkv_proj_weight = torch.nn.Parameter(torch.cat([wq[rank], wk, wv], 1).to(torch.bfloat16))
+        assert (
+            attn.dcp_size == (1 if window else world) and attn.num_heads_per_rank == 1
+        )
+        attn.qkv_proj_weight = torch.nn.Parameter(
+            torch.cat([wq[rank], wk, wv], 1).to(torch.bfloat16)
+        )
         attn.o_proj_weight = torch.nn.Parameter(wo[rank].to(torch.bfloat16))
         attn.q_norm_weight = torch.nn.Parameter(qn.to(torch.bfloat16))
         attn.k_norm_weight = torch.nn.Parameter(kn.to(torch.bfloat16))
         attn.k_cache = torch.zeros(NUM_BLOCKS, 1, BLOCK, D, dtype=torch.bfloat16)
         attn.v_cache = torch.zeros(NUM_BLOCKS, 1, BLOCK, D, dtype=torch.bfloat16)
-        for b, n in enumerate(priors):  # prior tokens, DCP-sharded like the runner writes them
+        for b, n in enumerate(
+            priors
+        ):  # prior tokens, DCP-sharded like the runner writes them
             k, v = prior_kv[b]
-            attn._write_kv(k, v, _slots(range(n), [b] * n, table, rank, attn.dcp_size), BLOCK)
+            attn._write_kv(
+                k, v, _slots(range(n), [b] * n, table, rank, attn.dcp_size), BLOCK
+            )
         return attn
 
     def run(attn, x, pos, req):
-        cos, sin = rope(torch.tensor(pos), torch.bfloat16)  # global layers replace it by identity
+        cos, sin = rope(
+            torch.tensor(pos), torch.bfloat16
+        )  # global layers replace it by identity
         md = _metadata(attn, _slots(pos, req, table, rank, attn.dcp_size), table)
-        return attn.forward_decode(x, torch.tensor(pos, dtype=torch.int32), (cos, sin), md)
+        return attn.forward_decode(
+            x, torch.tensor(pos, dtype=torch.int32), (cos, sin), md
+        )
 
     # Reference: S plain decode steps of one token per request.
     ref = fresh()
@@ -153,9 +187,14 @@ def _case(priors, S, seed=0, world=W, window=None):
     g = torch.Generator().manual_seed(seed + 100)
     table = torch.zeros(len(priors), TABLE, dtype=torch.int32)
     for b in range(len(priors)):
-        table[b] = torch.arange(1 + b * TABLE, 1 + (b + 1) * TABLE)  # block 0 stays the null block
+        table[b] = torch.arange(
+            1 + b * TABLE, 1 + (b + 1) * TABLE
+        )  # block 0 stays the null block
     prior_kv = [
-        ((torch.randn(n, D, generator=g)).to(torch.bfloat16), torch.randn(n, D, generator=g).to(torch.bfloat16))
+        (
+            (torch.randn(n, D, generator=g)).to(torch.bfloat16),
+            torch.randn(n, D, generator=g).to(torch.bfloat16),
+        )
         for n in priors
     ]
     block_x = torch.randn(len(priors), S, H, generator=g).to(torch.bfloat16)
@@ -187,7 +226,10 @@ def _run_ranks(case):
 @pytest.mark.parametrize(
     "priors,S",
     [
-        ([30, 61, 100], 9),  # blocks cross a rank boundary (32) and a virtual-block boundary (64)
+        (
+            [30, 61, 100],
+            9,
+        ),  # blocks cross a rank boundary (32) and a virtual-block boundary (64)
         ([0, 5], 9),  # a rank that holds no prior token yet
         ([64], 2),
         ([45, 77, 3, 90], 8),
@@ -197,16 +239,28 @@ def test_verify_rows_equal_token_by_token_decode(per_thread_groups, priors, S):
     results = _run_ranks(_case(priors, S))
     for rank, (ref_out, rows_out, ref, rows) in enumerate(results):
         assert torch.isfinite(rows_out.float()).all()
-        torch.testing.assert_close(rows_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(
+            rows_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2
+        )
         # Same cache contents: each block token landed once, on its owner rank.
-        assert torch.equal(rows.k_cache[1:], ref.k_cache[1:]), f"K cache differs on rank {rank}"
-        assert torch.equal(rows.v_cache[1:], ref.v_cache[1:]), f"V cache differs on rank {rank}"
+        assert torch.equal(rows.k_cache[1:], ref.k_cache[1:]), (
+            f"K cache differs on rank {rank}"
+        )
+        assert torch.equal(rows.v_cache[1:], ref.v_cache[1:]), (
+            f"V cache differs on rank {rank}"
+        )
 
 
-@pytest.mark.parametrize("priors,S", [([30, 61, 100], 9), ([0, 70], 9), ([45, 77, 3, 90], 8)])
-def test_sliding_layer_verify_block_equals_token_by_token_decode(per_thread_groups, priors, S):
+@pytest.mark.parametrize(
+    "priors,S", [([30, 61, 100], 9), ([0, 70], 9), ([45, 77, 3, 90], 8)]
+)
+def test_sliding_layer_verify_block_equals_token_by_token_decode(
+    per_thread_groups, priors, S
+):
     """The sliding-window layers are not DCP-sharded and take the block as S tokens in one row."""
-    (ref_out, block_out, ref, block), = _run_ranks(_case(priors, S, world=1, window=48))
+    ((ref_out, block_out, ref, block),) = _run_ranks(
+        _case(priors, S, world=1, window=48)
+    )
     assert torch.isfinite(block_out.float()).all()
     torch.testing.assert_close(block_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert torch.equal(block.k_cache[1:], ref.k_cache[1:])
@@ -231,7 +285,11 @@ def test_rows_read_earlier_block_tokens(per_thread_groups):
         ("dspark", "ErgoForCausalLM", True),
         ("dflash", "ErgoForCausalLM", False),  # DFlash's verify path is not row-based
         ("eagle3", "ErgoForCausalLM", False),
-        ("dspark", "LlamaForCausalLM", False),  # its DCP decode takes one token per request
+        (
+            "dspark",
+            "LlamaForCausalLM",
+            False,
+        ),  # its DCP decode takes one token per request
     ],
 )
 def test_platform_allows_dcp_speculation_only_for_row_verify(method, arch, allowed):
@@ -254,11 +312,14 @@ def _dcp_server_config(method, async_scheduling, dcp=8):
             hf_config=ns(num_attention_heads=64),
         ),
         parallel_config=ns(
-            decode_context_parallel_size=dcp, tensor_parallel_size=64,
+            decode_context_parallel_size=dcp,
+            tensor_parallel_size=64,
             cp_kv_cache_interleave_size=32,
         ),
         cache_config=ns(block_size=32),
-        scheduler_config=ns(long_prefill_token_threshold=0, async_scheduling=async_scheduling),
+        scheduler_config=ns(
+            long_prefill_token_threshold=0, async_scheduling=async_scheduling
+        ),
         kv_transfer_config=None,
     )
 
