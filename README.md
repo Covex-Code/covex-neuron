@@ -32,6 +32,11 @@ Preliminary: `Decode buckets 2, 4` was measured against the Dec 5–6 baseline o
   <img alt="Amazon Ergo AgentX P90 tokens per second per user from C1 to C32" src="docs/assets/ergo-agentx-curve-light.svg" width="100%">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ergo-agentx-frontier-dark.svg">
+  <img alt="Amazon Ergo AgentX throughput frontier, tokens per rental dollar, and P90 time to first token across C1 to C32" src="docs/assets/ergo-agentx-frontier-light.svg" width="100%">
+</picture>
+
 ## Architecture
 
 Covex Neuron combines vLLM continuous batching, hybrid sliding-window and global KV-cache context parallelism (DCP), and custom NKI MoE and attention kernels atop the AWS Neuron runtime.
