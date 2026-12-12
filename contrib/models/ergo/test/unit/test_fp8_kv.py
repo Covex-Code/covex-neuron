@@ -22,27 +22,27 @@ D = 128
 NUM_BLOCKS = 12
 
 
-def _attn(packed: bool, fp8: bool, scale: float = 1.0):
+def _attn(packed: bool, fp8: bool, scale: float = 1.0, block=BLOCK, num_blocks=NUM_BLOCKS):
     """The parts of ErgoAttention that _write_kv reads, with empty caches."""
     dtype = FP8 if fp8 else torch.bfloat16
-    k_shape = (NUM_BLOCKS, 1, BLOCK // 2, D, 2) if packed else (NUM_BLOCKS, 1, BLOCK, D)
+    k_shape = (num_blocks, 1, block // 2, D, 2) if packed else (num_blocks, 1, block, D)
     return types.SimpleNamespace(
         num_kv_heads_per_rank=1,
         head_dim=D,
         k_cache=torch.zeros(k_shape, dtype=dtype),
-        v_cache=torch.zeros(NUM_BLOCKS, 1, BLOCK, D, dtype=dtype),
+        v_cache=torch.zeros(num_blocks, 1, block, D, dtype=dtype),
         k_scale=torch.full((1, 1), scale, dtype=torch.bfloat16),
         v_scale=torch.full((1, 1), scale, dtype=torch.bfloat16),
         fp8_packed=packed,
     )
 
 
-def _write(attn, k, v, slots, prescaled=False):
-    ErgoAttention._write_kv(attn, k.unsqueeze(0), v.unsqueeze(0), slots, BLOCK, prescaled)
+def _write(attn, k, v, slots, prescaled=False, block=BLOCK):
+    ErgoAttention._write_kv(attn, k.unsqueeze(0), v.unsqueeze(0), slots, block, prescaled)
 
 
-def _slots(block, start, n):
-    return torch.arange(start, start + n) + block * BLOCK
+def _slots(block, start, n, block_size=BLOCK):
+    return torch.arange(start, start + n) + block * block_size
 
 
 def _bytes(t):
@@ -73,12 +73,12 @@ def test_packed_write_matches_plain_layout():
     assert _bytes(got[[3 - 1, 5 - 1, 7 - 1]]).any()  # the written blocks are not all zero
 
 
-def _fill(attn, k, v, block_ids):
+def _fill(attn, k, v, block_ids, block=BLOCK):
     """Write len(k) tokens into consecutive slots of the given blocks, in two chunks."""
-    slots = torch.cat([_slots(b, 0, BLOCK) for b in block_ids])[: k.shape[0]]
+    slots = torch.cat([_slots(b, 0, block, block) for b in block_ids])[: k.shape[0]]
     cut = 37  # odd, so the second chunk starts in the middle of a slot pair
-    _write(attn, k[:cut], v[:cut], slots[:cut])
-    _write(attn, k[cut:], v[cut:], slots[cut:])
+    _write(attn, k[:cut], v[:cut], slots[:cut], block=block)
+    _write(attn, k[cut:], v[cut:], slots[cut:], block=block)
 
 
 def _rel_err(a, b):
@@ -116,7 +116,8 @@ def test_sliding_prefill_reads_packed_cache(scale):
             scale=scaling / k_scale_float, sliding_window=512, tp_q=True, tp_out=True,
             fp8_packed=packed,
         )
-        return out / k_scale_float if k_scale_float != 1.0 else out  # Ergo divides by v_scale_float
+        # Ergo divides by v_scale_float; here the K and V scales are equal, so k_scale_float is the same value.
+        return out / k_scale_float if k_scale_float != 1.0 else out
 
     ref = run(bf16, False, 1.0)
     want = run(rounded, False, 1.0)
@@ -304,3 +305,154 @@ def test_set_kv_cache_scales_keeps_every_form_consistent(k_scale, v_scale):
     assert (attn.k_scale_float, attn.v_scale_float) == (k_scale, v_scale)
     assert attn.k_dequant.shape == (128, 1) and attn.k_dequant.dtype == torch.float32
     assert torch.all(attn.k_dequant == 1.0 / k_scale) and torch.all(attn.v_dequant == 1.0 / v_scale)
+
+
+# -- --kv-cache-dtype-skip-layers sliding_window: BF16 sliding layers at block 16 ------------------
+
+
+def _causal_reference(q, k, v, prior, scaling):
+    """softmax(q k^T) v over the first prior + i + 1 tokens for query i; [Nh, D, S_q] like tp_out=True."""
+    s_q = q.shape[1]
+    scores = torch.einsum("hqd,kd->hqk", q.float(), k.float()) * scaling
+    q_pos = prior + torch.arange(s_q).view(s_q, 1)
+    k_pos = torch.arange(k.shape[0]).view(1, -1)
+    scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+    out = torch.einsum("hqk,kd->hqd", scores.softmax(-1), v.float())
+    return out.transpose(1, 2)
+
+
+@pytest.mark.parametrize("block", [16, 32])
+def test_sliding_bf16_prefill_at_block_16_and_32(block):
+    """segmented_attention on a BF16 cache (a sliding layer under the skip flag) at both block sizes."""
+    torch.manual_seed(5)
+    prior, s_q, n_heads = 64, 64, 2
+    tokens = prior + s_q
+    k = torch.randn(tokens, D, dtype=torch.bfloat16)
+    v = torch.randn(tokens, D, dtype=torch.bfloat16)
+    q = torch.randn(n_heads, s_q, D, dtype=torch.bfloat16)
+    block_ids = [2, 4, 6, 9, 11, 13, 15, 17][: tokens // block]
+    attn = _attn(packed=False, fp8=False, block=block, num_blocks=20)
+    _fill(attn, k, v, block_ids, block=block)
+    scaling = 1.0 / math.sqrt(D)
+    got = NF.segmented_attention(
+        q, k_cache=attn.k_cache, v_cache=attn.v_cache,
+        block_tables=torch.tensor([block_ids], dtype=torch.int32),
+        prior_tokens=torch.full((n_heads, 1), prior, dtype=torch.int32), block_size=block,
+        kv_segment_size=2048, scale=scaling, sliding_window=512, tp_q=True, tp_out=True,
+        fp8_packed=False,
+    )
+    want = _causal_reference(q, k, v, prior, scaling)
+    assert _rel_err(got, want) < 2e-2
+
+
+def test_sliding_bf16_decode_same_at_block_16_and_32():
+    """attention_decode on the same BF16 tokens paged at block 16 and at block 32 (128-slot tables)."""
+    torch.manual_seed(6)
+    H, B = 256, 2
+    priors = [45, 70]
+    data = [(torch.randn(n, D, dtype=torch.bfloat16), torch.randn(n, D, dtype=torch.bfloat16)) for n in priors]
+    X = torch.randn(B, 1, H, dtype=torch.bfloat16)
+    W_qkv = (torch.randn(H, 3 * D) / math.sqrt(H)).to(torch.bfloat16)
+    W_o = (torch.randn(D, H) / math.sqrt(D)).to(torch.bfloat16)
+    ones = torch.ones(1, D, dtype=torch.bfloat16)
+    pos = torch.tensor(priors, dtype=torch.float32).view(B, 1)
+
+    def run(block):
+        per_seq = 128 // block
+        tables = [[1 + r * per_seq + j for j in range(per_seq)] for r in range(B)]
+        attn = _attn(packed=False, fp8=False, block=block, num_blocks=1 + B * per_seq)
+        for (k, v), ids in zip(data, tables):
+            _fill(attn, k, v, ids, block=block)
+        out, _, _ = NF.attention_decode(
+            X=X, X_hidden_dim_actual=H, rmsnorm_X_enabled=False, W_qkv=W_qkv, bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=1e-6,
+            rmsnorm_QK_pre_rope_W_Q=ones, rmsnorm_QK_pre_rope_W_K=ones,
+            rmsnorm_QK_post_rope_enabled=False, cos=None, sin=None, rope_contiguous_layout=True,
+            K_cache_transposed=False, active_blocks_table=torch.tensor(tables, dtype=torch.int32),
+            K_cache=attn.k_cache.squeeze(1), V_cache=attn.v_cache.squeeze(1), pos_ids=pos,
+            softmax_scale=1.0 / math.sqrt(D), update_cache=False, W_out=W_o, bias_out=None,
+            transposed_out=False, out_in_sb=False, k_scale=None, v_scale=None, fp8_packed=False,
+        )
+        return out
+
+    b16, b32 = run(16), run(32)
+    assert torch.isfinite(b16.float()).all()
+    assert _rel_err(b16, b32) < 1e-2
+
+
+def _scale_model(n_layers=8, every=4):
+    """Layers as _load_kv_cache_scales sees them; set_kv_cache_scales injects non-1 scales (2, 0.5)."""
+    layers = []
+    for i in range(n_layers):
+        attn = types.SimpleNamespace(
+            layer_idx=i,
+            sliding_window=None if (i + 1) % every == 0 else 512,
+            k_scale=None, v_scale=None, k_scale_float=1.0, v_scale_float=1.0,
+            k_dequant=None, v_dequant=None,
+        )
+        attn.set_kv_cache_scales = (
+            lambda k, v, device, a=attn: ErgoAttention.set_kv_cache_scales(a, 2.0, 0.5, device)
+        )
+        layers.append(types.SimpleNamespace(self_attn=attn))
+    return types.SimpleNamespace(model=types.SimpleNamespace(layers=layers))
+
+
+@pytest.mark.parametrize(
+    "cache_dtype, skip, scaled",
+    [
+        ("fp8_e4m3", ["sliding_window"], "global"),
+        ("fp8_e4m3", [], "all"),
+        ("auto", ["sliding_window"], "none"),
+        ("auto", [], "none"),
+    ],
+)
+def test_kv_scales_only_on_fp8_layers(monkeypatch, cache_dtype, skip, scaled):
+    import vllm.config
+
+    from ergo_neuron.model import ErgoForCausalLM
+
+    config = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(cache_dtype=cache_dtype, kv_cache_dtype_skip_layers=skip)
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: config)
+    model = _scale_model()
+    ErgoForCausalLM._load_kv_cache_scales(model, "cpu")
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        is_global = attn.sliding_window is None
+        want = scaled == "all" or (scaled == "global" and is_global)
+        if want:
+            assert (attn.k_scale_float, attn.v_scale_float) == (2.0, 0.5)
+            assert attn.k_scale is not None and attn.k_dequant is not None
+        else:
+            # A BF16 layer keeps scale 1.0 and no write multipliers or dequant tensors.
+            assert (attn.k_scale_float, attn.v_scale_float) == (1.0, 1.0)
+            assert attn.k_scale is None and attn.k_dequant is None
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dcp_decode_ownership_with_interleave_32(monkeypatch, rank):
+    """Global FP8 layers keep block 32 = DCP interleave 32: _dcp_decode_mask's per-rank token counts and owner."""
+    W, block = 2, BLOCK
+    priors = [0, 31, 32, 63, 64, 100, 200]
+    captured = {}
+
+    def fake_mask(**kwargs):
+        captured.update(kwargs)
+        return torch.zeros(1)
+
+    monkeypatch.setattr(NF, "gen_attention_decode_mask", fake_mask)
+    attn = types.SimpleNamespace(
+        dcp_size=W,
+        dcp_group=types.SimpleNamespace(rank_in_group_tensor=torch.tensor(rank)),
+        num_heads_per_rank=1,
+    )
+    B = len(priors)
+    positions = torch.tensor(priors, dtype=torch.int32)
+    ErgoAttention._dcp_decode_mask(attn, positions, {}, B, 1, block, 4 * block)
+    # Token t lives on rank (t // block) % W; the new token at position n goes to the owner of n.
+    want_local = [sum(1 for t in range(n) if (t // block) % W == rank) for n in priors]
+    want_owner = [float((n // block) % W == rank) for n in priors]
+    assert captured["local_filled_slots"].view(-1).tolist() == want_local
+    assert captured["dcp_active_mask"].view(-1).tolist() == want_owner
+    assert captured["block_len"] == block
