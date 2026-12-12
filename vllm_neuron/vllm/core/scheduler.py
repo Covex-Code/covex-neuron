@@ -51,6 +51,51 @@ logger = logging.getLogger(__name__)
 _BLOCKED_PREFILL_MAX_HOLD_STEPS = 32
 
 
+def _dcp_bucket_stride(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> int:
+    """Return the DCP stride of the prefill buckets: DCP size x the sharded block size.
+
+    The model runner uses DCP size x ``cache_config.block_size`` of the worker
+    (the block size of the DCP-sharded, full-attention groups). Before it builds
+    the scheduler, the engine core sets ``cache_config.block_size`` to the
+    smallest group block size. With --kv-cache-dtype-skip-layers the groups can
+    differ (Ergo: FP8 global at 32, BF16 sliding at 16), so take the block size
+    from the DCP-sharded groups, or the two bucket lists would differ.
+
+    Args:
+        vllm_config: The engine's vLLM config.
+        kv_cache_config: The KV cache config the scheduler is built with.
+
+    Returns:
+        1 without DCP; else DCP size x the largest DCP-sharded group block size
+        (``cache_config.block_size`` if no group is DCP-sharded).
+
+    Example:
+        >>> # DCP 8, groups: full attention (sharded) 32, sliding windows 16
+        >>> _dcp_bucket_stride(vllm_config, kv_cache_config)
+        256
+    """
+    from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
+
+    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+    if dcp_size <= 1:
+        return 1
+    # vLLM 0.29 shards only full-attention groups under DCP; sliding-window
+    # groups stay replicated (patches/dcp_sliding_window_patch.py).
+    sharded_block_sizes = [
+        group.kv_cache_spec.block_size
+        for group in kv_cache_config.kv_cache_groups
+        if dcp_world_size_for_kv_cache_spec(group.kv_cache_spec, dcp_size) > 1
+    ]
+    block_size = (
+        max(sharded_block_sizes)
+        if sharded_block_sizes
+        else vllm_config.cache_config.block_size
+    )
+    return dcp_size * block_size
+
+
 def _kv_capacity_guidance() -> str:
     """Return capacity guidance for the active KV budget policy."""
     headroom_env = envs.get_kv_headroom_env()
@@ -263,10 +308,7 @@ class NeuronScheduler(Scheduler):
             else None
         )
 
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        dcp_stride = (
-            dcp_size * vllm_config.cache_config.block_size if dcp_size > 1 else 1
-        )
+        dcp_stride = _dcp_bucket_stride(vllm_config, kv_cache_config)
         self.num_batched_tokens_buckets = resolve_num_batched_tokens_buckets(
             max_num_batched_tokens,
             configured_buckets=neuron_config.get("num_batched_tokens_buckets"),

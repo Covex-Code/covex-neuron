@@ -302,6 +302,9 @@ class ErgoAttention(nn.Module):
         self.q_norm_weight = nn.Parameter(torch.ones(self.head_dim, dtype=self.dtype))
         self.k_norm_weight = nn.Parameter(torch.ones(self.head_dim, dtype=self.dtype))
 
+        # (cache dtype, packed K) when the runner binds this layer's FP8 cache as a
+        # BF16 carrier (--kv-cache-dtype-skip-layers); None otherwise.
+        self._kv_view = None
         self.k_cache = None
         self.v_cache = None
         self.k_scale = None
@@ -317,6 +320,39 @@ class ErgoAttention(nn.Module):
         self.k_dequant = None
         self.v_dequant = None
         self._setup_weight_loaders(nq, nkv)
+
+    # The cache tensors are stored in _k_store / _v_store. For a layer bound as a
+    # BF16 carrier ([nb, heads, block // 2, D] bf16 = the same bytes as the FP8
+    # cache), k_cache / v_cache reinterpret it here, inside the traced graph, so the
+    # graph input keeps one dtype per buffer.
+    @property
+    def k_cache(self):
+        c = self._k_store
+        if c is None or self._kv_view is None:
+            return c
+        dtype, packed = self._kv_view
+        k = c.view(dtype)  # [nb, heads, block // 2, 2 * D]
+        nb, h, half, d2 = k.shape
+        if packed:
+            return k.view(nb, h, half, d2 // 2, 2)
+        return k.view(nb, h, half * 2, d2 // 2)
+
+    @k_cache.setter
+    def k_cache(self, value):
+        self._k_store = value
+
+    @property
+    def v_cache(self):
+        c = self._v_store
+        if c is None or self._kv_view is None:
+            return c
+        v = c.view(self._kv_view[0])
+        nb, h, half, d2 = v.shape
+        return v.view(nb, h, half * 2, d2 // 2)
+
+    @v_cache.setter
+    def v_cache(self, value):
+        self._v_store = value
 
     def set_kv_cache_scales(self, k_scale: float, v_scale: float, device) -> None:
         """Set every form of the K/V cache scales together.
@@ -756,6 +792,10 @@ class ErgoModel(nn.Module):
 
 
 class ErgoForCausalLM(nn.Module):
+    # --kv-cache-dtype-skip-layers: _load_kv_cache_scales and the attention
+    # read/write follow kv_cache_dtype_for_layer per layer (the runner checks this).
+    supports_kv_cache_dtype_skip_layers = True
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
@@ -859,11 +899,14 @@ class ErgoForCausalLM(nn.Module):
             if name not in kv_caches:
                 raise KeyError(f"KV cache for layer {name} not initialized")
             k_cache, v_cache = kv_caches[name][0], kv_caches[name][1]
-            layer.self_attn.k_cache = k_cache
-            layer.self_attn.v_cache = v_cache
+            attn = layer.self_attn
+            # FP8 layer bound as a BF16 carrier (runner, --kv-cache-dtype-skip-layers).
+            attn._kv_view = getattr(self, "_kv_cache_views", {}).get(name)
+            attn.k_cache = k_cache
+            attn.v_cache = v_cache
             # The runner allocates K one dim higher (swizzled pairs) when
             # neuron_config fp8_packed_kv is set with an FP8 KV cache.
-            layer.self_attn.fp8_packed = k_cache.dim() == v_cache.dim() + 1
+            attn.fp8_packed = attn.k_cache.dim() == attn.v_cache.dim() + 1
 
     # -- weights --------------------------------------------------------------
 
@@ -948,10 +991,19 @@ class ErgoForCausalLM(nn.Module):
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            kv_cache_dtype_for_layer,
+        )
 
-        if get_current_vllm_config().cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
-            return
+        cache_config = get_current_vllm_config().cache_config
         for layer in self.model.layers:
+            attn = layer.self_attn
+            # Only layers whose KV cache is quantized (the same rule as the runner's
+            # specs). A BF16 layer (--kv-cache-dtype-skip-layers) keeps no scales,
+            # so its read never divides by a scale its write did not apply.
+            dtype = kv_cache_dtype_for_layer(cache_config, attn.layer_idx, attn.sliding_window)
+            if dtype not in QUANTIZED_KV_CACHE_DTYPES:
+                continue
             # The checkpoint has no KV scales; a calibrated loader would pass them here.
-            layer.self_attn.set_kv_cache_scales(1.0, 1.0, device)
+            attn.set_kv_cache_scales(1.0, 1.0, device)
