@@ -75,10 +75,29 @@ def test_validated_configuration_passes(caplog):
 
 
 @pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
-def test_packed_fp8_kv_cache_passes(kv, caplog):
+def test_packed_fp8_kv_cache_with_bf16_sliding_layers_passes(kv, caplog):
     with caplog.at_level(logging.WARNING):
-        validate(hf_config(), tp=64, dcp=8, kv_cache_dtype=kv, fp8_packed_kv=True)
+        validate(
+            hf_config(), tp=64, dcp=8, kv_cache_dtype=kv, fp8_packed_kv=True,
+            kv_cache_dtype_skip_layers=["sliding_window"],
+        )
     assert "untested" not in caplog.text
+
+
+@pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
+@pytest.mark.parametrize("skip", [[], ["3", "7"]])
+def test_fp8_kv_cache_on_sliding_layers_is_refused(kv, skip):
+    # All-layer FP8 (or skipping only some indices) would put sliding-window KV in FP8.
+    with pytest.raises(ValueError, match="--kv-cache-dtype-skip-layers sliding_window"):
+        validate(
+            hf_config(), tp=64, dcp=8, kv_cache_dtype=kv, fp8_packed_kv=True,
+            kv_cache_dtype_skip_layers=skip,
+        )
+
+
+@pytest.mark.parametrize("skip", [[], ["sliding_window"]])
+def test_bf16_kv_cache_ignores_skip_layers(skip):
+    validate(hf_config(), tp=64, dcp=8, kv_cache_dtype="auto", kv_cache_dtype_skip_layers=skip)
 
 
 @pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])

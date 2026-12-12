@@ -20,6 +20,8 @@ SUPPORTED_KV_CACHE_DTYPES = ("auto", "bfloat16")
 # an FP8 K cache in the packed layout. e5m2 is excluded (the packed layout
 # reinterprets e4m3fn bit pairs as BF16).
 PACKED_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
+# FP8 KV is for the global layers only: the sliding-window layers keep BF16 KV.
+FP8_KV_SKIP_LAYERS_FLAG = "--kv-cache-dtype-skip-layers sliding_window"
 
 
 def validate(
@@ -29,6 +31,7 @@ def validate(
     kv_cache_dtype: str,
     lnc: int = 2,
     fp8_packed_kv: bool = False,
+    kv_cache_dtype_skip_layers: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Raise ValueError, with the fix, for settings Ergo cannot run with; warn for untested ones."""
     if lnc != 2:
@@ -52,6 +55,15 @@ def validate(
             f"(prefix caching and DCP need segmented prefill, which cannot read a "
             f"non-packed FP8 cache). Add 'fp8_packed_kv': true to neuron_config, "
             f"or use --kv-cache-dtype auto."
+        )
+    if (
+        kv_cache_dtype in PACKED_FP8_KV_CACHE_DTYPES
+        and "sliding_window" not in (kv_cache_dtype_skip_layers or ())
+    ):
+        raise ValueError(
+            f"Ergo keeps the sliding-window layers' KV cache in BF16; FP8 KV is for the "
+            f"global layers only. Add {FP8_KV_SKIP_LAYERS_FLAG} to --kv-cache-dtype "
+            f"{kv_cache_dtype}, or use --kv-cache-dtype auto."
         )
     if (
         kv_cache_dtype not in SUPPORTED_KV_CACHE_DTYPES
@@ -136,12 +148,14 @@ class ErgoForCausalLM(nn.Module):
 
         if neuron_config is None:
             neuron_config = text_neuron_config
+        cache_config = get_current_vllm_config().cache_config
         validate(
             hf_config,
             tp=get_tp_group().world_size,
             dcp=get_dcp_group().world_size,
-            kv_cache_dtype=get_current_vllm_config().cache_config.cache_dtype,
+            kv_cache_dtype=cache_config.cache_dtype,
             lnc=get_logical_nc_config(),
             fp8_packed_kv=bool(getattr(neuron_config, "fp8_packed_kv", False)),
+            kv_cache_dtype_skip_layers=cache_config.kv_cache_dtype_skip_layers,
         )
         return Model.from_configs(hf_config, neuron_config)
