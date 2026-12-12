@@ -741,11 +741,16 @@ def _fp8_kv_carrier_mode() -> str:
     reinterprets it as FP8 with a same-width bitcast. ``bf16``: a BF16 view of the same
     bytes; the model narrows it to FP8 in the graph, which the device compiler rejects at
     2,048 or more blocks (12-12 probe). Kept only to compare against the uint8 carrier.
+    ``separate``: a uint8 tensor over its own allocation, not the bytes of the BF16 layers,
+    so no two graph inputs overlap at all. It costs one extra buffer per FP8 layer (not in
+    vLLM's block budget) and is the fallback if the device shows that two mutated inputs
+    over the same bytes do not both keep their writes (probe case q5_alias_pair_u8_bf16).
     """
     mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "uint8").strip().lower()
-    if mode not in ("uint8", "bf16"):
+    if mode not in ("uint8", "bf16", "separate"):
         raise ValueError(
-            f"VLLM_NEURON_FP8_KV_CARRIER={mode!r} is not a carrier. Use 'uint8' or 'bf16'."
+            f"VLLM_NEURON_FP8_KV_CARRIER={mode!r} is not a carrier. "
+            "Use 'uint8', 'bf16' or 'separate'."
         )
     return mode
 
@@ -11269,6 +11274,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _packed_k_views[key] = view
             return view
 
+        # raw buffer id -> dtypes of the layers that use it (an FP8 layer needs a carrier
+        # only when a layer of another dtype uses the same bytes)
+        _raw_layer_dtypes: dict[int, set] = {}
+        for _group in kv_cache_config.kv_cache_groups:
+            _dtype = getattr(_group.kv_cache_spec, "dtype", None)
+            for _name in _group.layer_names:
+                _raw = kv_cache_raw_tensors.get(_name)
+                if _raw is not None:
+                    _raw_layer_dtypes.setdefault(id(_raw), set()).add(_dtype)
+
         # Build KV caches per group
         kv_caches = {}
         # layer name -> (cache dtype, packed K) for FP8 layers bound as carriers
@@ -11328,12 +11343,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         and kv_cache_spec.dtype.itemsize == 1
                     ):
                         carrier_mode = _fp8_kv_carrier_mode()
-                        if carrier_mode == "bf16" and block_size % 2:
+                        if len(_raw_layer_dtypes[id(raw_tensor)]) < 2:
+                            # No BF16 layer uses these bytes: bind the FP8 cache
+                            # directly, there is no AOT dtype conflict to avoid.
                             carrier_mode = None
-                    if carrier_mode == "uint8":
+                        elif carrier_mode == "bf16" and block_size % 2:
+                            carrier_mode = None
+                    if carrier_mode in ("uint8", "separate"):
                         raw_u8 = _u8_alias_raws.get(id(raw_tensor))
                         if raw_u8 is None:
-                            raw_u8 = _byte_alias_with_own_storage(raw_tensor)
+                            if carrier_mode == "uint8":
+                                raw_u8 = _byte_alias_with_own_storage(raw_tensor)
+                            else:
+                                raw_u8 = torch.zeros(
+                                    raw_tensor.numel(),
+                                    dtype=torch.uint8,
+                                    device=raw_tensor.device,
+                                )
                             _u8_alias_raws[id(raw_tensor)] = raw_u8
                         k_cache, v_cache, typed_tensor = _shared_kv_slices(
                             raw_u8, torch.uint8, kv_shape

@@ -109,9 +109,14 @@ two mutated inputs of different dtypes over one storage object. The runner there
 tensor over a second storage object of the same bytes (a DLPack alias), and the model bitcasts it to FP8 with a
 same-width view; no graph bitcasts a cache between widths. `VLLM_NEURON_FP8_KV_CARRIER=bf16` selects the earlier BF16
 carrier, which needs a width-changing bitcast of the cache and did not compile at 2,048 or more blocks on trn2. The
-uint8 layout is checked on CPU only: whether a neuron tensor can be aliased this way, and whether the compiled graph
-writes two inputs over the same bytes in place, are not yet checked on a device (the runner stops with an error if the
-alias cannot be made).
+uint8 layout is checked on CPU only. Two things need a device: whether a neuron tensor can be aliased this way (the
+runner stops with an error if not), and whether the compiled graph writes both inputs over the same bytes in place.
+The second is a real risk: AOTAutograd merges same-dtype views of one base into a single input but cannot merge the
+uint8 alias with the BF16 views, and a backend that writes each mutated input back as a whole tensor would lose one of
+the two writes (CPU `aot_eager` does; see `test_whole_tensor_write_back_loses_a_write_when_two_inputs_overlap`). Run the
+probe case `q5_alias_pair_u8_bf16` before serving. If it fails, `VLLM_NEURON_FP8_KV_CARRIER=separate` binds the FP8
+layers to their own uint8 allocation so no two inputs overlap; it costs one extra buffer per FP8 layer that vLLM's block
+budget does not count. An FP8 layer whose buffer no BF16 layer uses is bound directly, with no carrier.
 
 ## Compatibility Matrix
 
