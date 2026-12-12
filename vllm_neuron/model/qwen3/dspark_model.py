@@ -1,0 +1,569 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3-based DSpark drafter (vLLM ``qwen3_dspark``), with its KV in a per-request ring.
+
+DSpark drafts ``K`` tokens per request in one pass of its decoder layers, then
+adds a dependency between them with a low-rank Markov head sampled left to
+right. The math follows vLLM 0.32 ``model_executor/models/qwen3_dspark.py`` and
+``v1/worker/gpu/spec_decode/dspark/speculator.py`` (``sample_from_anchor``):
+
+* Context: each target token's auxiliary hidden states ``[n * H]`` go through
+  ``hidden_norm(fc(.))`` and each draft layer's K/V projection, ``k_norm`` and
+  RoPE at the token's position. Only K/V are kept.
+* Query block: ``[anchor, mask x (K - 1)]`` at positions ``s .. s + K - 1``,
+  where the anchor is the token the target sampled last and ``s`` its position.
+  Every query predicts the next token. The block attends causally: a query reads
+  the context and the block rows at or before its own position, within the
+  sliding window (all checkpoint layers are ``sliding_attention``).
+* Drafts: ``logits_i = lm_head(h_i) + markov_w2(markov_w1[prev])``, greedy, with
+  ``prev`` the anchor for ``i = 0`` and draft ``i - 1`` after.
+
+Embedding and LM head come from the target (the checkpoint has neither). The
+confidence head of the checkpoint is not loaded.
+
+Draft KV does not live in vLLM's paged cache. Each tracked request owns one
+slot of a ring ``[slots + 1, RING, kv_heads, head_dim]`` per layer; a token at
+position ``p`` is stored at ``p % RING`` and ``ring_pos`` keeps ``p``. A read
+masks by stored position (``qpos - window < pos <= qpos``), so rows of rejected
+drafts need no rollback: they are either overwritten by the next block or lie
+above every later query. The last slot is scratch: rows that must not be stored
+(batch padding, context rows that fall out of the window within one write) go
+there and are never read by a real request. ``RING = window + block_size``, so
+writing a block never evicts a position its own anchor still reads.
+"""
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+from vllm.distributed.parallel_state import get_tp_group
+
+import vllm_neuron.nn as neuron_nn
+from vllm_neuron.model.kv_cache import KVSpec
+from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.model.qwen3.config import DFlashConfig
+from vllm_neuron.model.qwen3.dflash_model import (
+    DFlashQwen3ForCausalLM,
+    DFlashQwen3Model,
+    _correct_target_positions_for_async,
+    _current_seq_lens,
+    _rotate_half,
+)
+from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
+from vllm_neuron.parallel.neuron_parallel_state import try_get_rank_in_group_tensor
+from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+
+# Position of an empty ring row. Far below any window start, and an int32
+# (an int64 sentinel such as -2**40 wraps on device and looks like position 0).
+RING_EMPTY = -(1 << 30)
+
+# Checkpoint tensors this implementation does not use.
+_UNUSED_CHECKPOINT_PREFIXES = ("confidence_head.", "mask_embedding")
+
+
+@dataclass
+class DSparkConfig(DFlashConfig):
+    """Config of a Qwen3 DSpark draft checkpoint (``DSparkDraftModel``)."""
+
+    block_size: int = 8
+    mask_token_id: int | None = 4
+    markov_rank: int = 256
+    # Ring geometry, set by the proposer on the HF config before construction.
+    dspark_window: int = 4096
+    dspark_ring_slots: int = 1
+
+    @classmethod
+    def from_configs(cls, hf_config, neuron_config: NeuronConfig = None):
+        config_dict = (
+            hf_config.to_dict() if hasattr(hf_config, "to_dict") else dict(hf_config)
+        )
+        if getattr(hf_config, "torch_dtype", None) is not None:
+            config_dict["torch_dtype"] = hf_config.torch_dtype
+        nested = config_dict.get("dflash_config", {}) or {}
+        if "markov_rank" in nested:
+            config_dict["markov_rank"] = nested["markov_rank"]
+        return super().from_configs(config_dict, neuron_config)
+
+
+def dspark_ring_window(draft_hf_config, requested: int | None) -> int:
+    """Return the draft attention window: ``requested``, capped by the trained window.
+
+    Args:
+        draft_hf_config: Draft model Hugging Face configuration.
+        requested: Window asked for (``VLLM_NEURON_DSPARK_WINDOW``), or None.
+
+    Returns:
+        The window in tokens.
+
+    Example:
+        >>> from types import SimpleNamespace
+        >>> dspark_ring_window(SimpleNamespace(sliding_window=32768), 4096)
+        4096
+        >>> dspark_ring_window(SimpleNamespace(sliding_window=1024), 4096)
+        1024
+    """
+    trained = getattr(draft_hf_config, "sliding_window", None)
+    if requested is not None and requested <= 0:
+        raise ValueError(
+            f"VLLM_NEURON_DSPARK_WINDOW must be a positive number of tokens, got {requested} "
+            f"(unset means 4096; the checkpoint was trained with {trained})"
+        )
+    window = requested if requested is not None else trained
+    if window is None:
+        raise ValueError("DSpark needs a draft window: set VLLM_NEURON_DSPARK_WINDOW")
+    return min(window, trained) if trained else window
+
+
+class DSparkQwen3Model(DFlashQwen3Model):
+    """DFlash backbone with causal, windowed block attention over a KV ring."""
+
+    def __init__(self, config: DSparkConfig, start_layer_idx: int = 0):
+        super().__init__(config, start_layer_idx=start_layer_idx)
+        self.window = config.dspark_window
+        self.ring_len = config.dspark_window + config.block_size
+        self.num_slots = config.dspark_ring_slots
+        self.scratch_slot = config.dspark_ring_slots
+        # The ring and the fused context K/V weight live on the device next to the weights. As non-persistent
+        # buffers they are counted by model.buffers(), which the worker subtracts from the KV budget, and they
+        # stay out of the state dict.
+        for i in range(len(self.layers)):
+            self.register_buffer(f"k_ring_{i}", None, persistent=False)
+            self.register_buffer(f"v_ring_{i}", None, persistent=False)
+        self.register_buffer("ring_pos", None, persistent=False)
+        self.register_buffer("_fused_kv_weight", None, persistent=False)
+
+    @property
+    def k_ring(self) -> list[torch.Tensor] | None:
+        if self.ring_pos is None:
+            return None
+        return [getattr(self, f"k_ring_{i}") for i in range(len(self.layers))]
+
+    @property
+    def v_ring(self) -> list[torch.Tensor] | None:
+        if self.ring_pos is None:
+            return None
+        return [getattr(self, f"v_ring_{i}") for i in range(len(self.layers))]
+
+    def ring_bytes(self) -> int:
+        """Device bytes of the ring (K, V and positions) on this rank."""
+        if self.ring_pos is None:
+            return 0
+        return self.ring_pos.nbytes + sum(t.nbytes for t in self.k_ring + self.v_ring)
+
+    # -- ring --------------------------------------------------------------
+
+    def allocate_ring(self, device: torch.device) -> None:
+        """Allocate the ring (every row empty) and the fused context K/V weight."""
+        attn0 = self.layers[0].self_attn
+        shape = (
+            self.num_slots + 1,
+            self.ring_len,
+            attn0.num_key_value_heads_per_rank,
+            attn0.head_dim,
+        )
+        dtype = self.config.torch_dtype
+        for i in range(len(self.layers)):
+            setattr(self, f"k_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
+            setattr(self, f"v_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
+        self.ring_pos = torch.full(
+            (self.num_slots + 1, self.ring_len),
+            RING_EMPTY,
+            dtype=torch.int32,
+            device=device,
+        )
+        self._build_fused_kv_buffers()
+
+    def free_slot(self, slot: int) -> None:
+        """Mark every row of ``slot`` empty, for the request that takes it next."""
+        self.ring_pos[slot].fill_(RING_EMPTY)
+
+    def _ring_write(self, layer: int, slots, positions, k, v) -> None:
+        """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer."""
+        idx = (slots.long(), (positions % self.ring_len).long())
+        self.k_ring[layer].index_put_(idx, k.to(self.k_ring[layer].dtype))
+        self.v_ring[layer].index_put_(idx, v.to(self.v_ring[layer].dtype))
+        self.ring_pos.index_put_(idx, positions.to(torch.int32))
+
+    @torch.no_grad()
+    def write_context_kv_to_ring(
+        self, context_states, context_positions, context_slots
+    ):
+        """Project target auxiliary states into every draft layer's ring.
+
+        Args:
+            context_states: ``[C, n * H]`` target auxiliary hidden states.
+            context_positions: ``[C]`` position of each context token.
+            context_slots: ``[C]`` ring slot of each token; the scratch slot for a
+                token that must not be stored.
+        """
+        L = len(self.layers)
+        attn0 = self.layers[0].self_attn
+        nkv, hd = attn0.num_key_value_heads_per_rank, attn0.head_dim
+        C = context_states.shape[0]
+        ctx = self.hidden_norm(self.fc(context_states.to(self.config.torch_dtype)))
+        kv = nn.functional.linear(ctx, self._fused_kv_weight).view(C, L, 2, nkv, hd)
+        cos, sin = self.rotary_emb(
+            context_positions, device=ctx.device, dtype=ctx.dtype
+        )
+        cos, sin = cos[:, None, :], sin[:, None, :]
+        for i, layer in enumerate(self.layers):
+            k = layer.self_attn.k_norm(kv[:, i, 0])
+            k = k * cos + _rotate_half(k) * sin
+            self._ring_write(i, context_slots, context_positions, k, kv[:, i, 1])
+
+    # -- block forward -----------------------------------------------------
+
+    def _ring_attention(self, i, attn, x, cos, sin, ring_slots, positions):
+        """Causal windowed attention of a query block over its request's ring.
+
+        ``x`` is ``[B * N, H]`` (normed layer input), ``N`` queries per request.
+        The block's own K/V are stored first, then every query reads the ring.
+        """
+        B = ring_slots.shape[0]
+        T = x.shape[0]
+        N = T // B
+        nh, nkv, hd = (
+            attn.num_attention_heads_per_rank,
+            attn.num_key_value_heads_per_rank,
+            attn.head_dim,
+        )
+        qkv = x.to(attn.dtype) @ attn.qkv_proj_weight
+        q, k, v = torch.tensor_split(qkv, attn.qkv_split_indices, dim=-1)
+        q = attn.q_norm(q.reshape(T, nh, hd))
+        k = attn.k_norm(k.reshape(T, nkv, hd))
+        v = v.reshape(T, nkv, hd)
+        c, s = cos[:, None, :], sin[:, None, :]
+        q = q * c + _rotate_half(q) * s
+        k = k * c + _rotate_half(k) * s
+
+        row_slots = ring_slots.repeat_interleave(N)
+        self._ring_write(i, row_slots, positions, k, v)
+
+        K = self.k_ring[i].index_select(0, ring_slots.long())  # [B, R, nkv, hd]
+        V = self.v_ring[i].index_select(0, ring_slots.long())
+        rp = self.ring_pos.index_select(0, ring_slots.long())  # [B, R]
+        qpos = positions.view(B, N, 1).to(torch.int32)
+        visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
+
+        g = nh // nkv
+        qh = q.view(B, N, nkv, g, hd).float()
+        scores = torch.einsum("bnkgd,brkd->bkgnr", qh, K.float()) * attn.scaling
+        scores = scores.masked_fill(
+            ~visible[:, None, None], torch.finfo(scores.dtype).min
+        )
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
+        out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
+        if attn.world_size > 1:
+            # Use the result: GroupCoordinator.all_reduce may be out of place.
+            out = attn.tp_group.all_reduce(out)
+        return out
+
+    @torch.no_grad()
+    def forward(self, input_ids, positions, ring_slots):
+        """Run the query blocks; returns the final normed hidden states ``[B * N, H]``.
+
+        Args:
+            input_ids: ``[B * N]`` block token ids, ``[anchor, mask, ...]`` per request.
+            positions: ``[B * N]`` block positions.
+            ring_slots: ``[B]`` ring slot of each request (scratch for padding).
+        """
+        dtype = self.config.torch_dtype
+        # The target's embedding table may be FP32 (Ergo); the drafter runs BF16. The vocab range comes from the
+        # stamped rank tensor, so the traced graph is the same on every rank (one SPMD graph, one cache entry).
+        rank = try_get_rank_in_group_tensor(get_tp_group())
+        hidden_states = self.embed_tokens(
+            input_ids, scatter_tokens=False, rank=rank
+        ).to(dtype)
+        cos, sin = self.rotary_emb(positions, device=hidden_states.device, dtype=dtype)
+        for i, layer in enumerate(self.layers):
+            residual = hidden_states
+            h = layer.input_layernorm(hidden_states)
+            h = self._ring_attention(
+                i, layer.self_attn, h, cos, sin, ring_slots, positions
+            )
+            hidden_states = residual + h
+            residual = hidden_states
+            h = layer.post_attention_layernorm(hidden_states)
+            hidden_states = residual + layer.mlp(h, is_prefill=False)
+        return self.norm(hidden_states)
+
+
+class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
+    """DSpark drafter: block forward over the ring, then sequential Markov sampling."""
+
+    def __init__(self, config: DSparkConfig, start_layer_idx: int = 0):
+        nn.Module.__init__(self)
+        # DFlashQwen3ForCausalLM.__init__ builds the DFlash backbone; build ours.
+        self.config = config
+        self.model = DSparkQwen3Model(config, start_layer_idx=start_layer_idx)
+        self._init_heads(config)
+        # Drafts per step; the proposer sets the configured value. A causal block
+        # makes the first K queries of a longer block exact, so any K <= block_size works.
+        self.num_speculative_tokens = config.block_size
+        tp = self.tp_group.device_group
+        self.markov_w1 = VocabDimShardedEmbedding(
+            vocab_size=config.vocab_size,
+            embed_dim=config.markov_rank,
+            dtype=config.torch_dtype,
+            tp_group=tp,
+        )
+        # Sharded over the vocabulary like the LM head, so the Markov bias adds
+        # to each rank's logit shard and the distributed sampler reads the sum.
+        self.markov_w2 = neuron_nn.ColumnParallelLinear(
+            config.markov_rank,
+            config.vocab_size,
+            bias=False,
+            dtype=config.torch_dtype,
+            gather_output=self.on_device_sampling_config is None,
+            tp_group=tp,
+        )
+
+    def _init_heads(self, config):
+        from vllm_neuron.nn.sampler import Sampler
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+        nc = config.neuron_config
+        self.on_device_sampling_config = nc.on_device_sampling_config if nc else None
+        self._return_logits = nc is not None and nc.debug_logits_dir is not None
+        self.lm_head = neuron_nn.ColumnParallelLinear(
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+            dtype=config.torch_dtype,
+            gather_output=self.on_device_sampling_config is None,
+            tp_group=self.tp_group.device_group,
+        )
+        if self.on_device_sampling_config is not None:
+            self.sampler = Sampler(
+                self.on_device_sampling_config, process_group=self.tp_group.device_group
+            )
+
+    @classmethod
+    def from_configs(
+        cls, config, start_layer_idx: int = 0, neuron_config: NeuronConfig | None = None
+    ):
+        return cls(
+            DSparkConfig.from_configs(config, neuron_config),
+            start_layer_idx=start_layer_idx,
+        )
+
+    # -- proposal ----------------------------------------------------------
+
+    @torch.no_grad()
+    def forward(
+        self,
+        target_positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        attn_metadata: dict,
+        raw_sampled_token_ids: torch.Tensor,
+        prev_sampled_token_ids: torch.Tensor,
+        prev_num_draft_tokens: torch.Tensor,
+        req_indices_per_token: torch.Tensor,
+        cur_num_draft_tokens: torch.Tensor,
+        ring_slots: torch.Tensor,
+    ):
+        """Store this step's context K/V, draft K tokens per request.
+
+        Args (as :meth:`DFlashQwen3ForCausalLM.forward`, plus):
+            attn_metadata: Unused (the drafter keeps no paged KV).
+            ring_slots: ``[B]`` ring slot of each request; padding rows name the
+                scratch slot.
+
+        Returns:
+            ``(draft_and_bonus [B, 1 + K], drafts [B, K])``, plus the logits when
+            debug logits are on.
+        """
+        del attn_metadata
+        B = last_token_indices.shape[0]
+        K = self.num_speculative_tokens
+        device = target_hidden_states.device
+        vocab = self.config.vocab_size
+        backbone = self.model
+
+        valid = (raw_sampled_token_ids != -1) & (raw_sampled_token_ids < vocab)
+        valid_count = valid.sum(dim=1)
+        target_positions = _correct_target_positions_for_async(
+            target_positions,
+            prev_sampled_token_ids,
+            prev_num_draft_tokens,
+            req_indices_per_token,
+            vocab,
+        )
+        # Position of the anchor: the token the target sampled last.
+        anchor_pos = _current_seq_lens(
+            target_positions[last_token_indices],
+            raw_sampled_token_ids,
+            prev_sampled_token_ids,
+            prev_num_draft_tokens,
+            cur_num_draft_tokens,
+            vocab,
+            K,
+            valid_per_req=valid_count,
+        )
+
+        # Context rows: every target row of a real request below its anchor, and
+        # not so old that a later row of the same write lands on its ring row.
+        C = target_hidden_states.shape[0]
+        rows = torch.arange(C, device=device)
+        ctx_req = (rows[:, None] > last_token_indices[None, :]).sum(dim=1)
+        is_pad = ctx_req >= B
+        ctx_req = torch.clamp(ctx_req, max=B - 1)
+        req_anchor = anchor_pos[ctx_req]
+        keep = (
+            ~is_pad
+            & (target_positions < req_anchor)
+            & (target_positions >= req_anchor - backbone.ring_len)
+        )
+        scratch = torch.full_like(ctx_req, backbone.scratch_slot)
+        ctx_slots = torch.where(keep, ring_slots.to(ctx_req.dtype)[ctx_req], scratch)
+        backbone.write_context_kv_to_ring(
+            target_hidden_states, target_positions, ctx_slots
+        )
+
+        # Query block [anchor, mask x (K - 1)] at anchor_pos .. anchor_pos + K - 1.
+        last = torch.clamp(valid_count - 1, min=0)
+        anchor = (
+            raw_sampled_token_ids.gather(1, last.unsqueeze(1).long())
+            .squeeze(1)
+            .to(torch.int32)
+        )
+        anchor = torch.where(valid_count > 0, anchor, torch.zeros_like(anchor))
+        masks = torch.full(
+            (B, K - 1), self.config.mask_token_id, dtype=torch.int32, device=device
+        )
+        input_ids = torch.cat([anchor.view(B, 1), masks], dim=1).reshape(-1)
+        positions = (
+            anchor_pos[:, None] + torch.arange(K, device=device)[None, :]
+        ).reshape(-1)
+
+        hidden = backbone(input_ids, positions, ring_slots)
+        base_logits = self.lm_head(hidden).view(B, K, -1)
+        drafts, prev = [], anchor
+        rank = try_get_rank_in_group_tensor(self.tp_group)
+        for i in range(K):
+            bias = self.markov_w2(self.markov_w1(prev, scatter_tokens=False, rank=rank))
+            drafts.append(self._sample_draft_tokens(base_logits[:, i] + bias))
+            prev = drafts[-1]
+        drafts = torch.stack(drafts, dim=1).to(torch.int32)
+        out = torch.cat([anchor.view(B, 1), drafts], dim=1)
+        if self._return_logits:
+            return out, drafts, base_logits
+        return out, drafts
+
+    # -- weights and caches ------------------------------------------------
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None
+    ) -> None:
+        """Load a DSpark checkpoint: DFlash backbone weights plus the Markov head."""
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir=cache_dir)
+        # strict=False: embed_tokens and lm_head are not in the checkpoint;
+        # assign_checkpoint checks that nothing else is missing.
+        result = checkpoint.load_sharded_pipelined(
+            get_tensor_model_parallel_rank(),
+            get_tensor_model_parallel_world_size(),
+            self,
+            self.checkpoint_mappings(),
+            device,
+            strict=False,
+        )
+        self.assign_checkpoint(result, device)
+
+    def checkpoint_mappings(self) -> dict:
+        """Module parameter name -> checkpoint tensor name(s)."""
+        m = {
+            "model.fc.weight": "fc.weight",
+            "model.hidden_norm.weight": "hidden_norm.weight",
+            "model.norm.weight": "norm.weight",
+            "markov_w1.weight": "markov_head.markov_w1.weight",
+            "markov_w2.weight": "markov_head.markov_w2.weight",
+        }
+        for i in range(len(self.model.layers)):
+            p, c = f"model.layers.{i}", f"layers.{i}"
+            m[f"{p}.self_attn.qkv_proj_weight"] = [
+                f"{c}.self_attn.q_proj.weight",
+                f"{c}.self_attn.k_proj.weight",
+                f"{c}.self_attn.v_proj.weight",
+            ]
+            m[f"{p}.self_attn.o_proj_weight"] = f"{c}.self_attn.o_proj.weight"
+            m[f"{p}.self_attn.q_norm.weight"] = f"{c}.self_attn.q_norm.weight"
+            m[f"{p}.self_attn.k_norm.weight"] = f"{c}.self_attn.k_norm.weight"
+            for proj in ("gate", "up", "down"):
+                m[f"{p}.mlp.{proj}_proj_weight"] = f"{c}.mlp.{proj}_proj.weight"
+            m[f"{p}.input_layernorm.weight"] = f"{c}.input_layernorm.weight"
+            m[f"{p}.post_attention_layernorm.weight"] = (
+                f"{c}.post_attention_layernorm.weight"
+            )
+        return m
+
+    def assign_checkpoint(self, result, device) -> None:
+        """Assign a loaded checkpoint (``CheckpointLoadResult``) to the parameters.
+
+        Raises:
+            ValueError: The checkpoint holds a tensor that is neither mapped nor
+                known to be unused (the confidence head).
+            AssertionError: A drafter weight other than the borrowed embedding
+                and LM head is missing.
+        """
+        unknown = [
+            k
+            for k in result.unexpected_keys
+            if not k.startswith(_UNUSED_CHECKPOINT_PREFIXES)
+        ]
+        if unknown:
+            raise ValueError(
+                f"DSpark checkpoint has tensors this drafter does not map: {sorted(unknown)}"
+            )
+        missing, unexpected = self.load_state_dict(
+            result.state_dict, strict=False, assign=True
+        )
+        borrowed = {"model.embed_tokens.weight", "lm_head.weight"}
+        real_missing = set(missing) - borrowed
+        assert not real_missing, f"missing DSpark weights: {sorted(real_missing)}"
+        assert not unexpected, f"unexpected DSpark weights: {sorted(unexpected)}"
+        with torch.no_grad():
+            # Placeholders until alias_target_head binds the target's tensors.
+            for owner, name in (
+                (self.model.embed_tokens, "weight"),
+                (self.lm_head, "weight"),
+            ):
+                if getattr(owner, name).is_meta:
+                    setattr(
+                        owner,
+                        name,
+                        nn.Parameter(
+                            torch.empty_like(getattr(owner, name), device=device),
+                            requires_grad=False,
+                        ),
+                    )
+
+    def alias_target_head(self, target_model: nn.Module) -> None:
+        """Borrow the target's embedding and LM head (shapes must match; dtype may not)."""
+        src = target_model.model.embed_tokens.weight
+        dst = self.model.embed_tokens.weight
+        assert dst.shape == src.shape, (
+            f"embed alias shape {tuple(dst.shape)} != {tuple(src.shape)}"
+        )
+        self.model.embed_tokens.weight = src
+        head = target_model.lm_head
+        assert (self.lm_head.in_features, self.lm_head.out_features) == (
+            head.in_features,
+            head.out_features,
+        ), "lm_head alias dim mismatch"
+        self.lm_head.weight_layout = getattr(head, "weight_layout", "out_in")
+        self.lm_head.weight = head.weight
+
+    def get_kv_spec(self) -> KVSpec:
+        # The draft KV lives in the ring, outside vLLM's KV cache groups.
+        return KVSpec(layers=[])
+
+    def bind_kv_cache(self, kv_caches) -> None:
+        """No paged KV. The ring is allocated by :meth:`DSparkQwen3Model.allocate_ring`."""
+        del kv_caches

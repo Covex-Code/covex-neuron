@@ -4,7 +4,7 @@ import os
 from .llama3 import LlamaForCausalLM
 from .gpt_oss import GptOssForCausalLM
 from .llama3 import Eagle3LlamaForCausalLM, PEagleLlamaForCausalLM
-from .qwen3 import DFlashQwen3ForCausalLM, Qwen3ForCausalLM
+from .qwen3 import DFlashQwen3ForCausalLM, DSparkQwen3ForCausalLM, Qwen3ForCausalLM
 from .qwen3_vl import Qwen3VLForConditionalGeneration
 from .qwen3_asr import Qwen3ASRForConditionalGeneration
 
@@ -24,6 +24,9 @@ def get_models() -> list[tuple[str, type]]:
         ("Eagle3LlamaForCausalLM", Eagle3LlamaForCausalLM),
         ("PEagleLlamaForCausalLM", PEagleLlamaForCausalLM),
         ("DFlashDraftModel", DFlashQwen3ForCausalLM),
+        # vLLM rewrites a qwen3 DSparkDraftModel checkpoint to Qwen3DSparkModel.
+        ("DSparkDraftModel", DSparkQwen3ForCausalLM),
+        ("Qwen3DSparkModel", DSparkQwen3ForCausalLM),
         ("Qwen3ForCausalLM", Qwen3ForCausalLM),
         ("Qwen3VLForConditionalGeneration", Qwen3VLForConditionalGeneration),
         ("Qwen3ASRForConditionalGeneration", Qwen3ASRForConditionalGeneration),
@@ -36,11 +39,21 @@ def get_models() -> list[tuple[str, type]]:
     # Not for production inference — gated to avoid exposing to customers.
     if os.environ.get("VLLM_NEURON_SYNTHETIC_MODEL") == "1":
         from .synthetic import SyntheticNeuronModel
+        from .synthetic.hybrid import (
+            SyntheticHybridMTPNeuronModel,
+            SyntheticHybridNeuronModel,
+        )
         from .synthetic.synthetic_stacked import SyntheticStackedNeuronModel
 
         models.append(("SyntheticNeuronModel", SyntheticNeuronModel))
         # SyntheticStackedNeuronModel — synthetic subclass with the GK stacked-KV
         # layout, for the non-GK-prefill -> GK-decode KV-cache adaptor DI test.
         models.append(("SyntheticStackedNeuronModel", SyntheticStackedNeuronModel))
+        # SyntheticHybridNeuronModel is a Kimi-like hybrid (recurrent + attention)
+        # test model. Its output is an exact function of the request history, so
+        # the tests of the recurrent cache compare each token with a CPU reference.
+        # SyntheticHybridMTPNeuronModel is its MTP draft.
+        models.append(("SyntheticHybridNeuronModel", SyntheticHybridNeuronModel))
+        models.append(("SyntheticHybridMTPNeuronModel", SyntheticHybridMTPNeuronModel))
 
     return models

@@ -29,6 +29,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
@@ -39,6 +40,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -416,6 +418,23 @@ class ErgoAttention(nn.Module):
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
 
+    def _write_block_kv(self, hidden_states, slot_mapping, block_size):
+        """K/V of every token of a verify block, written before any row reads.
+
+        Global layers only (no RoPE). Same maths as the decode kernel's K/V:
+        projection, then the per-head RMSNorm of K in fp32. Under DCP the slot
+        mapping sends a token to the null block on every rank but its owner.
+        """
+        assert self.sliding_window is None, "row verify is for the global (NoPE) layers"
+        q, kv = self.q_size, self.kv_size
+        x = hidden_states.to(self.dtype)
+        k = x @ self.qkv_proj_weight[:, q : q + kv]
+        v = x @ self.qkv_proj_weight[:, q + kv :]
+        k32 = k.float()
+        k32 = k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + self.eps)
+        k = (k32 * self.k_norm_weight.float().view(-1)).to(self.dtype)
+        self._write_kv(k, v, slot_mapping, block_size)
+
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
@@ -426,6 +445,17 @@ class ErgoAttention(nn.Module):
         S = tokens // B
         assert tokens == B * S
         half_d = self.head_dim // 2
+
+        # DCP keeps one active token per decode row: its prior-slot mask and its
+        # owner gate are per row. A speculative verify block (S > 1 tokens per
+        # request) therefore runs as B * S rows of one token, each with its own
+        # position and its request's block table. All rows' K/V go to the cache
+        # first, so row j reads rows 0..j-1 of its block as prior tokens.
+        rows = self.dcp_size > 1 and S > 1
+        if rows:
+            self._write_block_kv(hidden_states, slot_mapping, block_size)
+            block_table = block_table.repeat_interleave(S, dim=0)
+            B, S = B * S, 1
 
         cos, sin = self._rope(position_embeddings)
         cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
@@ -445,7 +475,7 @@ class ErgoAttention(nn.Module):
         swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
         if self.dcp_size > 1:
-            assert S == 1, "DCP decode takes one token per request"
+            assert S == 1, "DCP decode takes one token per row"
             mask = self._dcp_decode_mask(
                 positions, attn_metadata, B, S, block_size, block_table.shape[1] * block_size
             )
@@ -501,10 +531,11 @@ class ErgoAttention(nn.Module):
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
         )
-        # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
-        k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
-        v_rows = V_new.reshape(B * S, self.head_dim)
-        self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
+        if not rows:  # rows already wrote their K/V before the read
+            # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
+            k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
+            v_rows = V_new.reshape(B * S, self.head_dim)
+            self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
         if self.world_size > 1:
             self.tp_group.all_reduce(out)
         return out
@@ -621,8 +652,13 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
+        # Layers whose input stream a speculative drafter reads (set by the runner).
+        self.aux_hidden_state_layers: list[int] = []
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
+        """Returns ``(hidden_states, aux)``: the final normed states of all tokens,
+        and the residual stream entering each layer of ``aux_hidden_state_layers``
+        (BF16, all tokens), concatenated on the last dim, or None."""
         sp = not is_decode and self.world_size > 1
         hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank).float()
         position_embeddings = self.rotary_emb(positions, dtype=self.config.torch_dtype)
@@ -632,17 +668,29 @@ class ErgoModel(nn.Module):
         # expert (decode skips idle experts; prefill runs routed blocks only).
         md0 = attn_metadata.get(self.layers[0].self_attn.layer_name) if attn_metadata else None
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
-        for layer in self.layers:
+        aux = []
+        for idx, layer in enumerate(self.layers):
+            if idx in self.aux_hidden_state_layers:
+                aux.append(hidden_states.to(self.config.torch_dtype))
             hidden_states = layer(
                 hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
             )
         hidden_states = self.norm(hidden_states)
+        aux = torch.cat(aux, dim=-1) if aux else None
         if sp:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return hidden_states
+            if aux is not None:  # one gather for all captured layers
+                aux = self.tp_group.all_gather(aux, dim=0)
+        return hidden_states, aux
 
 
-class ErgoForCausalLM(nn.Module):
+@async_speculative_decoding
+class ErgoForCausalLM(nn.Module, SupportsEagle3):
+    """Ergo target. SupportsEagle3 here means "returns auxiliary hidden states":
+    a DSpark drafter reads the residual stream of the layers it names
+    (set_aux_hidden_state_layers). @async_speculative_decoding appends the last
+    accepted token on verify steps, as the runner expects."""
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
@@ -704,7 +752,7 @@ class ErgoForCausalLM(nn.Module):
         if not is_decode and self.world_size > 1 and T % self.world_size:
             raise ValueError(f"prefill bucket {T} must be a multiple of TP={self.world_size}")
 
-        hidden_states = self.model(input_ids, positions, attn_metadata, rank, is_decode)
+        hidden_states, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode)
         if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
             hidden_states.shape[0] == sampling_positions.shape[0]
         ):
@@ -713,15 +761,30 @@ class ErgoForCausalLM(nn.Module):
             h = torch.index_select(hidden_states, 0, sampling_positions)
         logits = self.lm_head(h.to(self.config.torch_dtype))
 
+        # Return shapes the V1 runner parses (neuron_model_runner, model output
+        # parsing): with aux states the runner expects them in second place.
         if self.on_device_sampling_config is None:
-            return logits.float()
+            return (logits.float(), aux) if aux is not None else logits.float()
         sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled)
+            accepted = rejection_sampler(spec_decode_metadata, sampled)
+            return (accepted, aux, gathered) if aux is not None else accepted
+        if aux is not None:
+            return sampled, aux, gathered
         return sampled, gathered
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers is not None:
+            self.model.aux_hidden_state_layers = list(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.model.aux_hidden_state_layers:
+            return tuple(self.model.aux_hidden_state_layers)
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     # -- KV cache -------------------------------------------------------------
 
