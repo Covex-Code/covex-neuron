@@ -416,6 +416,23 @@ class ErgoAttention(nn.Module):
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
 
+    def _write_block_kv(self, hidden_states, slot_mapping, block_size):
+        """K/V of every token of a verify block, written before any row reads.
+
+        Global layers only (no RoPE). Same maths as the decode kernel's K/V:
+        projection, then the per-head RMSNorm of K in fp32. Under DCP the slot
+        mapping sends a token to the null block on every rank but its owner.
+        """
+        assert self.sliding_window is None, "row verify is for the global (NoPE) layers"
+        q, kv = self.q_size, self.kv_size
+        x = hidden_states.to(self.dtype)
+        k = x @ self.qkv_proj_weight[:, q : q + kv]
+        v = x @ self.qkv_proj_weight[:, q + kv :]
+        k32 = k.float()
+        k32 = k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + self.eps)
+        k = (k32 * self.k_norm_weight.float().view(-1)).to(self.dtype)
+        self._write_kv(k, v, slot_mapping, block_size)
+
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
@@ -426,6 +443,17 @@ class ErgoAttention(nn.Module):
         S = tokens // B
         assert tokens == B * S
         half_d = self.head_dim // 2
+
+        # DCP keeps one active token per decode row: its prior-slot mask and its
+        # owner gate are per row. A speculative verify block (S > 1 tokens per
+        # request) therefore runs as B * S rows of one token, each with its own
+        # position and its request's block table. All rows' K/V go to the cache
+        # first, so row j reads rows 0..j-1 of its block as prior tokens.
+        rows = self.dcp_size > 1 and S > 1
+        if rows:
+            self._write_block_kv(hidden_states, slot_mapping, block_size)
+            block_table = block_table.repeat_interleave(S, dim=0)
+            B, S = B * S, 1
 
         cos, sin = self._rope(position_embeddings)
         cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
@@ -445,7 +473,7 @@ class ErgoAttention(nn.Module):
         swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
         if self.dcp_size > 1:
-            assert S == 1, "DCP decode takes one token per request"
+            assert S == 1, "DCP decode takes one token per row"
             mask = self._dcp_decode_mask(
                 positions, attn_metadata, B, S, block_size, block_table.shape[1] * block_size
             )
@@ -501,10 +529,11 @@ class ErgoAttention(nn.Module):
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
         )
-        # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
-        k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
-        v_rows = V_new.reshape(B * S, self.head_dim)
-        self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
+        if not rows:  # rows already wrote their K/V before the read
+            # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
+            k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
+            v_rows = V_new.reshape(B * S, self.head_dim)
+            self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
         if self.world_size > 1:
             self.tp_group.all_reduce(out)
         return out

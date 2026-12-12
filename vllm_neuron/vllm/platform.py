@@ -2670,6 +2670,31 @@ class NeuronPlatform(Platform):
         )
 
     @classmethod
+    def _dcp_spec_allowed(cls, vllm_config) -> bool:
+        """Return whether speculative decoding may run with DCP for this server.
+
+        Only DSpark, and only when the target's registered class sets
+        ``supports_dcp_row_verify``: its DCP layers run a verify block as
+        one-token rows, each with its own position and owner rank.
+
+        Args:
+            vllm_config: The server configuration (speculative config set).
+
+        Returns:
+            True when the combination is supported.
+        """
+        if getattr(vllm_config.speculative_config, "method", None) != "dspark":
+            return False
+        from vllm_neuron.model.registry import get_models
+
+        models = dict(get_models())
+        archs = getattr(vllm_config.model_config, "architectures", None) or []
+        return any(
+            getattr(models.get(arch), "supports_dcp_row_verify", False)
+            for arch in archs
+        )
+
+    @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:
         """Validate all constraints for decode_context_parallel_size > 1."""
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -2756,13 +2781,18 @@ class NeuronPlatform(Platform):
                 "default it to block_size, or set it to match --block-size."
             )
 
-        # TEMPORARY: DCP ownership is computed from one active position per request.
-        # Lifting this needs that math generalized to a token span, not just this
-        # gate deleted (with test_dcp_with_speculative_decoding_rejected).
-        if vllm_config.speculative_config is not None:
+        # DCP ownership is computed from one active position per decode row. A
+        # target that runs a verify block as one-token rows on its DCP layers
+        # (``supports_dcp_row_verify``, e.g. contrib Ergo) keeps that rule, so
+        # DSpark may run with DCP there. Everything else is still refused.
+        if vllm_config.speculative_config is not None and not cls._dcp_spec_allowed(
+            vllm_config
+        ):
             raise ValueError(
                 "DCP does not support speculative decoding. Disable speculative "
-                "decoding or set decode_context_parallel_size=1."
+                "decoding or set decode_context_parallel_size=1. (DSpark runs with "
+                "DCP only on a target that verifies as one-token rows, such as "
+                "contrib Ergo.)"
             )
 
         # NOTE: whether a DCP prefill can consume an FP8 KV cache is model
