@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test: the DSpark drafter matches a plain-torch reference of vLLM's qwen3_dspark math.
+"""CPU tests: the DSpark drafter matches a plain-torch reference of vLLM's qwen3_dspark
+math, and speculative greedy decoding through DSparkProposer equals plain greedy.
 
 The reference below is written from vLLM 0.32 ``qwen3_dspark.py`` / ``qwen3_dflash.py``
 and the DSpark speculator (``sample_from_anchor``), not from the module under test:
@@ -9,6 +10,7 @@ and greedy sequential Markov sampling. The drafter instead keeps its K/V in a
 ring that it fills step by step. Small random weights, one TP rank, FP32.
 """
 
+import contextlib
 import types
 
 import pytest
@@ -48,12 +50,25 @@ def one_rank(monkeypatch):
 def _hf_config(window, slots):
     return {
         "architectures": ["DSparkDraftModel"],
-        "vocab_size": V, "hidden_size": H, "intermediate_size": I, "num_hidden_layers": L,
-        "num_attention_heads": NH, "num_key_value_heads": NKV, "head_dim": HD,
-        "rms_norm_eps": EPS, "rope_theta": THETA, "torch_dtype": torch.float32,
-        "block_size": K, "sliding_window": 64,
-        "dflash_config": {"mask_token_id": MASK, "target_layer_ids": [0, 1], "markov_rank": R},
-        "dspark_window": window, "dspark_ring_slots": slots,
+        "vocab_size": V,
+        "hidden_size": H,
+        "intermediate_size": I,
+        "num_hidden_layers": L,
+        "num_attention_heads": NH,
+        "num_key_value_heads": NKV,
+        "head_dim": HD,
+        "rms_norm_eps": EPS,
+        "rope_theta": THETA,
+        "torch_dtype": torch.float32,
+        "block_size": K,
+        "sliding_window": 64,
+        "dflash_config": {
+            "mask_token_id": MASK,
+            "target_layer_ids": [0, 1],
+            "markov_rank": R,
+        },
+        "dspark_window": window,
+        "dspark_ring_slots": slots,
     }
 
 
@@ -61,7 +76,9 @@ def _checkpoint(seed):
     g = torch.Generator().manual_seed(seed)
 
     def w(*shape, scale=None):
-        return torch.randn(*shape, generator=g) * (scale if scale else shape[-1] ** -0.5)
+        return torch.randn(*shape, generator=g) * (
+            scale if scale else shape[-1] ** -0.5
+        )
 
     t = {
         "fc.weight": w(H, NAUX * H),
@@ -94,14 +111,20 @@ def _target(seed):
     lm_head = neuron_nn.ColumnParallelLinear(H, V, bias=False, dtype=torch.float32)
     with torch.no_grad():
         lm_head.weight.copy_(torch.randn(V, H, generator=g) * H**-0.5)
-    embed = types.SimpleNamespace(weight=torch.nn.Parameter(torch.randn(V, H, generator=g)))
-    return types.SimpleNamespace(model=types.SimpleNamespace(embed_tokens=embed), lm_head=lm_head)
+    embed = types.SimpleNamespace(
+        weight=torch.nn.Parameter(torch.randn(V, H, generator=g))
+    )
+    return types.SimpleNamespace(
+        model=types.SimpleNamespace(embed_tokens=embed), lm_head=lm_head
+    )
 
 
 def _drafter(tmp_path, ckpt, target, window, slots):
     tmp_path.mkdir(parents=True, exist_ok=True)
     save_file(ckpt, str(tmp_path / "model.safetensors"))
-    m = DSparkQwen3ForCausalLM.from_configs(_hf_config(window, slots), start_layer_idx=0)
+    m = DSparkQwen3ForCausalLM.from_configs(
+        _hf_config(window, slots), start_layer_idx=0
+    )
     result = SafetensorsCheckpoint(str(tmp_path)).load_sharded(
         0, 1, m, m.checkpoint_mappings(), torch.device("cpu"), strict=False
     )
@@ -134,7 +157,11 @@ def reference(ck, target, history, anchor, anchor_pos, window):
     ``history`` maps each context position (< anchor_pos) to its aux states.
     """
     ctx_pos = torch.tensor(sorted(history), dtype=torch.long)
-    ctx = torch.stack([history[int(p)] for p in ctx_pos]) if len(ctx_pos) else torch.zeros(0, NAUX * H)
+    ctx = (
+        torch.stack([history[int(p)] for p in ctx_pos])
+        if len(ctx_pos)
+        else torch.zeros(0, NAUX * H)
+    )
     ctx = _rms(ctx @ ck["fc.weight"].T, ck["hidden_norm.weight"])
     q_pos = anchor_pos + torch.arange(K)
     emb = target.model.embed_tokens.weight
@@ -143,10 +170,19 @@ def reference(ck, target, history, anchor, anchor_pos, window):
     for i in range(L):
         p = f"layers.{i}"
         h = _rms(x, ck[f"{p}.input_layernorm.weight"])
-        q = _rms((h @ ck[f"{p}.self_attn.q_proj.weight"].T).view(K, NH, HD), ck[f"{p}.self_attn.q_norm.weight"])
-        kb = _rms((h @ ck[f"{p}.self_attn.k_proj.weight"].T).view(K, NKV, HD), ck[f"{p}.self_attn.k_norm.weight"])
+        q = _rms(
+            (h @ ck[f"{p}.self_attn.q_proj.weight"].T).view(K, NH, HD),
+            ck[f"{p}.self_attn.q_norm.weight"],
+        )
+        kb = _rms(
+            (h @ ck[f"{p}.self_attn.k_proj.weight"].T).view(K, NKV, HD),
+            ck[f"{p}.self_attn.k_norm.weight"],
+        )
         vb = (h @ ck[f"{p}.self_attn.v_proj.weight"].T).view(K, NKV, HD)
-        kc = _rms((ctx @ ck[f"{p}.self_attn.k_proj.weight"].T).view(-1, NKV, HD), ck[f"{p}.self_attn.k_norm.weight"])
+        kc = _rms(
+            (ctx @ ck[f"{p}.self_attn.k_proj.weight"].T).view(-1, NKV, HD),
+            ck[f"{p}.self_attn.k_norm.weight"],
+        )
         vc = (ctx @ ck[f"{p}.self_attn.v_proj.weight"].T).view(-1, NKV, HD)
         q, kb, kc = _rope(q, q_pos), _rope(kb, q_pos), _rope(kc, ctx_pos)
         keys, vals = torch.cat([kc, kb]), torch.cat([vc, vb])
@@ -159,12 +195,17 @@ def reference(ck, target, history, anchor, anchor_pos, window):
                 out[j, hh] = torch.softmax(s, 0) @ vals[see, hh // g]
         x = x + out.reshape(K, NH * HD) @ ck[f"{p}.self_attn.o_proj.weight"].T
         h = _rms(x, ck[f"{p}.post_attention_layernorm.weight"])
-        mlp = torch.nn.functional.silu(h @ ck[f"{p}.mlp.gate_proj.weight"].T) * (h @ ck[f"{p}.mlp.up_proj.weight"].T)
+        mlp = torch.nn.functional.silu(h @ ck[f"{p}.mlp.gate_proj.weight"].T) * (
+            h @ ck[f"{p}.mlp.up_proj.weight"].T
+        )
         x = x + mlp @ ck[f"{p}.mlp.down_proj.weight"].T
     base = _rms(x, ck["norm.weight"]) @ target.lm_head.weight.T
     drafts, prev = [], anchor
     for i in range(K):
-        bias = ck["markov_head.markov_w2.weight"] @ ck["markov_head.markov_w1.weight"][prev]
+        bias = (
+            ck["markov_head.markov_w2.weight"]
+            @ ck["markov_head.markov_w1.weight"][prev]
+        )
         prev = int(torch.argmax(base[i] + bias))
         drafts.append(prev)
     return base, drafts
@@ -181,16 +222,22 @@ class _Req:
         self.g = torch.Generator().manual_seed(seed)
         self.history = {}
         self.rows = [
-            (p, torch.randn(NAUX * H, generator=self.g)) for p in range(cached, prompt_len)
+            (p, torch.randn(NAUX * H, generator=self.g))
+            for p in range(cached, prompt_len)
         ]
-        self.raw = [int(torch.randint(5, V, (1,), generator=self.g))]  # sampled after prefill
+        self.raw = [
+            int(torch.randint(5, V, (1,), generator=self.g))
+        ]  # sampled after prefill
         self.anchor_pos = prompt_len
 
     def verify(self, drafts, accept):
         """Next step's rows: the anchor and K drafts; ``accept`` drafts accepted."""
         anchor = self.raw[-1]
         tokens = [anchor] + drafts
-        self.rows = [(self.anchor_pos + j, torch.randn(NAUX * H, generator=self.g)) for j in range(K + 1)]
+        self.rows = [
+            (self.anchor_pos + j, torch.randn(NAUX * H, generator=self.g))
+            for j in range(K + 1)
+        ]
         bonus = int(torch.randint(5, V, (1,), generator=self.g))
         self.raw = tokens[1 : accept + 1] + [bonus] + [-1] * (K - accept)
         self.verify_accept = accept
@@ -221,7 +268,9 @@ def _step(m, reqs, pad_rows=2, verify=False):
         prev_sampled_token_ids=None,
         prev_num_draft_tokens=None,
         req_indices_per_token=None,
-        cur_num_draft_tokens=torch.full((len(reqs),), K, dtype=torch.int32) if verify else None,
+        cur_num_draft_tokens=torch.full((len(reqs),), K, dtype=torch.int32)
+        if verify
+        else None,
         ring_slots=torch.tensor([r.slot for r in reqs], dtype=torch.int32),
     )
     # What the target has now really seen: rows up to and including the last accepted.
@@ -245,7 +294,9 @@ def test_drafter_matches_reference_across_steps(tmp_path, window):
         verify = step > 0
         out, drafts, base = _step(m, reqs, verify=verify)
         for b, r in enumerate(reqs):
-            ref_base, ref_drafts = reference(ck, target, r.history, r.anchor, r.anchor_pos, window)
+            ref_base, ref_drafts = reference(
+                ck, target, r.history, r.anchor, r.anchor_pos, window
+            )
             torch.testing.assert_close(base[b], ref_base, atol=2e-4, rtol=2e-4)
             assert drafts[b].tolist() == ref_drafts, f"step {step} request {b}"
             assert out[b, 0].item() == r.anchor
@@ -272,7 +323,9 @@ def test_markov_head_changes_the_drafts(tmp_path):
     """Guard against a silently dropped Markov term: zeroing it changes the drafts."""
     ck, target = _checkpoint(6), _target(6)
     ck_flat = dict(ck)
-    ck_flat["markov_head.markov_w2.weight"] = torch.zeros_like(ck["markov_head.markov_w2.weight"])
+    ck_flat["markov_head.markov_w2.weight"] = torch.zeros_like(
+        ck["markov_head.markov_w2.weight"]
+    )
     a = _step(_drafter(tmp_path / "a", ck, target, 64, 1), [_Req(0, 9, seed=7)])[1]
     b = _step(_drafter(tmp_path / "b", ck_flat, target, 64, 1), [_Req(0, 9, seed=7)])[1]
     assert a.tolist() != b.tolist()
@@ -283,6 +336,226 @@ def test_checkpoint_with_an_unmapped_tensor_is_refused(tmp_path):
     ck["layers.0.self_attn.sinks"] = torch.zeros(NH)
     with pytest.raises(ValueError, match="does not map"):
         _drafter(tmp_path, ck, _target(8), 64, 1)
+
+
+# -- end to end through DSparkProposer and the on-device rejection sampler ----------
+
+
+def _proposer(m, slots, monkeypatch):
+    """A DSparkProposer around an already loaded drafter (the ring window is the
+    drafter's own; the proposer's only matters when it builds the drafter)."""
+    from vllm_neuron.vllm.spec_decode import dflash as dflash_mod
+    from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer
+
+    monkeypatch.setattr(
+        dflash_mod, "model_forward_context", lambda cfg: contextlib.nullcontext()
+    )
+    hf = types.SimpleNamespace(block_size=K, sliding_window=64)
+    cfg = types.SimpleNamespace(
+        speculative_config=types.SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=K,
+            model="toy-dspark",
+            draft_model_config=types.SimpleNamespace(hf_config=hf),
+        ),
+        scheduler_config=types.SimpleNamespace(
+            max_num_seqs=slots, async_scheduling=False
+        ),
+    )
+    p = DSparkProposer(cfg, torch.device("cpu"), on_device_sampling=False)
+    p.model = m
+    return p
+
+
+def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
+    """Spec decoding through DSparkProposer and ``rejection_sampler`` emits the plain
+    greedy sequence. The toy target predicts the token the reference drafter puts
+    first, so with correct context, anchors and positions the first draft of every
+    step is accepted; one wrong offset would make it miss."""
+    from vllm_neuron.nn.rejection_sampler import rejection_sampler
+
+    window, new_tokens = 8, 22
+    ck, target = _checkpoint(11), _target(11)
+    m = _drafter(tmp_path, ck, target, window=window, slots=3)
+    p = _proposer(m, 3, monkeypatch)
+    g = torch.Generator().manual_seed(12)
+    aux_tok, aux_pos = (
+        torch.randn(V, NAUX * H, generator=g),
+        torch.randn(128, NAUX * H, generator=g),
+    )
+
+    def aux(tok, pos):
+        return aux_tok[tok] + aux_pos[pos]
+
+    def target_next(seq):  # the target's greedy token after seq
+        hist = {p_: aux(t, p_) for p_, t in enumerate(seq[:-1])}
+        return reference(ck, target, hist, seq[-1], len(seq) - 1, window)[1][0]
+
+    prompts = {
+        "a": [7, 30, 12, 9, 50, 41, 8, 8, 17, 66, 23, 5, 90],
+        "b": [14, 3, 77, 21, 60, 33],
+        "c": [2, 88, 19, 40, 40, 71, 11, 6, 52],
+    }
+    greedy = {}
+    for rid, prompt in prompts.items():
+        seq = list(prompt)
+        while len(seq) < len(prompt) + new_tokens:
+            seq.append(target_next(seq))
+        greedy[rid] = seq
+
+    rids = list(prompts)
+    n = len(rids)
+    seqs = {r: list(prompts[r]) for r in rids}
+    # Prefill: the target sees each prompt and samples one token.
+    rows = {r: list(enumerate(seqs[r])) for r in rids}  # (position, token) fed next
+    raw = {r: [target_next(seqs[r])] for r in rids}
+    for r in rids:
+        seqs[r].append(raw[r][0])
+    step = 0
+    while min(len(seqs[r]) - len(prompts[r]) for r in rids) < new_tokens:
+        # vLLM's input_batch reorders requests between steps; rotate the batch so
+        # a slot that followed the row instead of the request would be caught.
+        order = rids[step % n :] + rids[: step % n]
+        flat = [pt for r in order for pt in rows[r]]
+        last = torch.tensor([len(x) for x in (rows[r] for r in order)]).cumsum(0) - 1
+        flat += [(0, 0)] * (-len(flat) % n)  # bucket padding, as the runner pads
+        _, drafts = p.propose(
+            target_token_ids=torch.tensor([t for _, t in flat]),
+            target_positions=torch.tensor([i for i, _ in flat]),
+            target_hidden_states=torch.stack([aux(t, i) for i, t in flat]),
+            last_token_indices=last,
+            attn_metadata={"unused": True},
+            raw_sampled_token_ids=torch.tensor(
+                [raw[r] for r in order], dtype=torch.int32
+            ),
+            cur_num_draft_tokens=None
+            if step == 0
+            else torch.full((n,), K, dtype=torch.int32),
+            req_ids=order,
+        )
+        # Verify: each request's block [anchor, drafts] through the target.
+        outs = []
+        for b, r in enumerate(order):
+            d = drafts[b].tolist()
+            base = len(seqs[r]) - 1
+            rows[r] = [(base + j, t) for j, t in enumerate([seqs[r][-1]] + d)]
+            outs += [target_next(seqs[r] + d[:j]) for j in range(K + 1)]
+        meta = types.SimpleNamespace(
+            draft_token_ids=drafts.reshape(-1).to(torch.int32),
+            cu_num_draft_tokens=torch.arange(1, n + 1) * K,
+            max_spec_len=K,
+        )
+        accepted = rejection_sampler(meta, torch.tensor(outs, dtype=torch.int32))
+        for b, r in enumerate(order):
+            raw[r] = accepted[b].tolist()
+            emitted = [t for t in raw[r] if t != -1]
+            assert len(emitted) >= 2, (
+                f"first draft rejected for {r} at step {step}: {raw[r]}"
+            )
+            seqs[r] += emitted
+        step += 1
+    for r in rids:
+        assert seqs[r][: len(greedy[r])] == greedy[r]
+    p.release_requests(rids)
+    assert sorted(p._free_slots) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "requested,max_num_seqs,want",
+    [(None, 32, 7), (None, 28, 8), (None, 1, 8), (3, 32, 3), (8, 64, 3)],
+)
+def test_platform_fits_dspark_drafts_to_256_verify_rows(requested, max_num_seqs, want):
+    from vllm_neuron.vllm.platform import NeuronPlatform
+
+    spec = types.SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=8 if requested is None else requested,
+        draft_model_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(block_size=8)
+        ),
+    )
+    cfg = types.SimpleNamespace(
+        speculative_config=spec,
+        scheduler_config=types.SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
+    NeuronPlatform._fit_dspark_draft_length(cfg)
+    assert spec.num_speculative_tokens == want
+    assert max_num_seqs * (want + 1) <= 256
+
+
+def test_dspark_draft_length_refuses_impossible_settings():
+    from vllm_neuron.vllm.spec_decode.dspark import dspark_num_speculative_tokens
+
+    with pytest.raises(ValueError, match="exceeds the checkpoint block_size"):
+        dspark_num_speculative_tokens(9, 8, 4)
+    with pytest.raises(ValueError, match="no room"):
+        dspark_num_speculative_tokens(None, 8, 200)
+
+
+def test_ring_slots_follow_requests_and_are_reused_after_release(tmp_path, monkeypatch):
+    m = _drafter(tmp_path, _checkpoint(13), _target(13), window=8, slots=2)
+    p = _proposer(m, 2, monkeypatch)
+    cleared = []
+    monkeypatch.setattr(m.model, "free_slot", cleared.append)
+    assert p.ring_slots(["x", "y"], 3, torch.device("cpu")).tolist() == [0, 1, 2]
+    assert p.ring_slots(["y", "x"], 2, torch.device("cpu")).tolist() == [1, 0]
+    assert p.ring_slots(None, 2, torch.device("cpu")).tolist() == [2, 2]  # warmup
+    with pytest.raises(RuntimeError, match="no free ring slot"):
+        p.ring_slots(["x", "y", "z"], 3, torch.device("cpu"))
+    p.release_requests(["x", "never-seen"])
+    assert p.ring_slots(["z", "y"], 2, torch.device("cpu")).tolist() == [0, 1]
+    assert cleared == [0, 1, 0]  # every new owner starts from a cleared slot
+
+
+# The fields of Amazon-FMR/Ergo-dspark's config.json that the covex code reads.
+ERGO_DSPARK_CONFIG = {
+    "architectures": ["Qwen3DSparkModel"],  # vLLM rewrites DSparkDraftModel + qwen3
+    "block_size": 8,
+    "dflash_config": {
+        "markov_rank": 256,
+        "mask_token_id": 4,
+        "projector_type": "dspark",
+        "target_layer_ids": [1, 16, 31, 46, 61],
+    },
+    "draft_vocab_size": 262144,
+    "vocab_size": 262144,
+    "hidden_size": 8192,
+    "head_dim": 128,
+    "intermediate_size": 16384,
+    "num_attention_heads": 64,
+    "num_hidden_layers": 5,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-12,
+    "rope_theta": 1000000,
+    "sliding_window": 32768,
+    "markov_rank": 256,
+    "torch_dtype": torch.bfloat16,
+}
+
+
+def test_the_shipped_ergo_dspark_config_builds_the_drafter():
+    from vllm_neuron.vllm.spec_decode.dflash import (
+        dflash_aux_hidden_state_layers,
+        dflash_checkpoint_block_size,
+    )
+
+    hf = types.SimpleNamespace(**ERGO_DSPARK_CONFIG)
+    assert dflash_checkpoint_block_size(hf) == 8
+    # Ergo has 64 layers; aux capture is the stream entering layer id + 1.
+    assert dflash_aux_hidden_state_layers(hf, 64) == (2, 17, 32, 47, 62)
+    assert dspark_ring_window(hf, 4096) == 4096
+    with torch.device("meta"):
+        m = DSparkQwen3ForCausalLM.from_configs(
+            dict(ERGO_DSPARK_CONFIG, dspark_window=4096, dspark_ring_slots=32),
+            start_layer_idx=64,
+        )
+    c = m.model.config
+    assert (c.block_size, c.mask_token_id, c.markov_rank) == (8, 4, 256)
+    assert m.model.ring_len == 4096 + 8 and m.model.num_slots == 32
+    params = dict(m.named_parameters())
+    assert params["model.fc.weight"].shape == (8192, 5 * 8192)
+    assert params["markov_w1.weight"].shape == (262144, 256)
+    assert params["markov_w2.weight"].shape == (262144, 256)
 
 
 def test_ring_window_is_the_requested_one_capped_by_the_trained_one():

@@ -108,6 +108,10 @@ if TYPE_CHECKING:
     # Maximum total size of the staged LoRA adapter files, in GB. The files are
     # in host RAM and count against the memory limit of the container.
     VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
+    # Attention window of the DSpark drafter, in tokens (capped by the
+    # checkpoint's sliding_window). Its KV ring holds window + block_size rows
+    # per tracked request.
+    VLLM_NEURON_DSPARK_WINDOW: int = 4096
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -327,6 +331,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
+    ),
+    "VLLM_NEURON_DSPARK_WINDOW": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_WINDOW", "4096")
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (

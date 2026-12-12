@@ -95,6 +95,7 @@ from vllm_neuron.model.neuron_config import (
 from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
 from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
 from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
+from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
@@ -1242,9 +1243,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self.device,
                     self.on_device_sampling,
                 )
-            elif self.speculative_config.method == "dflash":
+            elif self.speculative_config.method in ("dflash", "dspark"):
+                # DSpark runs as a DFlash variant (see spec_decode/dspark.py).
                 self.is_dflash_spec = True
-                self.drafter = DFlashProposer(
+                proposer_cls = (
+                    DSparkProposer
+                    if self.speculative_config.method == "dspark"
+                    else DFlashProposer
+                )
+                self.drafter = proposer_cls(
                     self.vllm_config, self.device, self.on_device_sampling
                 )
             else:
@@ -2747,6 +2754,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+        if isinstance(self.drafter, DSparkProposer):
+            self.drafter.release_requests(scheduler_output.finished_req_ids)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -10801,6 +10810,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         if self._draft_tensor_capture is not None:
             self._draft_tensor_capture.setup_tensor_capture()
+
+        if isinstance(self.drafter, DSparkProposer):
+            # The DSpark ring is keyed by request; rows follow input_batch order.
+            async_spec_kwargs["req_ids"] = list(self.input_batch.req_ids)
 
         draft_token_ids, drafts_only = self.drafter.propose(
             target_token_ids=input_ids,

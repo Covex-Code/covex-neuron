@@ -1873,6 +1873,7 @@ class NeuronPlatform(Platform):
         # check needs the redirect too: _offloading_extra_configs matches only the
         # NeuronOffloadingConnector name that the redirect sets.
         cls._auto_set_neuron_connector_module_path(vllm_config)
+        cls._fit_dspark_draft_length(vllm_config)
         cls._validate_dcp_config(vllm_config)
         # The KV cache manager publishes a KV event only for a block that prefix
         # caching stores. Without prefix caching, a KV-aware router gets an empty
@@ -2668,6 +2669,37 @@ class NeuronPlatform(Platform):
             "another rank runs jump-forward decoding. Set max_jump_forward_tokens "
             "to 0, or run with data_parallel_size 1."
         )
+
+    @classmethod
+    def _fit_dspark_draft_length(cls, vllm_config) -> None:
+        """Lower DSpark's drafts per step so one verify step fits the sampler.
+
+        vLLM defaults DSpark's ``num_speculative_tokens`` to the checkpoint's
+        block size. The on-device rejection sampler takes at most 256 verify
+        rows, ``max_num_seqs * (K + 1)``, so a large batch gets a smaller K
+        (``vllm_neuron/vllm/spec_decode/dspark.py``).
+        """
+        spec = vllm_config.speculative_config
+        if spec is None or getattr(spec, "method", None) != "dspark":
+            return
+        from vllm_neuron.vllm.spec_decode.dflash import dflash_checkpoint_block_size
+        from vllm_neuron.vllm.spec_decode.dspark import dspark_num_speculative_tokens
+
+        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        k = dspark_num_speculative_tokens(
+            spec.num_speculative_tokens,
+            dflash_checkpoint_block_size(spec.draft_model_config.hf_config),
+            max_num_seqs,
+        )
+        if k != spec.num_speculative_tokens:
+            logger.warning(
+                "DSpark: num_speculative_tokens %s -> %d, so that max_num_seqs=%d "
+                "verifies at most 256 tokens per step.",
+                spec.num_speculative_tokens,
+                k,
+                max_num_seqs,
+            )
+            spec.num_speculative_tokens = k
 
     @classmethod
     def _dcp_spec_allowed(cls, vllm_config) -> bool:
