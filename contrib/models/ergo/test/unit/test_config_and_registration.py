@@ -68,6 +68,48 @@ def test_layer_types_and_window():
     assert cfg.is_dense(0) and not cfg.is_dense(1)
 
 
+def test_from_configs_passes_the_cache_config_to_validate(monkeypatch):
+    import types
+
+    import vllm.config
+    import vllm.distributed.parallel_state as parallel_state
+
+    import ergo_neuron.factory as factory
+    import ergo_neuron.model as model
+    import vllm_neuron.utils.hardware_config as hardware_config
+
+    cache_config = types.SimpleNamespace(
+        cache_dtype="fp8_e4m3", kv_cache_dtype_skip_layers=["sliding_window"]
+    )
+    monkeypatch.setattr(
+        vllm.config, "get_current_vllm_config",
+        lambda: types.SimpleNamespace(cache_config=cache_config),
+    )
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: types.SimpleNamespace(world_size=64))
+    monkeypatch.setattr(parallel_state, "get_dcp_group", lambda: types.SimpleNamespace(world_size=8))
+    monkeypatch.setattr(hardware_config, "get_logical_nc_config", lambda: 2)
+    calls = []
+    monkeypatch.setattr(factory, "validate", lambda *args, **kwargs: calls.append((args, kwargs)))
+    sentinel = object()
+    monkeypatch.setattr(
+        model.ErgoForCausalLM, "from_configs", classmethod(lambda cls, hf, nc: sentinel)
+    )
+    neuron_config = types.SimpleNamespace(fp8_packed_kv=True)
+    assert factory.ErgoForCausalLM.from_configs(hf_config(), neuron_config) is sentinel
+    assert len(calls) == 1
+    kwargs = calls[0][1]
+    assert kwargs["kv_cache_dtype"] == "fp8_e4m3"
+    assert kwargs["kv_cache_dtype_skip_layers"] == ["sliding_window"]
+    assert (kwargs["tp"], kwargs["dcp"], kwargs["lnc"], kwargs["fp8_packed_kv"]) == (64, 8, 2, True)
+
+
+def test_model_declares_per_layer_kv_cache_dtypes():
+    # The runner takes the --kv-cache-dtype-skip-layers path only for a model that declares it.
+    from ergo_neuron.model import ErgoForCausalLM
+
+    assert ErgoForCausalLM.supports_kv_cache_dtype_skip_layers is True
+
+
 def test_validated_configuration_passes(caplog):
     with caplog.at_level(logging.WARNING):
         validate(hf_config(), tp=64, dcp=8, kv_cache_dtype="auto")
