@@ -20,7 +20,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 | Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
-| KV cache | BF16. Optional: FP8 (e4m3, packed K) on the 16 global layers, with the 48 sliding layers kept in BF16 (see [FP8 KV cache](#fp8-kv-cache-global-layers-only)) |
+| KV cache | BF16 |
 
 ## Usage
 
@@ -93,31 +93,14 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
-### FP8 KV cache (global layers only)
+### FP8 KV cache
 
-The 16 global layers can keep their KV cache in FP8 (e4m3, packed K layout); the 48 sliding-window layers keep BF16. Change
-`--kv-cache-dtype auto` in the command above to
-
-```bash
-    --kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window
-```
-
-and add `"fp8_packed_kv": true` to `neuron_config`. The factory refuses FP8 KV without `--kv-cache-dtype-skip-layers
-sliding_window` (all-layer FP8 would put the sliding layers in FP8) and refuses FP8 without `fp8_packed_kv`.
-
-- The runner gives the BF16 sliding layers block size 16 and the FP8 global layers block size 32, so every layer has an
-  8,192-byte page per rank and all layers share one block pool. `--block-size` and the DCP interleave stay 32.
-- With DCP, use the default `mp` executor; the platform refuses `--distributed-executor-backend uni` with this flag.
-- The checkpoint has no KV scales, so the global layers use scale 1.0. The sliding layers have no scales.
-
-KV capacity per rank at `--gpu-memory-utilization 0.82`, computed from vLLM's KV sizing (an estimate, not measured):
-
-| KV layout | Bytes per block (16 layers) | Blocks | KV cache size in the log (tokens) | vs BF16 |
-|---|---:|---:|---:|---:|
-| All BF16 | 16 x 16,384 | 11,046 | 2,332,374 | 1.00x |
-| FP8 global, BF16 sliding | 16 x 8,192 | 22,092 | 3,973,437 | 1.70x |
-
-The global layers' capacity doubles; the replicated BF16 sliding-window KV keeps the total below 2x.
+FP8 KV has not been run on Trainium with Ergo; the tested configuration is BF16 (`--kv-cache-dtype auto`). The factory
+accepts FP8 only on the global layers, with the sliding-window layers kept in BF16:
+`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window` together with `"fp8_packed_kv": true` in
+`neuron_config`. It refuses FP8 on all layers (no `--kv-cache-dtype-skip-layers sliding_window`) and FP8 without
+`fp8_packed_kv`. With DCP the platform also refuses this flag with `--distributed-executor-backend uni`, with an explicit
+`--cp-kv-cache-interleave-size`, with Model Runner V2 and with speculative decoding.
 
 ## Compatibility Matrix
 
@@ -125,8 +108,7 @@ The global layers' capacity doubles; the replicated BF16 sliding-window KV keeps
 |---|---|---|---|---|---|---|---|
 | `trn2.48xlarge` | 2.33 | 0.29.0 / 0.29.0.1.2.0 | 3.14 | TP=64, DCP=8, LNC=2 | 524,288 | BF16 | tested (accuracy and AgentX c1–c32) |
 | `trn2.48xlarge` | 2.33 | 0.29.0 / 0.29.0.1.2.0 | 3.14 | other TP/DCP | – | – | untested |
-| `trn2.48xlarge` | – | 0.32.0 / covex 0.32 | – | TP=64, DCP=8, LNC=2 | 524,288 | FP8 global layers, BF16 sliding layers | CPU tests only; not yet run on Trainium |
-| any | – | – | – | – | – | FP8 on all layers | refused by the factory |
+| any | – | – | – | – | – | FP8 on all layers, or without `fp8_packed_kv` | refused by the factory |
 
 All results below used the same image, `ami-0a26df1b2cb2612ec` (us-east-2, Neuron DLAMI with vLLM 0.29.0.1.2.0 and SDK
 2.33.1): `neuronx-cc` 2.28.7631.0, `nki` 0.7.0, `torch` 2.13.0, `transformers` 5.17.0, Neuron driver 2.31.8.0,

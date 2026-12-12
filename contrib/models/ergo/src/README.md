@@ -25,7 +25,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `kv_cache_overcommit` | tested, with the scheduler fix in #9 |
 | On-device greedy sampling | tested |
 | Sampling at temperature > 0 | not tested |
-| FP8 KV cache on the global layers, BF16 on the sliding layers (`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window`, `fp8_packed_kv`; sliding block 16, global block 32) | CPU tests only; not yet run on Trainium |
+| FP8 KV cache on the global layers, BF16 on the sliding layers (`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window`, `fp8_packed_kv`) | not tested |
 | FP8 KV cache on all layers | not supported: the factory refuses it |
 | Speculative decoding | not tested |
 | `global_attention_scale` in the config | not supported (`NotImplementedError`) |
