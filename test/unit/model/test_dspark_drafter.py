@@ -356,6 +356,26 @@ def test_reused_slot_does_not_read_the_previous_request(tmp_path):
     assert drafts[0].tolist() == ref_drafts
 
 
+def test_vocab_lookups_take_the_rank_tensor(tmp_path, monkeypatch):
+    """Both vocab-sharded lookups (token embedding, Markov w1) get the stamped rank tensor, not the per-rank Python
+    ints, so the traced draft graph is the same on every TP rank."""
+    from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
+
+    seen = []
+    forward = VocabDimShardedEmbedding.forward
+
+    def spy(self, input, scatter_tokens=True, rank=None):
+        seen.append(rank)
+        return forward(self, input, scatter_tokens=scatter_tokens, rank=rank)
+
+    monkeypatch.setattr(VocabDimShardedEmbedding, "forward", spy)
+    ck, target = _checkpoint(3), _target(3)
+    m = _drafter(tmp_path, ck, target, window=64, slots=1)
+    _step(m, [_Req(0, 9, seed=4)])
+    assert len(seen) >= 1 + K  # the prefill/query embeddings and K Markov lookups
+    assert all(isinstance(r, torch.Tensor) and r.shape == (1,) for r in seen), seen
+
+
 def test_markov_head_changes_the_drafts(tmp_path):
     """Guard against a silently dropped Markov term: zeroing it changes the drafts."""
     ck, target = _checkpoint(6), _target(6)
@@ -544,6 +564,29 @@ def test_ring_slots_follow_requests_and_are_reused_after_release(tmp_path, monke
     assert cleared == [0, 1, 0]  # every new owner starts from a cleared slot
 
 
+def test_preempted_requests_give_their_slot_back(tmp_path, monkeypatch):
+    """A preempted request leaves the batch unfinished; its slot must go back, or a newer request finds no slot."""
+    m = _drafter(tmp_path, _checkpoint(14), _target(14), window=8, slots=2)
+    p = _proposer(m, 2, monkeypatch)
+    cpu = torch.device("cpu")
+    assert p.ring_slots(["x", "y"], 2, cpu).tolist() == [0, 1]
+    out = types.SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"x"})
+    p.release_for_step(out)
+    assert p.ring_slots(["y", "z"], 2, cpu).tolist() == [1, 0]
+    # Resumed later: it takes a slot again once one is free.
+    p.release_for_step(
+        types.SimpleNamespace(finished_req_ids={"y"}, preempted_req_ids=None)
+    )
+    assert p.ring_slots(["z", "x"], 2, cpu).tolist() == [0, 1]
+
+
+def test_draft_metric_names_dspark_and_its_k(tmp_path, monkeypatch):
+    m = _drafter(tmp_path, _checkpoint(15), _target(15), window=8, slots=1)
+    p = _proposer(m, 1, monkeypatch)
+    p.num_speculative_tokens = 3
+    assert p._metric_bucket_name(8) == "dspark_k3"
+
+
 # The fields of Amazon-FMR/Ergo-dspark's config.json that the covex code reads.
 ERGO_DSPARK_CONFIG = {
     "architectures": ["Qwen3DSparkModel"],  # vLLM rewrites DSparkDraftModel + qwen3
@@ -595,8 +638,77 @@ def test_the_shipped_ergo_dspark_config_builds_the_drafter():
     assert params["markov_w2.weight"].shape == (262144, 256)
 
 
+def test_ring_and_fused_kv_weight_are_counted_in_the_kv_budget():
+    """The worker subtracts the drafter's parameters and buffers from the KV budget; the ring must be among them."""
+    from vllm_neuron.vllm.worker.neuron_worker import NeuronWorker
+
+    with torch.device("meta"):
+        m = DSparkQwen3ForCausalLM.from_configs(
+            dict(ERGO_DSPARK_CONFIG, dspark_window=4096, dspark_ring_slots=32),
+            start_layer_idx=64,
+        )
+    b = m.model
+    b.allocate_ring(torch.device("meta"))
+    # Ergo-dspark at TP 1 here (8 KV heads); at TP 64 it is 1 head per rank, 8x less.
+    rows = 33 * (4096 + 8)
+    ring = 2 * 5 * rows * 8 * 128 * 2 + rows * 4
+    assert b.ring_bytes() == ring
+    fused = b._fused_kv_weight.nbytes
+    assert fused == 5 * 2 * 8 * 128 * 8192 * 2
+    assert sum(t.nbytes for t in m.buffers()) == ring + fused
+    assert not [k for k in m.state_dict() if "ring" in k or "fused_kv" in k]
+    target = torch.nn.Linear(4, 4, device="meta")
+    worker = types.SimpleNamespace(
+        model_runner=types.SimpleNamespace(
+            model=target, drafter=types.SimpleNamespace(model=m)
+        )
+    )
+    params = sum(p.nbytes for p in m.parameters()) + sum(
+        p.nbytes for p in target.parameters()
+    )
+    assert NeuronWorker._get_byte_used_from_model(worker) == params + ring + fused
+
+
 def test_ring_window_is_the_requested_one_capped_by_the_trained_one():
     cfg = types.SimpleNamespace(sliding_window=32768)
     assert dspark_ring_window(cfg, 4096) == 4096
     assert dspark_ring_window(cfg, None) == 32768
     assert dspark_ring_window(cfg, 65536) == 32768
+
+
+def test_context_gate_pauses_speculation_only_when_set(monkeypatch):
+    from vllm_neuron import envs
+    from vllm_neuron.vllm.spec_decode.dspark import spec_context_gate
+
+    monkeypatch.delenv("VLLM_NEURON_SPEC_MAX_CONTEXT", raising=False)
+    assert envs.VLLM_NEURON_SPEC_MAX_CONTEXT == 0  # default: off
+    assert not spec_context_gate(500_000, envs.VLLM_NEURON_SPEC_MAX_CONTEXT)
+    monkeypatch.setenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "65536")
+    limit = envs.VLLM_NEURON_SPEC_MAX_CONTEXT
+    assert limit == 65536
+    assert not spec_context_gate(65535, limit) and spec_context_gate(65536, limit)
+    with pytest.raises(ValueError, match="VLLM_NEURON_SPEC_MAX_CONTEXT"):
+        spec_context_gate(10, -1)
+
+
+def test_runner_skips_proposal_through_the_context_gate():
+    """The gate sits in the runner's existing skip_propose decision (the near-max_model_len path), so a gated batch
+    decodes with the one-token graphs that path already uses."""
+    import inspect
+
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    src = inspect.getsource(NeuronModelRunner)
+    assert (
+        "over_ctx = spec_context_gate(max_position, envs.VLLM_NEURON_SPEC_MAX_CONTEXT)"
+        in src
+    )
+    assert "skip_propose = over_ctx or max_position >= spec_decode_limit" in src
+
+
+@pytest.mark.parametrize("bad", [0, -1, -4096])
+def test_ring_window_of_zero_or_less_is_refused(bad):
+    with pytest.raises(
+        ValueError, match="VLLM_NEURON_DSPARK_WINDOW must be a positive"
+    ):
+        dspark_ring_window(types.SimpleNamespace(sliding_window=32768), bad)

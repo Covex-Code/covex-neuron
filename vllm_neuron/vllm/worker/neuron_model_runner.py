@@ -95,7 +95,7 @@ from vllm_neuron.model.neuron_config import (
 from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
 from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
 from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
-from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer
+from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gate
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
@@ -2755,7 +2755,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
         if isinstance(self.drafter, DSparkProposer):
-            self.drafter.release_requests(scheduler_output.finished_req_ids)
+            self.drafter.release_for_step(scheduler_output)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -5508,6 +5508,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if self.is_dflash_spec and max_num_draft_tokens > 0:
             speculative_headroom += 2
         needed_seq = max_decode_ctx_len + max(1, speculative_headroom)
+        if self._dcp_size > 1:
+            # Under DCP the active token's K/V goes into each rank's last local slot (s_prior - 1). Rank r's local
+            # frame is full up to (dcp - 1 - r) blocks before the bucket boundary, and a full frame loses its last
+            # real key to the active one. Pick the next bucket before any rank's frame fills: (dcp - 1) blocks,
+            # plus the K + 1 rows of a verify block.
+            block_size = self.vllm_config.cache_config.block_size
+            needed_seq += (self._dcp_size - 1) * block_size + max_num_draft_tokens + 1
         return get_bucket_for_count(
             needed_seq,
             self.neuron_config.decode_context_length_buckets + [self.max_model_len],
@@ -7865,7 +7872,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # then schedule spec decode on the next step, bootstrapping
             # the verify→propose loop with the correctly-warmed NEFFs.
             num_reqs = self.input_batch.num_reqs
-            skip_propose = max_position >= spec_decode_limit or (
+            over_ctx = spec_context_gate(max_position, envs.VLLM_NEURON_SPEC_MAX_CONTEXT)
+            if over_ctx and not getattr(self, "_spec_ctx_gate_logged", False):
+                self._spec_ctx_gate_logged = True
+                logger.info(
+                    "Speculation paused: a sequence reached position %d, at or above "
+                    "VLLM_NEURON_SPEC_MAX_CONTEXT=%d; such batches decode one token per step "
+                    "(logged once).",
+                    max_position,
+                    envs.VLLM_NEURON_SPEC_MAX_CONTEXT,
+                )
+            skip_propose = over_ctx or max_position >= spec_decode_limit or (
                 spec_decode_metadata is None
                 and input_ids.shape[0]
                 <= get_decode_padded_batch_size(

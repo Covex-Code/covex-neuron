@@ -112,6 +112,10 @@ if TYPE_CHECKING:
     # checkpoint's sliding_window). Its KV ring holds window + block_size rows
     # per tracked request.
     VLLM_NEURON_DSPARK_WINDOW: int = 4096
+    # Speculation off above this context length (tokens; 0 = no limit): when the
+    # longest sequence in the batch reaches it, the batch decodes one token per
+    # step, as near max_model_len. For comparing verify cost at long contexts.
+    VLLM_NEURON_SPEC_MAX_CONTEXT: int = 0
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -334,6 +338,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_WINDOW": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_WINDOW", "4096")
+    ),
+    "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (

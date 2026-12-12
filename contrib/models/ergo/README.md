@@ -18,15 +18,15 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 |---|---|
 | Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
 | Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
-| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
+| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)); it takes up to 32 tokens, so speculative verify steps of 33 to 128 tokens run it on 32-token chunks |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
 | Speculative decoding (optional) | DSpark drafter [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) in BF16; see [Speculative decoding with DSpark](#speculative-decoding-with-dspark-not-yet-run-on-trainium). CPU-tested only |
 
 ## Usage
 
-Use a Neuron environment with `vllm-neuron` 0.29.0.1.2.0 (we used the Neuron DLAMI venv
-`/opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0`) and install this model. The install adds a `vllm.general_plugins`
+Use a Neuron environment with vLLM 0.32.0 and `vllm-neuron` 0.32.0.1.3.0 (Neuron SDK 2.34; the Neuron DLAMI venv whose
+name starts with `/opt/aws_neuronx_venv_pytorch_inference_vllm_0_32`) and install this model. The install adds a `vllm.general_plugins`
 entry point that registers Ergo in every vLLM process:
 
 ```bash
@@ -92,11 +92,34 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 ### Speculative decoding with DSpark (not yet run on Trainium)
 
 The code is in place and passes the CPU tests, but it has not been served on a `trn2.48xlarge` yet: there are no
-accuracy or speed results for it. To try it, add the drafter to the serve command above:
+accuracy or speed results for it. The full command (the one above, with the drafter and less device memory for the KV
+cache):
 
 ```bash
-    --speculative-config '{"method": "dspark", "model": "/path/to/Ergo-dspark"}'
+pip install -e contrib/models/ergo
+huggingface-cli download Amazon-FMR/Ergo-dspark --local-dir /path/to/Ergo-dspark
+
+export NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400
+export VLLM_NEURON_ERGO_SHARD_CACHE=/path/to/ergo-shards
+export VLLM_NEURON_DSPARK_WINDOW=4096
+
+vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo \
+    --tensor-parallel-size 64 --decode-context-parallel-size 8 \
+    --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+    --enable-chunked-prefill --enable-prefix-caching \
+    --kv-cache-dtype auto --gpu-memory-utilization 0.80 \
+    --speculative-config '{"method": "dspark", "model": "/path/to/Ergo-dspark"}' \
+    --additional-config '{"neuron_config": {
+        "on_device_sampling_config": {},
+        "num_batched_tokens_buckets": [2048], "kv_segment_size_buckets": [2048],
+        "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+        "decode_context_length_buckets": [65536, 262144],
+        "kv_cache_overcommit": true}}' \
+    --port 8000
 ```
+
+The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> ring slots` and the ring's size per core.
 
 - The drafter is a 5-layer model that reads Ergo's hidden states entering layers 2, 17, 32, 47 and 62 and proposes a block of
   drafts in one pass; Ergo then checks all of them in one decode step. The drafter borrows Ergo's embedding and LM head.
@@ -105,9 +128,22 @@ accuracy or speed results for it. To try it, add the drafter to the serve comman
   A smaller `num_speculative_tokens` in `--speculative-config` is also accepted.
 - **Async scheduling is turned off** for DSpark with DCP (the server logs a warning).
 - **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint was trained with 32768).
-  The drafter keeps its own KV in device memory, `window + 8` positions per sequence slot, outside vLLM's KV cache.
+  The drafter keeps its own KV in device memory (the ring), `window + 8` positions for each of `max-num-seqs + 1` slots,
+  outside vLLM's KV cache. Per core at TP 64 (one KV head of 128 per rank, 5 layers, BF16) it is
+  `2 x 5 x (max-num-seqs + 1) x (window + 8) x 128 x 2` bytes plus 4 bytes per position: about 347 MB at window 4096 with
+  `--max-num-seqs 32`, about 2.77 GB at 32768. The ring and the drafter's fused context K/V weight (about 21 MB per core)
+  are counted as drafter buffers, so vLLM sizes its KV cache without them; the server logs the ring's bytes per core.
+- **Window 32768 at low concurrency:** the ring grows with `--max-num-seqs`, not with the requests in flight. A server for
+  c1 / c4 runs can use the trained window with a small `--max-num-seqs` (4 slots + 1 at 32768: about 420 MB per core).
+- **Device memory:** on vLLM 0.32, Ergo without DSpark ran out of device memory at `--gpu-memory-utilization 0.86` during an
+  AgentX c24 hour and held at 0.82; with the drafter, start from 0.80.
 - **Prefix caching:** a prompt prefix served from the cache has no Ergo hidden states, so the drafter sees no context there.
   The output is still exactly greedy; only fewer drafts are accepted until new tokens fill the window.
+- **Known cost at long context:** a verify step runs each request's `K + 1` tokens as one-token rows of the DCP decode
+  kernel, so the 16 global layers read each request's KV `K + 1` times and the DCP mask is `K + 1` times larger than in a
+  plain decode step. At long contexts this can cancel the gain from accepted drafts. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
+  speculation off for a batch once its longest sequence reaches that length (it then decodes one token per step, as near
+  `--max-model-len`), to compare both on the same server.
 
 ### Settings
 
@@ -115,7 +151,8 @@ accuracy or speed results for it. To try it, add the drafter to the serve comman
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
-| `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; only with `--speculative-config` method `dspark` |
+| `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
+| `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 
 ## Compatibility Matrix
 

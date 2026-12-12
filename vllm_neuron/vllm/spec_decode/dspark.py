@@ -31,6 +31,21 @@ logger = logging.getLogger(__name__)
 MAX_VERIFY_ROWS = 256
 
 
+def spec_context_gate(max_position: int, max_context: int) -> bool:
+    """Whether a batch whose longest sequence is at ``max_position`` skips speculation
+    (VLLM_NEURON_SPEC_MAX_CONTEXT; 0 or less = never).
+
+    Example:
+        >>> spec_context_gate(70000, 65536), spec_context_gate(1000, 65536), spec_context_gate(70000, 0)
+        (True, False, False)
+    """
+    if max_context < 0:
+        raise ValueError(
+            f"VLLM_NEURON_SPEC_MAX_CONTEXT must be 0 (off) or a positive length, got {max_context}"
+        )
+    return max_context > 0 and max_position >= max_context
+
+
 def dspark_num_speculative_tokens(
     requested: int | None, block_size: int, max_num_seqs: int
 ) -> int:
@@ -122,7 +137,20 @@ class DSparkProposer(DFlashProposer):
         ring_device = (
             torch.device("meta") if envs.VLLM_NEURON_CPU_COMPILE else self.device
         )
-        self.model.model.allocate_ring(ring_device)
+        backbone = self.model.model
+        backbone.allocate_ring(ring_device)
+        fused = backbone._fused_kv_weight
+        logger.info(
+            "DSpark: ring %d bytes per core (%.1f MiB: %d layers x %d slots + scratch x %d rows, window %d), "
+            "fused context K/V weight %d bytes; both counted in the KV budget as drafter buffers",
+            backbone.ring_bytes(),
+            backbone.ring_bytes() / 2**20,
+            len(backbone.layers),
+            self.num_slots,
+            backbone.ring_len,
+            self.window,
+            fused.nbytes if fused is not None else 0,
+        )
         return compiled
 
     def validate_same_kv_cache_group(self, kv_cache_config) -> None:
@@ -153,6 +181,19 @@ class DSparkProposer(DFlashProposer):
             slot = self._slot_of.pop(req_id, None)
             if slot is not None:
                 self._free_slots.append(slot)
+
+    def _metric_bucket_name(self, block_len: int) -> str:
+        del block_len  # DSpark drafts K <= block_size tokens; the label names the method and the real K
+        return f"dspark_k{self.num_speculative_tokens}"
+
+    def release_for_step(self, scheduler_output) -> None:
+        """Return the slots of finished and of preempted requests. A preempted request leaves the batch without
+        finishing and recomputes when resumed (its new slot is cleared then); keeping its slot would let more
+        requests than slots hold one under async scheduling."""
+        self.release_requests(
+            set(scheduler_output.finished_req_ids)
+            | set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        )
 
     def ring_slots(
         self, req_ids: list[str] | None, batch_size: int, device: torch.device

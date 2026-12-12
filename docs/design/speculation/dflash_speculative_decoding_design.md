@@ -127,10 +127,18 @@ and async correction. The drafter differs in three ways:
   anchor.
 - **Draft KV in a per-request ring.** The drafter attends over a sliding window (`VLLM_NEURON_DSPARK_WINDOW`, capped by the
   checkpoint's `sliding_window`), so it keeps its KV in its own buffers of `window + block_size` positions per request slot,
-  not in vLLM's paged KV cache (`get_kv_spec()` returns no layers). `DSparkProposer` assigns one slot per running request,
-  clears it for a new owner and frees it when the request finishes; padding rows write to a scratch slot. Each step writes
-  the accepted tokens' context K/V and then the block's own K/V, so rows of rejected drafts are overwritten before anyone
-  reads them.
+  not in vLLM's paged KV cache (`get_kv_spec()` returns no layers). The ring and the fused context K/V weight are
+  non-persistent buffers of the drafter, so the worker subtracts them from the KV budget. `DSparkProposer` assigns one
+  slot per running request, clears it for a new owner and frees it when the request finishes or is preempted; padding
+  rows write to a scratch slot. Each step writes the accepted tokens' context K/V and then the block's own K/V, so rows
+  of rejected drafts are overwritten before anyone reads them.
+
+On vLLM 0.32 the V1 runner check lists "dspark speculative decoding" as unsupported (upstream runs DSpark only on the V2
+GPU runner). The Neuron policy sends DSpark to V1, which implements it, so `_apply_neuron_policy_patch` drops that one
+entry for a DSpark draft and keeps every other V1 check. The drafter's vocab lookups (token embedding, Markov `w1`) take
+the stamped rank tensor, so the traced draft graph is the same on every TP rank. `VLLM_NEURON_SPEC_MAX_CONTEXT`
+(default off) skips the proposal for a batch whose longest sequence reaches that length, through the same path as the
+stop near `max_model_len`.
 
 ## Implementation Details
 

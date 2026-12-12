@@ -226,6 +226,10 @@ class DFlashProposer:
             self.draft_model_config.hf_config,
         )
 
+    def _metric_bucket_name(self, block_len: int) -> str:
+        """Label of the draft NEFF execution metric."""
+        return f"dflash_block{block_len}"
+
     def _extra_model_inputs(self, batch_size: int, device: torch.device) -> dict:
         """Extra keyword inputs of the draft model's forward (none for DFlash)."""
         return {}
@@ -698,6 +702,6 @@ class DFlashProposer:
         if not is_warmup:
             NEFF_EXECUTION_COUNT.labels(
                 model_name=self.speculative_config.model,
-                bucket_name=f"dflash_block{block_len}",
+                bucket_name=self._metric_bucket_name(block_len),
             ).inc()
         return draft_token_ids, drafts_only

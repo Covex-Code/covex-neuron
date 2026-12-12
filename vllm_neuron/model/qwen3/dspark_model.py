@@ -49,6 +49,7 @@ from vllm_neuron.model.qwen3.dflash_model import (
     _rotate_half,
 )
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
+from vllm_neuron.parallel.neuron_parallel_state import try_get_rank_in_group_tensor
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 
 # Position of an empty ring row. Far below any window start, and an int32
@@ -101,7 +102,12 @@ def dspark_ring_window(draft_hf_config, requested: int | None) -> int:
         1024
     """
     trained = getattr(draft_hf_config, "sliding_window", None)
-    window = requested if requested else trained
+    if requested is not None and requested <= 0:
+        raise ValueError(
+            f"VLLM_NEURON_DSPARK_WINDOW must be a positive number of tokens, got {requested} "
+            f"(unset means 4096; the checkpoint was trained with {trained})"
+        )
+    window = requested if requested is not None else trained
     if window is None:
         raise ValueError("DSpark needs a draft window: set VLLM_NEURON_DSPARK_WINDOW")
     return min(window, trained) if trained else window
@@ -116,9 +122,32 @@ class DSparkQwen3Model(DFlashQwen3Model):
         self.ring_len = config.dspark_window + config.block_size
         self.num_slots = config.dspark_ring_slots
         self.scratch_slot = config.dspark_ring_slots
-        self.k_ring: list[torch.Tensor] | None = None
-        self.v_ring: list[torch.Tensor] | None = None
-        self.ring_pos: torch.Tensor | None = None
+        # The ring and the fused context K/V weight live on the device next to the weights. As non-persistent
+        # buffers they are counted by model.buffers(), which the worker subtracts from the KV budget, and they
+        # stay out of the state dict.
+        for i in range(len(self.layers)):
+            self.register_buffer(f"k_ring_{i}", None, persistent=False)
+            self.register_buffer(f"v_ring_{i}", None, persistent=False)
+        self.register_buffer("ring_pos", None, persistent=False)
+        self.register_buffer("_fused_kv_weight", None, persistent=False)
+
+    @property
+    def k_ring(self) -> list[torch.Tensor] | None:
+        if self.ring_pos is None:
+            return None
+        return [getattr(self, f"k_ring_{i}") for i in range(len(self.layers))]
+
+    @property
+    def v_ring(self) -> list[torch.Tensor] | None:
+        if self.ring_pos is None:
+            return None
+        return [getattr(self, f"v_ring_{i}") for i in range(len(self.layers))]
+
+    def ring_bytes(self) -> int:
+        """Device bytes of the ring (K, V and positions) on this rank."""
+        if self.ring_pos is None:
+            return 0
+        return self.ring_pos.nbytes + sum(t.nbytes for t in self.k_ring + self.v_ring)
 
     # -- ring --------------------------------------------------------------
 
@@ -132,12 +161,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
             attn0.head_dim,
         )
         dtype = self.config.torch_dtype
-        self.k_ring = [
-            torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers
-        ]
-        self.v_ring = [
-            torch.zeros(shape, dtype=dtype, device=device) for _ in self.layers
-        ]
+        for i in range(len(self.layers)):
+            setattr(self, f"k_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
+            setattr(self, f"v_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
         self.ring_pos = torch.full(
             (self.num_slots + 1, self.ring_len),
             RING_EMPTY,
@@ -242,8 +268,12 @@ class DSparkQwen3Model(DFlashQwen3Model):
             ring_slots: ``[B]`` ring slot of each request (scratch for padding).
         """
         dtype = self.config.torch_dtype
-        # The target's embedding table may be FP32 (Ergo); the drafter runs BF16.
-        hidden_states = self.embed_input_ids(input_ids).to(dtype)
+        # The target's embedding table may be FP32 (Ergo); the drafter runs BF16. The vocab range comes from the
+        # stamped rank tensor, so the traced graph is the same on every rank (one SPMD graph, one cache entry).
+        rank = try_get_rank_in_group_tensor(get_tp_group())
+        hidden_states = self.embed_tokens(
+            input_ids, scatter_tokens=False, rank=rank
+        ).to(dtype)
         cos, sin = self.rotary_emb(positions, device=hidden_states.device, dtype=dtype)
         for i, layer in enumerate(self.layers):
             residual = hidden_states
@@ -411,8 +441,9 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         hidden = backbone(input_ids, positions, ring_slots)
         base_logits = self.lm_head(hidden).view(B, K, -1)
         drafts, prev = [], anchor
+        rank = try_get_rank_in_group_tensor(self.tp_group)
         for i in range(K):
-            bias = self.markov_w2(self.markov_w1(prev, scatter_tokens=False))
+            bias = self.markov_w2(self.markov_w1(prev, scatter_tokens=False, rank=rank))
             drafts.append(self._sample_draft_tokens(base_logits[:, i] + bias))
             prev = drafts[-1]
         drafts = torch.stack(drafts, dim=1).to(torch.int32)
