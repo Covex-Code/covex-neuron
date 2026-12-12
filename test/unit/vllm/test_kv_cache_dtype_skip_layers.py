@@ -299,16 +299,23 @@ def test_mixed_dtype_views_of_one_buffer(monkeypatch):
     gk, gv = caches[G_NAME]
     sk, sv = caches[S_NAME]
     nb = NUM_BLOCKS
-    assert (gk.shape, gk.dtype) == ((nb, 1, 16, D, 2), FP8)  # packed K
-    assert (gv.shape, gv.dtype) == ((nb, 1, BLOCK, D), FP8)
+    # The FP8 global layer is bound as a BF16 carrier of the same bytes (AOTAutograd
+    # refuses mutated aliased inputs of different dtypes): one graph-input dtype per
+    # buffer. The model reinterprets it (runner.model._kv_cache_views).
+    assert (gk.shape, gk.dtype) == ((nb, 1, 16, D), BF16)
+    assert (gv.shape, gv.dtype) == ((nb, 1, 16, D), BF16)
     assert (sk.shape, sk.dtype) == ((nb, 1, 16, D), BF16)
     assert (sv.shape, sv.dtype) == ((nb, 1, 16, D), BF16)
     assert gk.untyped_storage().data_ptr() == sk.untyped_storage().data_ptr()
+    assert runner.model._kv_cache_views == {G_NAME: (FP8, True)}
+    assert S_NAME not in runner.model._kv_cache_views
+    gk8 = gk.view(FP8).view(nb, 1, 16, D, 2)  # packed K, as ErgoAttention.k_cache gives it
+    gv8 = gv.view(FP8).view(nb, 1, BLOCK, D)
 
     # Block 2 of the global group. vLLM gives a block id to one group at a time, so the
     # other group's block 2 shares these bytes; every other block must stay untouched.
-    gk[2].view(torch.uint8).fill_(0x38)  # 1.0 in e4m3fn
-    gv[2].view(torch.uint8).fill_(0x38)
+    gk8[2].view(torch.uint8).fill_(0x38)  # 1.0 in e4m3fn
+    gv8[2].view(torch.uint8).fill_(0x38)
     for j in range(nb):
         if j != 2:
             assert not sk[j].any() and not sv[j].any()

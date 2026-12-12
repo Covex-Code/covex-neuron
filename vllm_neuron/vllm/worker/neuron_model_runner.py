@@ -11098,6 +11098,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Build KV caches per group
         kv_caches = {}
+        # layer name -> (cache dtype, packed K) for layers bound as BF16 carriers
+        kv_cache_views: dict[str, tuple[torch.dtype, bool]] = {}
         for group in kv_cache_config.kv_cache_groups:
             kv_cache_spec = group.kv_cache_spec
 
@@ -11136,14 +11138,39 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         block_size,
                         head_size,
                     )
-                    # K and V are backed by the same (2, ...) storage; only the K
-                    # slice is reshaped to the packed layout when FP8 packing is
-                    # enabled (same numel, different view).
-                    k_cache, v_cache, typed_tensor = _shared_kv_slices(
-                        raw_tensor, kv_cache_spec.dtype, kv_shape
-                    )
-                    if k_is_packed:
-                        k_cache = _shared_packed_k(k_cache, k_cache_shape)
+                    # --kv-cache-dtype-skip-layers: one raw buffer holds an FP8
+                    # layer and BF16 layers. AOTAutograd refuses input mutations on
+                    # aliased views of different dtypes ("does not yet handle input
+                    # mutations on views with different dtypes"; first device run,
+                    # 12-12). Bind the 1-byte FP8 layer as a BF16 carrier of the
+                    # same bytes, (2, nb, heads, block // 2, head) -- for Ergo the
+                    # very slice objects of its BF16 b16 sliding layers -- and let
+                    # the model reinterpret it in the graph (_kv_cache_views).
+                    if (
+                        kv_cache_dtype_skip_layers_apply(self.vllm_config.cache_config)
+                        and kv_cache_spec.dtype.itemsize == 1
+                        and block_size % 2 == 0
+                    ):
+                        carrier_shape = (
+                            num_caches,
+                            num_blocks,
+                            num_kv_heads,
+                            block_size // 2,
+                            head_size,
+                        )
+                        k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                            raw_tensor, torch.bfloat16, carrier_shape
+                        )
+                        kv_cache_views[layer_name] = (kv_cache_spec.dtype, k_is_packed)
+                    else:
+                        # K and V are backed by the same (2, ...) storage; only the K
+                        # slice is reshaped to the packed layout when FP8 packing is
+                        # enabled (same numel, different view).
+                        k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                            raw_tensor, kv_cache_spec.dtype, kv_shape
+                        )
+                        if k_is_packed:
+                            k_cache = _shared_packed_k(k_cache, k_cache_shape)
                     # Key-only caches bind a 1-element list: there is no V half.
                     kv_caches[layer_name] = (
                         [k_cache] if num_caches == 1 else [k_cache, v_cache]
@@ -11208,6 +11235,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
 
         # This binds the cache tensors to the model
+        if kv_cache_views:
+            # Only models that opted in (supports_kv_cache_dtype_skip_layers) get
+            # here; they read this in bind_kv_cache.
+            getattr(self.model, "_orig_mod", self.model)._kv_cache_views = kv_cache_views
+            logger.info(
+                "KV: %d FP8 layers bound as BF16 carriers (reinterpreted in the model)",
+                len(kv_cache_views),
+            )
         self.model.bind_kv_cache(kv_caches)
 
         if self.speculative_config and self.speculative_config.use_eagle():
