@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import torch
-from vllm.config import ModelConfig
+from vllm.config import CacheConfig, ModelConfig
 
 
 QUANTIZED_KV_CACHE_DTYPES = ["fp8", "fp8_e4m3"]
@@ -73,6 +73,43 @@ def kv_cache_dtype_str_to_dtype(
         )
 
     return _SUPPORTED_KV_CACHE_DTYPES[kv_cache_dtype]
+
+
+def kv_cache_dtype_for_layer(
+    cache_config: CacheConfig, layer_index: int, sliding_window: int | None
+) -> str:
+    """Return one layer's KV cache dtype string under --kv-cache-dtype-skip-layers.
+
+    The same rule as vLLM's ``Attention`` layer: a layer keeps the model dtype
+    ("auto") when the skip list holds "sliding_window" and the layer has a
+    sliding window, or when the list holds the layer's index. Every other
+    layer uses ``cache_config.cache_dtype``. The model runner (KV cache specs)
+    and the models (KV scales) both call this, so they cannot disagree.
+
+    Args:
+        cache_config: The vLLM cache config (``cache_dtype`` and
+            ``kv_cache_dtype_skip_layers``).
+        layer_index: The decoder layer index (``extract_layer_index`` of the
+            layer name).
+        sliding_window: The layer's sliding window, or None for a full
+            attention layer.
+
+    Returns:
+        "auto" for a skipped layer, else ``cache_config.cache_dtype``.
+
+    Example:
+        >>> # --kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window
+        >>> kv_cache_dtype_for_layer(cache_config, 0, sliding_window=512)
+        'auto'
+        >>> kv_cache_dtype_for_layer(cache_config, 3, sliding_window=None)
+        'fp8_e4m3'
+    """
+    skip = getattr(cache_config, "kv_cache_dtype_skip_layers", None) or ()
+    if ("sliding_window" in skip and sliding_window is not None) or str(
+        layer_index
+    ) in skip:
+        return "auto"
+    return cache_config.cache_dtype
 
 
 def validate_fp8_segmented_supported(kv_is_fp8: bool, fp8_packed: bool) -> None:
