@@ -10994,6 +10994,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if getattr(self.model, "use_stacked_kv_cache", False):
             return self._initialize_stacked_kv_cache(kv_cache_config)
 
+        # The views below cut each layer's buffer into whole pages of the layer's
+        # own spec (num_blocks = bytes // page_size_bytes), so they cannot read a
+        # padded page or groups with different page sizes. Fail here with the
+        # cause instead of a view-shape error.
+        group_specs = [g.kv_cache_spec for g in kv_cache_config.kv_cache_groups]
+        group_pages = {spec.page_size_bytes for spec in group_specs}
+        if len(group_pages) > 1 or any(
+            getattr(spec, "page_size_padded", None) is not None for spec in group_specs
+        ):
+            raise ValueError(
+                "The Neuron KV cache needs one unpadded page size over all KV cache "
+                f"groups, got page sizes {sorted(group_pages)} and page_size_padded "
+                f"{[getattr(s, 'page_size_padded', None) for s in group_specs]}. With "
+                "--kv-cache-dtype-skip-layers, skip only layers whose page can match "
+                "the quantized layers' page (e.g. sliding_window)."
+            )
+
         # Initialize the KV Cache tensors
         tensors = kv_cache_config.kv_cache_tensors
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
