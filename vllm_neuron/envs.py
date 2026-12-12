@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP: Optional[str] = None
     VLLM_NEURON_DECODE_STEPS_PER_PREFILL: Optional[str] = None
     VLLM_NEURON_DECODE_TARGET_MS: Optional[str] = None
+    # Path of a key=value file the scheduler re-reads for the three options
+    # above while the server runs (benchmark sweeps). See NeuronScheduler.
+    VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -350,6 +353,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_DECODE_STEPS_PER_PREFILL"
     ),
     "VLLM_NEURON_DECODE_TARGET_MS": lambda: os.getenv("VLLM_NEURON_DECODE_TARGET_MS"),
+    "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
+        "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
+    ),
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600

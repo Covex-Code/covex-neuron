@@ -16,6 +16,7 @@ Needs vLLM 0.29 (CPU is enough); no Neuron device or compiler.
 """
 
 import json
+import os
 
 import pytest
 import torch
@@ -690,3 +691,211 @@ def test_env_values_are_validated(model_dir, monkeypatch):
     monkeypatch.setenv("VLLM_NEURON_DECODE_STEPS_PER_PREFILL", "0")
     with pytest.raises(ValueError):
         make_scheduler(model_dir)
+
+
+# ---- VLLM_NEURON_SCHEDULER_CONTROL_FILE: options changed while the server runs ----
+
+
+class ControlFile:
+    """A control file whose mtime moves forward on every write, so a rewrite in
+    the same clock tick is still seen as a change."""
+
+    def __init__(self, path):
+        self.path = path
+        self.writes = 0
+
+    def write(self, text):
+        self.path.write_text(text)
+        self.writes += 1
+        ns = self.writes * 10**9
+        os.utime(self.path, ns=(ns, ns))
+
+
+def make_controlled(model_dir, tmp_path, monkeypatch, text=None, **kw):
+    """A scheduler reading tmp_path/control (written with `text` unless None), with
+    a clock that moves 2 s per call so every schedule() may re-read the file."""
+    ctl = ControlFile(tmp_path / "control")
+    if text is not None:
+        ctl.write(text)
+    monkeypatch.setenv("VLLM_NEURON_SCHEDULER_CONTROL_FILE", str(ctl.path))
+    s = make_scheduler(model_dir, **kw)
+    ticks = iter(range(0, 10**9, 2))
+    s._clock = lambda: float(next(ticks))
+    return s, ctl
+
+
+def options(s):
+    return (
+        s.prefill_chunks_per_decode_step,
+        s.decode_steps_per_prefill,
+        round(s.decode_target_s * 1e3, 6),
+    )
+
+
+@pytest.mark.parametrize("n, m", [(1, 1), (1, 3), (2, 2)])
+def test_control_file_turns_interleave_on_in_a_running_server(
+    model_dir, tmp_path, monkeypatch, n, m
+):
+    # Started with the options off; after the file is written the long prompt is
+    # scheduled exactly as by a server started with N, M.
+    s, ctl = make_controlled(model_dir, tmp_path, monkeypatch)
+    setup_decodes_then_long_prefill(s)
+    assert options(s) == (0, 1, 0)
+    ctl.write(f"prefill_chunks_per_decode_step={n}\ndecode_steps_per_prefill={m}\n")
+    got = long_prompt_pattern(s)
+    monkeypatch.delenv("VLLM_NEURON_SCHEDULER_CONTROL_FILE")
+    ref = make_scheduler(model_dir, interleave=n, decodes=m)
+    setup_decodes_then_long_prefill(ref)
+    assert got == long_prompt_pattern(ref)
+    assert "D" in got
+
+
+def test_control_file_off_and_back_to_startup_values(model_dir, tmp_path, monkeypatch):
+    s, ctl = make_controlled(
+        model_dir, tmp_path, monkeypatch, interleave=1, decodes=2, target_ms=150
+    )
+    setup_decodes_then_long_prefill(s)
+    ctl.write("prefill_chunks_per_decode_step = 0  # off\n")
+    got = long_prompt_pattern(s)
+    assert got == ["P"] * 6, got  # the default: decodes wait for the whole prompt
+    # Keys not in the file take their start-up values; an empty file restores all.
+    ctl.write("")
+    s.schedule()
+    assert options(s) == (1, 2, 150)
+
+
+def test_env_style_keys_accepted(model_dir, tmp_path, monkeypatch):
+    s, _ = make_controlled(
+        model_dir,
+        tmp_path,
+        monkeypatch,
+        text="VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP=1\n"
+        "VLLM_NEURON_DECODE_TARGET_MS=200\n",
+    )
+    s.schedule()
+    assert options(s) == (1, 1, 200)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "decode_steps_per_prefill=0",
+        "prefill_chunks_per_decode_step=-1",
+        "decode_target_ms=-5",
+        "decode_target_ms=nan",
+        "decode_target_ms=abc",
+        "max_num_seqs=64",
+        "prefill_chunks_per_decode_step 1",
+        # one bad line spoils the file: nothing in it is applied
+        "prefill_chunks_per_decode_step=3\ndecode_steps_per_prefill=0",
+    ],
+)
+def test_bad_control_file_keeps_current_options(model_dir, tmp_path, monkeypatch, bad):
+    s, ctl = make_controlled(model_dir, tmp_path, monkeypatch, interleave=1)
+    ctl.write("prefill_chunks_per_decode_step=2\ndecode_steps_per_prefill=2\n")
+    s.schedule()
+    assert options(s) == (2, 2, 0)
+    ctl.write(bad)
+    s.schedule()  # no exception: a running server keeps serving
+    assert options(s) == (2, 2, 0)
+
+
+def test_missing_control_file_keeps_startup_values(model_dir, tmp_path, monkeypatch):
+    s, _ = make_controlled(model_dir, tmp_path, monkeypatch, interleave=1, decodes=3)
+    setup_decodes_then_long_prefill(s)
+    assert options(s) == (1, 3, 0)
+    assert long_prompt_pattern(s).count("D") > 0
+
+
+def test_control_file_read_at_most_once_a_second(model_dir, tmp_path, monkeypatch):
+    s, ctl = make_controlled(model_dir, tmp_path, monkeypatch)
+    now = [100.0]
+    s._clock = lambda: now[0]
+    ctl.write("prefill_chunks_per_decode_step=1")
+    s.schedule()
+    assert options(s)[0] == 1
+    ctl.write("prefill_chunks_per_decode_step=2")
+    now[0] += 0.5
+    s.schedule()
+    assert options(s)[0] == 1
+    now[0] += 0.6
+    s.schedule()
+    assert options(s)[0] == 2
+
+
+def test_target_set_later_uses_times_measured_before(model_dir, tmp_path, monkeypatch):
+    # With a control file the step times are measured while the options are off,
+    # so a target written later acts at once: (1 x 0.5 + M x 0.1) / M <= 0.3 -> 3.
+    s, ctl = make_controlled(model_dir, tmp_path, monkeypatch)
+    times = FakeStepTimes(s, 0.5, 0.1)
+    for i in range(3):
+        s.add_request(make_request(f"d{i}", 32, 400))
+    s.add_request(make_request("long", CHUNK * 8, 4))
+    for _ in range(12):
+        step(s, times.advance)
+    assert set(s._step_time_ema) == {"prefill", "decode"}
+    ctl.write("prefill_chunks_per_decode_step=1\ndecode_target_ms=300\n")
+    times.now += 5
+    step(s, times.advance)
+    assert options(s) == (1, 1, 300)
+    assert s._decode_steps_this_turn() == 3
+
+
+def test_no_control_file_no_reads_and_no_timing(model_dir, monkeypatch):
+    monkeypatch.delenv("VLLM_NEURON_SCHEDULER_CONTROL_FILE", raising=False)
+    s = make_scheduler(model_dir, interleave=1)
+
+    setup_decodes_then_long_prefill(s)
+    for _ in range(5):
+        step(s)
+    assert s._control_checked_at is None  # returned before any clock or stat
+    assert s._step_time_ema == {} and s._pending_step_kinds == {}
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_switching_mid_run_finishes_every_request(
+    model_dir, tmp_path, monkeypatch, async_scheduling
+):
+    # Options rewritten every 7 schedule() calls, in the middle of prompts and of
+    # decode turns: every request still gets its token count, no batch mixes a
+    # prefill with decodes, and no scheduled step stays pending.
+    s, ctl = make_controlled(
+        model_dir, tmp_path, monkeypatch, async_scheduling=async_scheduling
+    )
+    settings = [
+        "prefill_chunks_per_decode_step=1",
+        "prefill_chunks_per_decode_step=2\ndecode_steps_per_prefill=3",
+        "",
+        "prefill_chunks_per_decode_step=1\ndecode_target_ms=50",
+        "prefill_chunks_per_decode_step=0",
+    ]
+    calls = [0]
+    orig_schedule = s.schedule
+
+    def schedule(*a, **k):
+        calls[0] += 1
+        if calls[0] % 7 == 0:
+            ctl.write(settings[(calls[0] // 7) % len(settings)])
+        return orig_schedule(*a, **k)
+
+    s.schedule = schedule
+    lengths = [40, 700, 1500, 90, 2600, 300, 1200, 50, 3000, 512, 33, 1800]
+    max_tokens = [30, 5, 12, 60, 3, 25, 8, 40, 2, 16, 50, 9]
+    want, got = {}, {}
+    for i, (pl, mt) in enumerate(zip(lengths, max_tokens)):
+        want[f"r{i}"] = mt
+        s.add_request(make_request(f"r{i}", pl, mt))
+    orig_free = s._free_request
+
+    def record(request, *a, **k):
+        got[request.request_id] = request.num_output_tokens
+        return orig_free(request, *a, **k)
+
+    s._free_request = record
+    if async_scheduling:
+        run_async_until_idle(s)
+    else:
+        run_until_idle(s)
+    assert got == want
+    assert ctl.writes >= 10
+    assert s._pending_step_kinds == {}

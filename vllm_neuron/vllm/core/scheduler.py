@@ -9,6 +9,7 @@ bucket-aware admission control.
 
 import logging
 import math
+import os
 import time
 from collections import deque
 from enum import Enum, auto
@@ -434,43 +435,31 @@ class NeuronScheduler(Scheduler):
         # hidden for that step), so each decode waits at most N chunks. The
         # prefill work is the same; it finishes later. 0 (default) keeps the
         # old behaviour.
-        self.prefill_chunks_per_decode_step = int(
-            _scheduler_option(neuron_config, "prefill_chunks_per_decode_step", 0)
-        )
-        if self.prefill_chunks_per_decode_step < 0:
-            raise ValueError(
-                "prefill_chunks_per_decode_step must be >= 0, got "
-                f"{self.prefill_chunks_per_decode_step}"
-            )
         # Decode steps to run each time the decodes get their turn (merlin's
         # prefill_every): a decoding request's time per token is about
         # (N x chunk + M x decode step) / M, so M > 1 lowers it at the cost of a
         # slower prefill. 1 (default) is one decode step per turn.
-        self.decode_steps_per_prefill = int(
-            _scheduler_option(neuron_config, "decode_steps_per_prefill", 1)
-        )
-        if self.decode_steps_per_prefill < 1:
-            raise ValueError(
-                "decode_steps_per_prefill must be >= 1, got "
-                f"{self.decode_steps_per_prefill}"
-            )
-        # Prefill-chunk steps scheduled since the decodes last had their turn,
-        # and interleaved decode steps run in the current turn.
-        self._prefill_steps_since_decode: int = 0
-        self._interleave_decode_steps: int = 0
         # decode_target_ms > 0 (merlin's decode_target_ms): choose the decode
         # steps per turn from measured step times, so that a decoding request's
         # time per token, (N x prefill step + M x decode step) / M, stays within
         # the target. decode_steps_per_prefill is the floor, 16 the cap; until
         # both step kinds have been measured the floor is used.
-        self.decode_target_s = (
-            float(_scheduler_option(neuron_config, "decode_target_ms", 0.0)) / 1e3
-        )
-        if self.decode_target_s < 0:
-            raise ValueError(
-                "decode_target_ms must be >= 0, got "
-                f"{self.decode_target_s * 1e3}"
-            )
+        self._startup_scheduler_options = {
+            "prefill_chunks_per_decode_step": _scheduler_option(
+                neuron_config, "prefill_chunks_per_decode_step", 0
+            ),
+            "decode_steps_per_prefill": _scheduler_option(
+                neuron_config, "decode_steps_per_prefill", 1
+            ),
+            "decode_target_ms": _scheduler_option(
+                neuron_config, "decode_target_ms", 0.0
+            ),
+        }
+        self._set_scheduler_options(self._startup_scheduler_options)
+        # Prefill-chunk steps scheduled since the decodes last had their turn,
+        # and interleaved decode steps run in the current turn.
+        self._prefill_steps_since_decode: int = 0
+        self._interleave_decode_steps: int = 0
         self.max_decode_steps_per_prefill = 16
         # EMA (weight 0.2 on the new value) of measured step seconds per kind.
         self._step_time_ema: dict[str, float] = {}
@@ -479,20 +468,15 @@ class NeuronScheduler(Scheduler):
         self._last_output_time: float | None = None
         self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
-        if self.prefill_chunks_per_decode_step:
-            logger.info(
-                "Decode steps after every %d prefill chunk step(s) while a prefill "
-                "is in progress (prefill_chunks_per_decode_step): %d per turn "
-                "(decode_steps_per_prefill)%s.",
-                self.prefill_chunks_per_decode_step,
-                self.decode_steps_per_prefill,
-                (
-                    f", more when needed to keep {self.decode_target_s * 1e3:.0f} "
-                    "ms per token (decode_target_ms)"
-                    if self.decode_target_s
-                    else ""
-                ),
-            )
+        # Optional control file (VLLM_NEURON_SCHEDULER_CONTROL_FILE) for
+        # benchmark sweeps: the three options above are read from it again
+        # while the server runs, so one server start serves several settings.
+        # Step times are then measured from the start, so that a target set
+        # later has measurements at once.
+        self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
+        self._control_checked_at: float | None = None
+        self._control_mtime: int | None = None
+        self._log_scheduler_options()
 
         if not self.kv_cache_overcommit and 0 < max_concurrent < self.max_num_seqs:
             logger.warning(
@@ -520,6 +504,111 @@ class NeuronScheduler(Scheduler):
         # EngineCoreOutput + scheduler-driven ec_connector.request_finished) lands
         # in the pinned vLLM, delete all three and use the stock path.
         self._ec_locator_by_mm_hash: dict[str, dict] = {}
+
+    def _set_scheduler_options(self, options: dict) -> None:
+        """Validate and apply prefill_chunks_per_decode_step,
+        decode_steps_per_prefill and decode_target_ms; raise ValueError and
+        change nothing when one is out of range."""
+        n = int(options["prefill_chunks_per_decode_step"])
+        m = int(options["decode_steps_per_prefill"])
+        target_ms = float(options["decode_target_ms"])
+        if n < 0:
+            raise ValueError(f"prefill_chunks_per_decode_step must be >= 0, got {n}")
+        if m < 1:
+            raise ValueError(f"decode_steps_per_prefill must be >= 1, got {m}")
+        if not target_ms >= 0:
+            raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
+        self.prefill_chunks_per_decode_step = n
+        self.decode_steps_per_prefill = m
+        self.decode_target_s = target_ms / 1e3
+
+    def _log_scheduler_options(self) -> None:
+        if self.prefill_chunks_per_decode_step:
+            logger.info(
+                "Decode steps after every %d prefill chunk step(s) while a prefill "
+                "is in progress (prefill_chunks_per_decode_step): %d per turn "
+                "(decode_steps_per_prefill)%s.",
+                self.prefill_chunks_per_decode_step,
+                self.decode_steps_per_prefill,
+                (
+                    f", more when needed to keep {self.decode_target_s * 1e3:.0f} "
+                    "ms per token (decode_target_ms)"
+                    if self.decode_target_s
+                    else ""
+                ),
+            )
+        elif self._control_file:
+            logger.info("Decode steps between prefill chunks: off.")
+
+    def _measures_step_times(self) -> bool:
+        return bool(self.decode_target_s or self._control_file)
+
+    def _reload_control_file(self) -> None:
+        """Re-read the control file at most once a second, when its mtime has
+        changed. Lines are key=value for the three scheduler options; a key
+        not in the file takes its start-up value, so an empty file restores
+        them. A missing file or a bad value keeps the current options."""
+        if not self._control_file:
+            return
+        now = self._clock()
+        if (
+            self._control_checked_at is not None
+            and now - self._control_checked_at < 1.0
+        ):
+            return
+        self._control_checked_at = now
+        try:
+            mtime = os.stat(self._control_file).st_mtime_ns
+            if mtime == self._control_mtime:
+                return
+            with open(self._control_file, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            return
+        self._control_mtime = mtime
+        options = dict(self._startup_scheduler_options)
+        old = (
+            self.prefill_chunks_per_decode_step,
+            self.decode_steps_per_prefill,
+            self.decode_target_s,
+        )
+        try:
+            for line in text.splitlines():
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if "=" not in line:
+                    raise ValueError(f"not key=value: {line!r}")
+                key, value = (part.strip() for part in line.split("=", 1))
+                key = key.lower().removeprefix("vllm_neuron_")
+                if key not in options:
+                    raise ValueError(f"unknown option {key!r}")
+                options[key] = value
+            self._set_scheduler_options(options)
+        except ValueError as e:
+            logger.warning(
+                "Scheduler control file %s ignored: %s", self._control_file, e
+            )
+            return
+        new = (
+            self.prefill_chunks_per_decode_step,
+            self.decode_steps_per_prefill,
+            self.decode_target_s,
+        )
+        if new != old:
+            # A new turn starts under the new options.
+            self._prefill_steps_since_decode = 0
+            self._interleave_decode_steps = 0
+            self._logged_decode_steps = None
+        logger.info(
+            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
+            "decode_steps_per_prefill=%d decode_target_ms=%g",
+            self._control_file,
+            new[0],
+            new[1],
+            new[2] * 1e3,
+        )
+        self._log_scheduler_options()
 
     def get_grammar_bitmask(self, scheduler_output):
         """Return the grammar bitmask of ``scheduler_output``, and build it one time only.
@@ -601,7 +690,7 @@ class NeuronScheduler(Scheduler):
         """
         # The grammars accept the sampled tokens here, so a cached bitmask is stale.
         self._grammar_output_cache = None
-        if self.decode_target_s:
+        if self._measures_step_times():
             self._note_step_done(scheduler_output)
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
@@ -2159,6 +2248,7 @@ class NeuronScheduler(Scheduler):
         Returns:
             SchedulerOutput with padded token counts for prefill requests.
         """
+        self._reload_control_file()
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
@@ -2500,7 +2590,7 @@ class NeuronScheduler(Scheduler):
         # Step 8: Update states
         self._update_state(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
-            if self.decode_target_s:
+            if self._measures_step_times():
                 self._note_step_scheduled(scheduler_output)
             if interleave_decode_step:
                 # The decodes' turn lasts decode_steps_per_prefill steps (more
