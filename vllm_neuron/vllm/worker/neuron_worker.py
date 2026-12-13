@@ -665,11 +665,11 @@ class NeuronWorker(WorkerBase):
            ensure_kv_transfer_initialized
         2. Create torch device and model runner
         """
-        # Pin device-worker CPU threads to 1. Workers inherit the frontend's
-        # OMP_NUM_THREADS default (set for multimodal patchify), which skips
-        # vLLM's own worker cap; without this reset the workers would
-        # oversubscribe the host. Mirrors vllm_neuron/utils/executor.py.
+        # Pin device-worker CPU threads to 1 and export LOCAL_WORLD_SIZE so
+        # libtorch_neuronx_lite (e.g. parallel_trace lane sizing) sees the true
+        # local rank count instead of defaulting to 1. Mirrors executor.py.
         os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ.setdefault("LOCAL_WORLD_SIZE", str(self._get_host_local_rank_count()))
         torch.set_num_threads(1)
         # init_device runs one time in each worker process, so set the interval here.
         _apply_gil_switch_interval()
@@ -1113,6 +1113,13 @@ class NeuronWorker(WorkerBase):
     def _get_local_worker_count(self) -> int:
         """Return number of worker processes sharing host memory on this node."""
         return max(self.vllm_config.parallel_config.local_world_size, 1)
+
+    def _get_host_local_rank_count(self) -> int:
+        """Return total local worker ranks sharing this host's vCPUs."""
+        parallel_config = self.vllm_config.parallel_config
+        local_ws = max(getattr(parallel_config, "local_world_size", 1) or 1, 1)
+        dp_local = max(getattr(parallel_config, "data_parallel_size_local", 1) or 1, 1)
+        return local_ws * dp_local
 
     def _query_host_runtime_memory(self) -> int:
         """Query host available memory and return this worker's fair-share bytes."""
@@ -2098,6 +2105,30 @@ class NeuronWorker(WorkerBase):
 
         if envs.VLLM_NEURON_DISABLE_PARALLEL_TRACE:
             return False
+
+        # Bound forked parallel-trace lanes to this worker's fair share of host
+        # vCPUs (cpu_count // host_local_ranks) unless the caller explicitly
+        # pinned NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS. Without LOCAL_WORLD_SIZE
+        # exported by vLLM's mp executor, libtorch defaults to cpu_count // 1 and
+        # forks len(jobs) children per worker (e.g. 64 * 13 = 832 lanes on 192 vCPUs).
+        host_local_ranks = self._get_host_local_rank_count()
+        os.environ.setdefault("LOCAL_WORLD_SIZE", str(host_local_ranks))
+        cpu_count = os.cpu_count() or 1
+        os.environ.setdefault(
+            "NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS",
+            str(max(1, cpu_count // host_local_ranks)),
+        )
+        logger.info(
+            "Launching parallel_trace: jobs=%d, host_local_ranks=%d, cpu_count=%d, "
+            "LOCAL_WORLD_SIZE=%s, NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS=%s, "
+            "native_compile_only=%s",
+            len(jobs),
+            host_local_ranks,
+            cpu_count,
+            os.environ.get("LOCAL_WORLD_SIZE"),
+            os.environ.get("NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS"),
+            native_compile_only,
+        )
         # native_compile_only exists only in the native lite wheel's
         # parallel_trace(). The XLA route runs on the base image's default lite,
         # whose older signature would raise TypeError on the kwarg, so only pass

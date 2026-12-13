@@ -117,6 +117,35 @@ if TYPE_CHECKING:
     VLLM_NEURON_MEGA_DMA_ORDER_DERIVE: bool = False
     VLLM_NEURON_MEGA_DMA_ORDER_CONSTRAINTS_FILE: Optional[str] = None
     VLLM_NEURON_MEGA_SBUF_ALLOC: bool = True
+    # Amazon Ergo decode / mid-T / prefill MoE & collective optimization knobs
+    VLLM_NEURON_ERGO_TKG_DGE: str = "hw2"
+    VLLM_NEURON_ERGO_TKG_NBUF: int = 6
+    VLLM_NEURON_ERGO_DENSE4_MIN_T: int = 33
+    VLLM_NEURON_ERGO_DENSE4_UP_FP8: bool = False
+    VLLM_NEURON_ERGO_EXPERTS: str = "nki"
+    VLLM_NEURON_ERGO_FUSED_EPILOGUE: bool = True
+    VLLM_NEURON_ERGO_FUSED_ROUTER: bool = True
+    VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK: str = "auto"
+    VLLM_NEURON_ERGO_LOCAL_SHARD_ROUTER: bool = True
+    VLLM_NEURON_ERGO_KV_GROUP_PREFILL: bool = True
+    VLLM_NEURON_ERGO_PREFILL_A2A: bool = False
+    VLLM_NEURON_ERGO_A2A_MAX_MB: float = 16.0
+    VLLM_NEURON_ERGO_PROBABILISTIC_REJECTION_SAMPLER: bool = True
+    # Wave 2 Amazon Ergo optimization knobs
+    VLLM_NEURON_ERGO_HIERARCHICAL_AR: bool = False
+    VLLM_NEURON_ERGO_DECODE_MICROBATCH_OVERLAP: bool = False
+    VLLM_NEURON_ERGO_PREFILL_MICROCHUNK_OVERLAP: bool = False
+    VLLM_NEURON_ERGO_BF16_EMBED: bool = True
+    VLLM_NEURON_ERGO_TAIL_KERNEL: bool = True
+    VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN: bool = False
+    VLLM_NEURON_ERGO_MXFP4_RESIDENT: bool = False
+    # Scheduler stall-budget interleave, SRPT, equal-tail chunking, and geometric bucketing
+    VLLM_NEURON_PREFILL_STALL_TARGET_QUANTILE: float = 0.0
+    VLLM_NEURON_PREFILL_MAX_CHUNK_TOKENS_UNDER_DECODE: int = 0
+    VLLM_NEURON_ENABLE_SRPT_PREFILL: bool = False
+    VLLM_NEURON_SRPT_MAX_DEFERRALS: int = 16
+    VLLM_NEURON_ENABLE_EQUAL_TAIL_CHUNKING: bool = False
+    VLLM_NEURON_NUM_BATCHED_TOKENS_BUCKET_RATIO: float = 0.0
 
 
 def maybe_convert_bool(value: str | None) -> bool | None:
@@ -557,6 +586,112 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # file's own ``sbuf_alloc_limit``. ON by default; set the variable to 0 to turn it off.
     "VLLM_NEURON_MEGA_SBUF_ALLOC": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_MEGA_SBUF_ALLOC")) is not False
+    ),
+    # ================== Amazon Ergo Optimization Knobs ==================
+    # Decode MoE DGE mode: "hw2" (default), "hw", or "auto".
+    "VLLM_NEURON_ERGO_TKG_DGE": lambda: (
+        (os.getenv("VLLM_NEURON_ERGO_TKG_DGE") or "hw2").strip().lower()
+    ),
+    # Decode MoE weight double/multi-buffer count per projection (default 6).
+    "VLLM_NEURON_ERGO_TKG_NBUF": lambda: (
+        optional_perf_int("VLLM_NEURON_ERGO_TKG_NBUF") or 6
+    ),
+    # Minimum T for the static 4-expert Dense-4 mid-T NKI kernel (K3). Default 33.
+    "VLLM_NEURON_ERGO_DENSE4_MIN_T": lambda: (
+        optional_perf_int("VLLM_NEURON_ERGO_DENSE4_MIN_T") or 33
+    ),
+    # Enable W8A8 double-row FP8 up-projection inside K3 (ergo_moe_mid_t_kernel).
+    "VLLM_NEURON_ERGO_DENSE4_UP_FP8": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_DENSE4_UP_FP8", False
+    ),
+    # Expert implementation: "nki" (default) or "torch" (reference fallback).
+    "VLLM_NEURON_ERGO_EXPERTS": lambda: (
+        (os.getenv("VLLM_NEURON_ERGO_EXPERTS") or "nki").strip().lower()
+    ),
+    # Fuse 2-core LNC=2 MoE epilogue (down_scale + RMSNorm + comb + expert_norm) inside NKI.
+    "VLLM_NEURON_ERGO_FUSED_EPILOGUE": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_FUSED_EPILOGUE", True
+    ),
+    # Fuse sandwich-norm, residual gate, and sigmoid router prologue (K1) for T <= 128.
+    "VLLM_NEURON_ERGO_FUSED_ROUTER": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_FUSED_ROUTER", True
+    ),
+    # Prefill MoE CTE block size: "auto" (128 for 128 < T <= 4096, else 256), "128", or "256".
+    "VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK": lambda: (
+        (os.getenv("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK") or "auto").strip().lower()
+    ),
+    # Route local SP token shard [T/64, H] before gathering in prefill, all-gathering compact top-8.
+    "VLLM_NEURON_ERGO_LOCAL_SHARD_ROUTER": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_LOCAL_SHARD_ROUTER", True
+    ),
+    # 1-per-8 KV-replica group K/V projection in prefill (when T >= 512 and prefill DCP is off).
+    "VLLM_NEURON_ERGO_KV_GROUP_PREFILL": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_KV_GROUP_PREFILL", True
+    ),
+    # Chunked (<= 16 MiB) EP All-to-All FFN dispatch/combine for prefill (T >= 1024).
+    "VLLM_NEURON_ERGO_PREFILL_A2A": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_PREFILL_A2A", False
+    ),
+    # Maximum single cross-device all_to_all payload in MiB on Trn2 (must stay < 32 MiB).
+    "VLLM_NEURON_ERGO_A2A_MAX_MB": lambda: (
+        optional_perf_float("VLLM_NEURON_ERGO_A2A_MAX_MB") or 16.0
+    ),
+    # On-device probabilistic rejection sampler for temperature > 0 speculative decoding.
+    "VLLM_NEURON_ERGO_PROBABILISTIC_REJECTION_SAMPLER": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_PROBABILISTIC_REJECTION_SAMPLER", True
+    ),
+    # ================== Wave 2 Amazon Ergo Knobs (Opts 7-13) ==================
+    # 2-level hierarchical all_reduce (stride-1 intra-chip + stride-4 inter-chip on Trn2 LNC=2).
+    "VLLM_NEURON_ERGO_HIERARCHICAL_AR": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_HIERARCHICAL_AR", False
+    ),
+    # 2-micro-batch decode ping-pong overlap for B >= 2 / T >= 4.
+    "VLLM_NEURON_ERGO_DECODE_MICROBATCH_OVERLAP": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_DECODE_MICROBATCH_OVERLAP", False
+    ),
+    # 2-micro-chunk SP prefill compute-collective overlap for T >= 2048.
+    "VLLM_NEURON_ERGO_PREFILL_MICROCHUNK_OVERLAP": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_PREFILL_MICROCHUNK_OVERLAP", False
+    ),
+    # Store Ergo embed_tokens in bf16 (saves 4.3 GB HBM & halves embed AR bytes), upcast to fp32 after AR.
+    "VLLM_NEURON_ERGO_BF16_EMBED": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_BF16_EMBED", True
+    ),
+    # Trn2 fused decode tail (RMSNorm + local lm_head + SBUF argmax/rotational top-k; zero nisa.topk).
+    "VLLM_NEURON_ERGO_TAIL_KERNEL": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_TAIL_KERNEL", True
+    ),
+    # Per-sequence active-block ragged paged decode attention (K8) on global layers.
+    "VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN", False
+    ),
+    # Experimental MXFP4-resident experts (4.25 b/w, torch unpack fallback; K4 NKI kernel not on serving path).
+    "VLLM_NEURON_ERGO_MXFP4_RESIDENT": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_MXFP4_RESIDENT", False
+    ),
+    # ================== Scheduler & Bucketing Knobs ==================
+    # Target stall quantile q for decode-interleave (e.g., 0.10 for P90 -> 9 decodes/chunk). 0.0 = off.
+    "VLLM_NEURON_PREFILL_STALL_TARGET_QUANTILE": lambda: optional_perf_float(
+        "VLLM_NEURON_PREFILL_STALL_TARGET_QUANTILE"
+    ),
+    # Cap prefill chunk size while running_decodes > 0 (0 = disabled).
+    "VLLM_NEURON_PREFILL_MAX_CHUNK_TOKENS_UNDER_DECODE": lambda: optional_perf_int(
+        "VLLM_NEURON_PREFILL_MAX_CHUNK_TOKENS_UNDER_DECODE"
+    ),
+    # Shortest-Remaining-Prefill-Tokens waiting queue ordering with anti-starvation cap.
+    "VLLM_NEURON_ENABLE_SRPT_PREFILL": lambda: optional_perf_bool(
+        "VLLM_NEURON_ENABLE_SRPT_PREFILL", False
+    ),
+    "VLLM_NEURON_SRPT_MAX_DEFERRALS": lambda: (
+        optional_perf_int("VLLM_NEURON_SRPT_MAX_DEFERRALS") or 16
+    ),
+    # Equal-tail chunk sizing to avoid tiny padded final prefill chunks.
+    "VLLM_NEURON_ENABLE_EQUAL_TAIL_CHUNKING": lambda: optional_perf_bool(
+        "VLLM_NEURON_ENABLE_EQUAL_TAIL_CHUNKING", False
+    ),
+    # Geometric prefill bucket ratio (e.g. 1.25). 0.0 = unset (powers of 2 or step).
+    "VLLM_NEURON_NUM_BATCHED_TOKENS_BUCKET_RATIO": lambda: optional_perf_float(
+        "VLLM_NEURON_NUM_BATCHED_TOKENS_BUCKET_RATIO"
     ),
 }
 

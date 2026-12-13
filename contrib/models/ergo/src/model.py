@@ -33,6 +33,7 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
+from vllm_neuron import envs
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -227,7 +228,17 @@ class ErgoAttention(nn.Module):
         self.dcp_group = dcp if self.dcp_size > 1 else None
         if self.dcp_size > 1:
             assert self.num_kv_replicas % self.dcp_size == 0
-
+        self.apply_prefill_dcp = bool(
+            config.neuron_config is not None
+            and config.neuron_config.apply_prefill_dcp
+            and self.dcp_size > 1
+            and self.sliding_window is None
+        )
+        # Opt 5 KV-replica group is initialized post-meta via
+        # ErgoForCausalLM.initialize_runtime_process_groups(), before weight
+        # loading and graph extraction. Never construct process groups under
+        # torch.device("meta") or inside a TorchDynamo-traced forward.
+        self.kv_replica_group = None
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
         )
@@ -240,6 +251,7 @@ class ErgoAttention(nn.Module):
 
         self.k_cache = None
         self.v_cache = None
+        self.fp8_packed = False
         self.k_scale = None
         self.v_scale = None
         self.k_scale_float = 1.0
@@ -276,6 +288,34 @@ class ErgoAttention(nn.Module):
 
     # -- helpers --------------------------------------------------------------
 
+    def is_kv_group_prefill_eligible(self) -> bool:
+        """Return True when this layer is statically eligible for KV-group prefill."""
+        return bool(
+            envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
+            and self.dcp_size == 1
+            and self.num_kv_replicas > 1
+        )
+
+    def initialize_kv_replica_group(self, kv_replica_group=None):
+        """Assign or initialize the shared KV-replica group outside meta/tracing.
+
+        Idempotent: returns the existing group if already initialized.
+        """
+        if not self.is_kv_group_prefill_eligible():
+            self.kv_replica_group = None
+            return None
+        if self.kv_replica_group is not None:
+            return self.kv_replica_group
+        if kv_replica_group is not None:
+            self.kv_replica_group = kv_replica_group
+            return self.kv_replica_group
+        from .prefill_comm import get_kv_replica_group
+
+        self.kv_replica_group = get_kv_replica_group(
+            self.tp_group, self.num_kv_replicas, dcp_group=self.dcp_group
+        )
+        return self.kv_replica_group
+
     def _rope(self, position_embeddings):
         cos, sin = position_embeddings
         if self.sliding_window is None:  # global layer: no RoPE
@@ -283,58 +323,373 @@ class ErgoAttention(nn.Module):
         return cos, sin
 
     def _write_kv(self, k, v, slot_mapping, block_size: int, prescaled: bool = False):
-        """Write rows in head-major (head, token) order into the paged cache."""
+        """Write rows in head-major (head, token) order into the paged cache.
+
+        Handles both standard 4-D ``[num_blocks, kv_heads, block_size, head_dim]``
+        and packed-FP8 5-D ``[num_blocks, kv_heads, block_size // 2, head_dim, 2]``
+        K layouts (odd/even positions safely redirected via ``paged_slot_indices``
+        so partial-accept spec decode and DCP null-block slot 0 never corrupt live blocks).
+        """
         nkh, D = self.num_kv_heads_per_rank, self.head_dim
         if self.k_cache.dtype in _FP8_DTYPES and not prescaled:
-            k_flat = (k.reshape(-1, D) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-            v_flat = (v.reshape(-1, D) * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+            k_in = k.reshape(-1, D)
+            v_in = v.reshape(-1, D)
+            if self.k_scale is not None:
+                k_in = k_in * self.k_scale
+            if self.v_scale is not None:
+                v_in = v_in * self.v_scale
+            k_flat = k_in.clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+            v_flat = v_in.clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         else:
             k_flat, v_flat = k.reshape(-1, D), v.reshape(-1, D)
         blocks, pos = paged_slot_indices(slot_mapping, block_size, self.k_cache.shape[0])
         heads = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
             slot_mapping.shape[0]
         )
-        index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
-        self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
-        self.v_cache.index_put_(index, v_flat.to(self.v_cache.dtype))
+        blocks_rep = blocks.repeat(nkh)
+        pos_rep = pos.repeat(nkh)
+        if self.fp8_packed and self.k_cache.dim() == 5:
+            # Packed FP8 K layout: [num_blocks, kv_heads, block_size // 2, head_dim, 2].
+            # Use Neuron's pair-aligned scatter_packed_k (single-lane k_cache[..., p%2]
+            # does not lower on the Neuron backend).
+            from vllm_neuron.functional.attention.attention_decode import (
+                scatter_packed_k,
+            )
+
+            scatter_packed_k(
+                self.k_cache,
+                k_flat.to(self.k_cache.dtype),
+                blocks_rep,
+                heads,
+                pos_rep,
+            )
+        else:
+            self.k_cache.index_put_((blocks_rep, heads, pos_rep), k_flat.to(self.k_cache.dtype))
+        self.v_cache.index_put_((blocks_rep, heads, pos_rep), v_flat.to(self.v_cache.dtype))
 
     # -- forward --------------------------------------------------------------
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata, is_decode):
+        md = attn_metadata[self.layer_name]
+        if md.get("is_mixed_ride_along", False):
+            return self.forward_mixed_decode(
+                hidden_states, positions, position_embeddings, attn_metadata
+            )
         if is_decode:
             return self.forward_decode(hidden_states, positions, position_embeddings, attn_metadata)
         if self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
         return self.forward_prefill(hidden_states, position_embeddings, attn_metadata)
 
+    def _ride_along_prompt_attention(
+        self,
+        hidden_ra: torch.Tensor,
+        positions_ra: torch.Tensor,
+        cos_ra: torch.Tensor,
+        sin_ra: torch.Tensor,
+        md: dict,
+    ) -> torch.Tensor:
+        """Compute causal + prior-KV attention for the single C_r-token ride-along prompt
+        in a mixed decode step (replicated across all 64 cores; supports SWA & DCP=8)."""
+        from .prefill_comm import apply_half_split_rope
+
+        C_r = hidden_ra.shape[0]
+        D = self.head_dim
+        block_size = md["block_size"]
+        x = hidden_ra.to(self.dtype)
+        qkv = x @ self.qkv_proj_weight
+        q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
+        q = q.view(C_r, self.num_heads_per_rank, D)
+        k = k.view(C_r, self.num_kv_heads_per_rank, D)
+        v = v.view(C_r, self.num_kv_heads_per_rank, D)
+        q = apply_half_split_rope(
+            rms_norm_fp32(q, self.q_norm_weight, self.eps).to(self.dtype), cos_ra, sin_ra
+        ).transpose(0, 1)  # [Hq, C_r, D]
+        k = apply_half_split_rope(
+            rms_norm_fp32(k, self.k_norm_weight, self.eps).to(self.dtype), cos_ra, sin_ra
+        ).transpose(0, 1)  # [Hkv, C_r, D]
+        v = v.transpose(0, 1)  # [Hkv, C_r, D]
+
+        ra_slots = md["ride_along_slot_mapping"]
+        self._write_kv(k, v, ra_slots, block_size)
+
+        # Gather prior KV blocks for the single ride-along request from paged cache
+        ra_bt = md["ride_along_block_table"]  # [1, max_blocks] or [max_blocks]
+        ra_bt_1d = ra_bt.reshape(-1).clamp(min=0).to(torch.long)
+        n_blocks = ra_bt_1d.shape[0]
+        if self.fp8_packed and self.k_cache.dim() == 5:
+            # Unpack [n_blocks, Hkv, block_size//2, D, 2] -> [Hkv, n_blocks*block_size, D]
+            k_blk = self.k_cache.index_select(0, ra_bt_1d).float() / self.k_scale_float
+            k_blk = k_blk.permute(1, 0, 2, 4, 3).reshape(
+                self.num_kv_heads_per_rank, n_blocks * block_size, D
+            )
+        else:
+            k_blk = (
+                self.k_cache.index_select(0, ra_bt_1d)
+                .float()
+                .transpose(0, 1)
+                .reshape(self.num_kv_heads_per_rank, n_blocks * block_size, D)
+            )
+            if self.k_cache.dtype in _FP8_DTYPES:
+                k_blk = k_blk / self.k_scale_float
+        v_blk = (
+            self.v_cache.index_select(0, ra_bt_1d)
+            .float()
+            .transpose(0, 1)
+            .reshape(self.num_kv_heads_per_rank, n_blocks * block_size, D)
+        )
+        if self.v_cache.dtype in _FP8_DTYPES:
+            v_blk = v_blk / self.v_scale_float
+
+        prior_len = int(md.get("ride_along_cached_seq_len", 0))
+        if self.dcp_size > 1:
+            W = self.dcp_size
+            R = self.dcp_group.rank_in_group_tensor.to(torch.int64)
+            vblock = block_size * W
+            full = prior_len // vblock
+            rem = prior_len - full * vblock
+            local_filled = full * block_size + torch.clamp(
+                rem - R * block_size, min=0, max=block_size
+            )
+            owner = (rem // block_size) % W
+            is_owner = (owner == R).float()
+        else:
+            local_filled = torch.tensor(prior_len, dtype=torch.int64, device=x.device)
+            is_owner = torch.tensor(1.0, dtype=torch.float32, device=x.device)
+
+        S_kv = k_blk.shape[1]
+        k_prior = k_blk.repeat_interleave(self.num_kv_groups, dim=0)  # [Hq, S_kv, D]
+        v_prior = v_blk.repeat_interleave(self.num_kv_groups, dim=0)
+        k_act = k.float().repeat_interleave(self.num_kv_groups, dim=0)
+        v_act = v.float().repeat_interleave(self.num_kv_groups, dim=0)
+        qf = q.float()
+
+        # Scores against prior KV + causal active [C_r, C_r]
+        s_prior = torch.bmm(qf, k_prior.transpose(1, 2)) * self.scaling  # [Hq, C_r, S_kv]
+        kv_pos = torch.arange(S_kv, device=x.device, dtype=torch.int64)
+        valid_prior = kv_pos.unsqueeze(0) < local_filled.reshape(1, 1)  # [1, S_kv]
+        if self.sliding_window is not None:
+            # Keep only tokens within [pos_q - window + 1, pos_q]
+            q_pos = positions_ra.to(torch.int64).unsqueeze(1)  # [C_r, 1]
+            valid_prior = valid_prior & (kv_pos.unsqueeze(0) >= (q_pos - self.sliding_window + 1))
+        s_prior = s_prior.masked_fill(~valid_prior.unsqueeze(0), -1e4)
+
+        s_act = torch.bmm(qf, k_act.transpose(1, 2)) * self.scaling  # [Hq, C_r, C_r]
+        causal = torch.tril(torch.ones((C_r, C_r), dtype=torch.bool, device=x.device))
+        s_act = s_act.masked_fill(~causal.unsqueeze(0), -1e4)
+        if self.dcp_size > 1:
+            s_act = torch.where(is_owner > 0.5, s_act, torch.full_like(s_act, -1e4))
+
+        scores = torch.cat([s_prior, s_act], dim=-1)  # [Hq, C_r, S_kv + C_r]
+        vals = torch.cat([v_prior, v_act], dim=1)  # [Hq, S_kv + C_r, D]
+
+        if self.dcp_size > 1:
+            # Exact online LSE merge across DCP group
+            local_m = scores.max(dim=-1, keepdim=True).values  # [Hq, C_r, 1]
+            local_exp = torch.exp(scores - local_m)
+            local_l = local_exp.sum(dim=-1, keepdim=True)  # [Hq, C_r, 1]
+            local_o = torch.bmm(local_exp, vals)  # [Hq, C_r, D]
+
+            global_m = local_m.clone()
+            torch.distributed.all_reduce(
+                global_m, op=torch.distributed.ReduceOp.MAX, group=self.dcp_group.device_group
+            )
+            scale_m = torch.exp(local_m - global_m)
+            l_scaled = local_l * scale_m
+            o_scaled = local_o * scale_m
+            torch.distributed.all_reduce(
+                l_scaled, op=torch.distributed.ReduceOp.SUM, group=self.dcp_group.device_group
+            )
+            torch.distributed.all_reduce(
+                o_scaled, op=torch.distributed.ReduceOp.SUM, group=self.dcp_group.device_group
+            )
+            attn_out = (o_scaled / (l_scaled + 1e-20)).transpose(0, 1).reshape(C_r, self.q_size)
+        else:
+            probs = torch.softmax(scores, dim=-1)
+            attn_out = torch.bmm(probs, vals).transpose(0, 1).reshape(C_r, self.q_size)
+
+        return (attn_out.to(self.dtype) @ self.o_proj_weight)
+
+    def forward_mixed_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
+        """Opt 8 (K9): Mixed decode + ride-along prefill step (T = T_dec + C_r <= 128)."""
+        md = attn_metadata[self.layer_name]
+        T_dec = int(md["ride_along_decode_tokens"])
+        cos, sin = self._rope(position_embeddings)
+
+        # Slice decode tokens [0 : T_dec] and ride-along prompt tokens [T_dec : T]
+        h_dec = hidden_states[:T_dec]
+        pos_dec = positions[:T_dec]
+        pe_dec = (position_embeddings[0][:T_dec], position_embeddings[1][:T_dec])
+        # Temporarily build decode-only metadata slice (skipping inner all_reduce)
+        dec_md = dict(md)
+        dec_md["slot_mapping"] = md["slot_mapping"][:T_dec]
+        dec_md["is_mixed_ride_along"] = False
+        dec_md["_skip_tp_all_reduce"] = True
+        sub_attn_md = {self.layer_name: dec_md}
+        out_dec = self.forward_decode(h_dec, pos_dec, pe_dec, sub_attn_md)
+
+        out_ra = self._ride_along_prompt_attention(
+            hidden_ra=hidden_states[T_dec:],
+            positions_ra=positions[T_dec:],
+            cos_ra=cos[T_dec:],
+            sin_ra=sin[T_dec:],
+            md=md,
+        )
+        out = torch.cat([out_dec, out_ra], dim=0)
+        if self.world_size > 1:
+            from .prefill_comm import ergo_all_reduce
+
+            out = ergo_all_reduce(out, self.tp_group)
+        return out
+
+    def _project_qkv_kv_group_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_group,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """1-per-8 head-group K/V projection in prefill (Opt 5).
+
+        Each rank projects its unique Q head over all ``T`` tokens, slices
+        ``1 / num_kv_replicas`` of the tokens dynamically via
+        ``kv_group.rank_in_group_tensor``, projects ``[K_shard, V_shard]``,
+        applies pre-RoPE Q/K RMSNorm + RoPE, and all-gathers ``[K, V]`` across
+        the stride-1 KV-replica group (staged in HBM).
+        """
+        from vllm_neuron.parallel.neuron_parallel_state import shard_select
+
+        from .prefill_comm import apply_half_split_rope
+
+        tokens = hidden_states.shape[0]
+        x = hidden_states.to(self.dtype)
+        w_q = self.qkv_proj_weight[:, : self.q_size]
+        w_kv = self.qkv_proj_weight[:, self.q_size :]
+
+        # Unique Q head(s) over all T tokens
+        q = (x @ w_q).view(tokens, self.num_heads_per_rank, self.head_dim)
+        q = rms_norm_fp32(q, self.q_norm_weight, self.eps).to(self.dtype)
+        q = apply_half_split_rope(q, cos, sin).transpose(0, 1).contiguous()
+
+        # 1/num_kv_replicas token shard for shared K/V head(s)
+        x_shard = shard_select(x, 0, kv_group)
+        cos_shard = shard_select(cos, 0, kv_group)
+        sin_shard = shard_select(sin, 0, kv_group)
+        t_shard = x_shard.shape[0]
+
+        kv_shard = x_shard @ w_kv
+        k_s, v_s = torch.split(kv_shard, [self.kv_size, self.kv_size], dim=-1)
+        k_s = k_s.view(t_shard, self.num_kv_heads_per_rank, self.head_dim)
+        k_s = rms_norm_fp32(k_s, self.k_norm_weight, self.eps).to(self.dtype)
+        k_s = apply_half_split_rope(k_s, cos_shard, sin_shard).reshape(
+            t_shard, self.kv_size
+        )
+        kv_packed = torch.cat([k_s, v_s], dim=-1).contiguous()
+        kv_full = kv_group.all_gather(kv_packed, dim=0)
+        k, v = torch.split(kv_full, [self.kv_size, self.kv_size], dim=-1)
+        k = k.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+        v = v.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+        return q, k, v
+
     def forward_prefill(self, hidden_states, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
         tokens = hidden_states.shape[0]
         cos, sin = self._rope(position_embeddings)
 
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.to(self.dtype).unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-            d_head=self.head_dim,
-            cos_cache=cos.unsqueeze(0),
-            sin_cache=sin.unsqueeze(0),
-            num_q_heads=self.num_heads_per_rank,
-            num_kv_heads=self.num_kv_heads_per_rank,
-            qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
-            qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
-            qk_norm_pre_rope_eps=self.eps,
-            qk_norm_pre_rope_q_gamma=self.q_norm_weight.view(1, -1),
-            qk_norm_pre_rope_k_gamma=self.k_norm_weight.view(1, -1),
-        ).squeeze(0)
-        q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
-        q = q.view(tokens, self.num_heads_per_rank, self.head_dim).transpose(0, 1)
-        k = k.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
-        v = v.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+        use_kv_group = (
+            envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
+            and self.dcp_size == 1
+            and self.num_kv_replicas > 1
+            and tokens >= 512
+            and tokens % self.num_kv_replicas == 0
+        )
+        # Opt 12: Prefill DCP (apply_prefill_dcp=True on global layers):
+        # Project K/V only on this cp_rank's block-interleaved T / DCP owned tokens
+        # (8x less K/V work on global layers) using Trn2-legal stride-1 dcp_group.
+        if (
+            self.apply_prefill_dcp
+            and tokens >= md["block_size"] * self.dcp_size
+            and tokens % (md["block_size"] * self.dcp_size) == 0
+        ):
+            from .prefill_comm import apply_half_split_rope
 
-        self._write_kv(k, v, md["slot_mapping"], md["block_size"])
+            bs = md["block_size"]
+            W = self.dcp_size
+            R = self.dcp_group.rank_in_group_tensor.to(torch.int64)
+            x = hidden_states.to(self.dtype)
+            w_q = self.qkv_proj_weight[:, : self.q_size]
+            w_kv = self.qkv_proj_weight[:, self.q_size :]
+
+            # Unique Q head over all T tokens
+            q = (x @ w_q).view(tokens, self.num_heads_per_rank, self.head_dim)
+            q = apply_half_split_rope(
+                rms_norm_fp32(q, self.q_norm_weight, self.eps).to(self.dtype), cos, sin
+            ).transpose(0, 1).contiguous()
+
+            # Select only this cp_rank's block-interleaved T/W owned tokens for K/V
+            n_vblocks = tokens // (W * bs)
+            x_vb = x.view(n_vblocks, W, bs, self.hidden_size)
+            cos_vb = cos.view(n_vblocks, W, bs, self.head_dim)
+            sin_vb = sin.view(n_vblocks, W, bs, self.head_dim)
+            slots_vb = md["slot_mapping"].view(n_vblocks, W, bs)
+
+            idx_r = R.reshape(1)
+            x_owned = x_vb.index_select(1, idx_r).reshape(-1, self.hidden_size)
+            cos_owned = cos_vb.index_select(1, idx_r).reshape(-1, self.head_dim)
+            sin_owned = sin_vb.index_select(1, idx_r).reshape(-1, self.head_dim)
+            slots_owned = slots_vb.index_select(1, idx_r).reshape(-1)
+            t_owned = x_owned.shape[0]
+
+            kv_owned = x_owned @ w_kv
+            k_o, v_o = torch.split(kv_owned, [self.kv_size, self.kv_size], dim=-1)
+            k_o = apply_half_split_rope(
+                rms_norm_fp32(
+                    k_o.view(t_owned, self.num_kv_heads_per_rank, self.head_dim),
+                    self.k_norm_weight,
+                    self.eps,
+                ).to(self.dtype),
+                cos_owned,
+                sin_owned,
+            ).transpose(0, 1)
+            v_o = v_o.view(t_owned, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+            self._write_kv(k_o, v_o, slots_owned, bs)
+            k = v = None
+        elif use_kv_group:
+            if self.kv_replica_group is None:
+                raise RuntimeError(
+                    f"{self.layer_name}: KV-replica group is not initialized. "
+                    "Call model.initialize_runtime_process_groups() after exiting "
+                    "the meta device context and before graph tracing/forward."
+                )
+            q, k, v = self._project_qkv_kv_group_prefill(
+                hidden_states, cos, sin, self.kv_replica_group
+            )
+        else:
+            qkv = NF.qkv_proj(
+                hidden=hidden_states.to(self.dtype).unsqueeze(0),
+                qkv_weights=self.qkv_proj_weight,
+                bias=None,
+                d_head=self.head_dim,
+                cos_cache=cos.unsqueeze(0),
+                sin_cache=sin.unsqueeze(0),
+                num_q_heads=self.num_heads_per_rank,
+                num_kv_heads=self.num_kv_heads_per_rank,
+                qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
+                qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+                qk_norm_pre_rope_eps=self.eps,
+                qk_norm_pre_rope_q_gamma=self.q_norm_weight.view(1, -1),
+                qk_norm_pre_rope_k_gamma=self.k_norm_weight.view(1, -1),
+            ).squeeze(0)
+            q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
+            q = q.view(tokens, self.num_heads_per_rank, self.head_dim).transpose(0, 1)
+            k = k.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+            v = v.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+
+        if k is not None and v is not None:
+            self._write_kv(k, v, md["slot_mapping"], md["block_size"])
 
         kv_segment_size = md.get("kv_segment_size")
+        fp8_kv = self.k_cache.dtype in _FP8_DTYPES
         if self.dcp_size > 1:
             # Non-owned tokens were written to the null block (slot mapping);
             # attend gathered Q heads to the local token shard, LSE-merge.
@@ -350,10 +705,15 @@ class ErgoAttention(nn.Module):
                 cp_world_size=self.dcp_size,
                 cp_kv_cache_interleave_size=md["block_size"],
                 cp_group=self.dcp_group,
-                scale=self.scaling,
+                scale=self.scaling / self.k_scale_float,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=self.fp8_packed,
+                k_scale=self.k_scale if fp8_kv else None,
+                v_scale=self.v_scale if fp8_kv else None,
             )
+            if self.v_scale_float != 1.0:
+                out = out / self.v_scale_float
         elif kv_segment_size:
             out = NF.segmented_attention(
                 q,
@@ -367,6 +727,7 @@ class ErgoAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=self.fp8_packed,
             )
             if self.v_scale_float != 1.0:
                 out = out / self.v_scale_float
@@ -412,6 +773,7 @@ class ErgoAttention(nn.Module):
             block_len=block_size,
             local_filled_slots=local_filled,
             dcp_active_mask=(owner == R).float(),
+            tree_ancestor_mask=attn_metadata[self.layer_name].get("tree_ancestor_mask"),
         )
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
@@ -445,7 +807,10 @@ class ErgoAttention(nn.Module):
         swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
         if self.dcp_size > 1:
-            assert S == 1, "DCP decode takes one token per request"
+            # Multi-token DCP decode (S = 1 + K >= 1, K7): all W DCP ranks share
+            # W_k/W_v and replicated hidden_states, so active [S, S] causal
+            # attention is gated to a single designated DCP owner per request
+            # (dcp_active_mask) and merged once via CP LSE.
             mask = self._dcp_decode_mask(
                 positions, attn_metadata, B, S, block_size, block_table.shape[1] * block_size
             )
@@ -460,11 +825,70 @@ class ErgoAttention(nn.Module):
             )
 
         fp8_kv = self.k_cache.dtype in _FP8_DTYPES
-        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
-        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
+        # For packed FP8 KV (5-D K_cache), use in-kernel update_cache=True so
+        # odd/even single-lane decode writes happen inside the NKI kernel
+        # (single-lane index_put_ does not lower on Neuron).
+        use_in_kernel_update = self.fp8_packed and self.k_cache.dim() == 5
+        if use_in_kernel_update:
+            k_cache = self.k_cache
+            v_cache = self.v_cache
+            max_slot = self.k_cache.shape[0] * block_size
+            safe_slots = torch.where(
+                (slot_mapping < 0) | (slot_mapping >= max_slot),
+                torch.zeros_like(slot_mapping),
+                slot_mapping,
+            )
+            kv_update_idx = safe_slots.view(B, S).to(torch.uint32)
+        else:
+            k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
+            v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
+            kv_update_idx = None
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
-        out, K_new, V_new = NF.attention_decode(
+        # Opt 9 (K8): Ragged paged decode attention on global layers (streams only
+        # each request's own active KV blocks, eliminating bimodal P90 tail).
+        if envs.VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN and self.sliding_window is None:
+            from .kernels.ragged_attn_tkg import ragged_global_decode_attention
+            from .prefill_comm import apply_half_split_rope
+
+            x_bf16 = hidden_states.to(self.dtype)
+            qkv = x_bf16 @ self.qkv_proj_weight
+            q_r, k_r, v_r = torch.tensor_split(qkv, self.qkv_split, dim=-1)
+            q_r = apply_half_split_rope(
+                rms_norm_fp32(q_r.view(tokens, self.num_heads_per_rank, self.head_dim), self.q_norm_weight, self.eps).to(self.dtype),
+                cos, sin,
+            ).view(B, S, self.num_heads_per_rank, self.head_dim).transpose(1, 2)
+            k_r = apply_half_split_rope(
+                rms_norm_fp32(k_r.view(tokens, 1, self.head_dim), self.k_norm_weight, self.eps).to(self.dtype),
+                cos, sin,
+            ).view(B, S, 1, self.head_dim).transpose(1, 2)
+            v_r = v_r.view(B, S, 1, self.head_dim).transpose(1, 2)
+            attn_r = ragged_global_decode_attention(
+                q=q_r,
+                k_new=k_r,
+                v_new=v_r,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_table=block_table,
+                positions=positions,
+                block_size=block_size,
+                softmax_scale=self.scaling,
+                k_scale_float=self.k_scale_float,
+                v_scale_float=self.v_scale_float,
+                fp8_packed=self.fp8_packed,
+                dcp_size=self.dcp_size,
+                dcp_group=self.dcp_group,
+                tree_ancestor_mask=md.get("tree_ancestor_mask"),
+            )
+            out = attn_r.transpose(1, 2).reshape(tokens, self.q_size) @ self.o_proj_weight
+            self._write_kv(k_r.transpose(1, 2).reshape(tokens, self.head_dim), v_r.transpose(1, 2).reshape(tokens, self.head_dim), slot_mapping, block_size, prescaled=False)
+            if self.world_size > 1 and not md.get("_skip_tp_all_reduce", False):
+                from .prefill_comm import ergo_all_reduce
+
+                out = ergo_all_reduce(out, self.tp_group)
+            return out
+
+        attn_res = NF.attention_decode(
             X=hidden_states.to(self.dtype).view(B, S, hidden),
             X_hidden_dim_actual=self.hidden_size,
             rmsnorm_X_enabled=False,
@@ -487,7 +911,9 @@ class ErgoAttention(nn.Module):
             swa_start_pos_ids=swa_k,
             softmax_scale=self.scaling / self.k_scale_float,
             sink=sink,
-            update_cache=False,
+            update_cache=use_in_kernel_update,
+            kv_cache_update_idx=kv_update_idx,
+            fp8_packed=self.fp8_packed,
             W_out=self.o_proj_weight / self.v_scale_float,
             bias_out=None,
             transposed_out=False,
@@ -501,12 +927,18 @@ class ErgoAttention(nn.Module):
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
         )
-        # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
-        k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
-        v_rows = V_new.reshape(B * S, self.head_dim)
-        self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
-        if self.world_size > 1:
-            self.tp_group.all_reduce(out)
+        if use_in_kernel_update:
+            out = attn_res
+        else:
+            out, K_new, V_new = attn_res
+            # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
+            k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
+            v_rows = V_new.reshape(B * S, self.head_dim)
+            self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
+        if self.world_size > 1 and not md.get("_skip_tp_all_reduce", False):
+            from .prefill_comm import ergo_all_reduce
+
+            out = ergo_all_reduce(out, self.tp_group)
         return out
 
 
@@ -561,9 +993,120 @@ class ErgoDecoderLayer(nn.Module):
         self.attention_residual_gate = ErgoResidualGate(H)
         self.feedforward_residual_gate = ErgoResidualGate(H)
 
-    def _ffn(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> torch.Tensor:
+    def _ffn(
+        self,
+        x: torch.Tensor,
+        is_decode: bool,
+        token_mask=None,
+        precomputed_comb: torch.Tensor | None = None,
+        ctl_ids: torch.Tensor | None = None,
+        ctl_count: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """x: this core's tokens (all tokens in decode, a token shard in prefill)."""
         sp = not is_decode and self.world_size > 1
+        if sp and not self.dense and precomputed_comb is None and envs.VLLM_NEURON_ERGO_LOCAL_SHARD_ROUTER:
+            from .prefill_comm import (
+                ep_prefill_dispatch_combine,
+                local_shard_route_and_gather,
+            )
+
+            T_total = x.shape[0] * self.world_size
+            precomputed_comb, w_shard, ids_shard = local_shard_route_and_gather(
+                x_shard=x,
+                router_weight=self.mlp.router_weight,
+                router_bias=self.mlp.router_bias,
+                top_k=self.mlp.top_k,
+                scale=self.mlp.scale,
+                num_experts=self.mlp.num_experts,
+                tp_group=self.tp_group,
+                token_mask=token_mask,
+            )
+            # Opt 5.3: Chunked (<= 16 MiB) EP All-to-All FFN dispatch/combine
+            if envs.VLLM_NEURON_ERGO_PREFILL_A2A and T_total >= 1024:
+                routed_shard = ep_prefill_dispatch_combine(
+                    x_shard=x,
+                    weights_shard=w_shard,
+                    ids_shard=ids_shard,
+                    moe_module=self.mlp,
+                    tp_group=self.tp_group,
+                )
+                x_full = self.tp_group.all_gather(x, dim=0)
+                shared_full = relu2(x_full @ self.mlp.shared_up) @ self.mlp.shared_down
+                shared_shard = self.tp_group.reduce_scatter(shared_full, dim=0)
+                return routed_shard + self.mlp.shared_norm(shared_shard)
+
+        # Opt 7: 2-micro-batch decode ping-pong overlap (B >= 2 / T >= 4)
+        if (
+            is_decode
+            and not self.dense
+            and self.world_size > 1
+            and x.shape[0] >= 4
+            and envs.VLLM_NEURON_ERGO_DECODE_MICROBATCH_OVERLAP
+        ):
+            t0 = x.shape[0] // 2
+            x0, x1 = x[:t0], x[t0:]
+            m0 = token_mask[:t0] if token_mask is not None else None
+            m1 = token_mask[t0:] if token_mask is not None else None
+            c0 = precomputed_comb[:t0] if precomputed_comb is not None else None
+            c1 = precomputed_comb[t0:] if precomputed_comb is not None else None
+            r0, s0 = self.mlp(x0, m0, precomputed_comb=c0)
+            both0 = torch.cat([r0.to(self.dtype), s0.to(self.dtype)], dim=-1).contiguous()
+            work0 = torch.distributed.all_reduce(
+                both0, group=self.tp_group.device_group, async_op=True
+            )
+            r1, s1 = self.mlp(x1, m1, precomputed_comb=c1)
+            both1 = torch.cat([r1.to(self.dtype), s1.to(self.dtype)], dim=-1).contiguous()
+            work0.wait()
+            self.tp_group.all_reduce(both1)
+            both = torch.cat([both0, both1], dim=0)
+            routed, shared = both.float().chunk(2, dim=-1)
+            return routed + self.mlp.shared_norm(shared)
+
+        # Opt 7: 2-micro-chunk SP prefill overlap (T >= 2048, (T // 2) % 128 == 0)
+        # Split each rank's local shard [ts, H] into two halves [ts/2, H] so
+        # all_gather(half_k) -> reduce_scatter(both_k) returns rank r's EXACT half_k!
+        if (
+            sp
+            and not self.dense
+            and (x.shape[0] * self.world_size) >= 2048
+            and ((x.shape[0] * self.world_size) // 2) % 128 == 0
+            and x.shape[0] % 2 == 0
+            and envs.VLLM_NEURON_ERGO_PREFILL_MICROCHUNK_OVERLAP
+        ):
+            W = self.world_size
+            ts_half = x.shape[0] // 2
+            x_g0 = self.tp_group.all_gather(x[:ts_half].contiguous(), dim=0)
+            x_g1 = self.tp_group.all_gather(x[ts_half:].contiguous(), dim=0)
+            m0 = (
+                token_mask.view(W, 2, ts_half)[:, 0, :].reshape(-1)
+                if token_mask is not None
+                else None
+            )
+            m1 = (
+                token_mask.view(W, 2, ts_half)[:, 1, :].reshape(-1)
+                if token_mask is not None
+                else None
+            )
+            c0 = (
+                precomputed_comb.view(W, 2, ts_half, -1)[:, 0, :, :].reshape(W * ts_half, -1)
+                if precomputed_comb is not None
+                else None
+            )
+            c1 = (
+                precomputed_comb.view(W, 2, ts_half, -1)[:, 1, :, :].reshape(W * ts_half, -1)
+                if precomputed_comb is not None
+                else None
+            )
+            r0, s0 = self.mlp(x_g0, m0, precomputed_comb=c0)
+            both0 = torch.cat([r0.to(self.dtype), s0.to(self.dtype)], dim=-1).contiguous()
+            out0 = self.tp_group.reduce_scatter(both0, dim=0)
+            r1, s1 = self.mlp(x_g1, m1, precomputed_comb=c1)
+            both1 = torch.cat([r1.to(self.dtype), s1.to(self.dtype)], dim=-1).contiguous()
+            out1 = self.tp_group.reduce_scatter(both1, dim=0)
+            both = torch.cat([out0, out1], dim=0)
+            routed, shared = both.float().chunk(2, dim=-1)
+            return routed + self.mlp.shared_norm(shared)
+
         if sp:
             x = self.tp_group.all_gather(x, dim=0)
         if self.dense:
@@ -572,29 +1115,91 @@ class ErgoDecoderLayer(nn.Module):
                 if sp:
                     out = self.tp_group.reduce_scatter(out, dim=0)
                 else:
-                    self.tp_group.all_reduce(out)
+                    from .prefill_comm import ergo_all_reduce
+
+                    out = ergo_all_reduce(out, self.tp_group)
             return out.float()
         # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
-        routed, shared = self.mlp(x, token_mask)
+        routed, shared = self.mlp(
+            x,
+            token_mask,
+            precomputed_comb=precomputed_comb,
+            ctl_ids=ctl_ids,
+            ctl_count=ctl_count,
+        )
         both = torch.cat([routed.to(self.dtype), shared.to(self.dtype)], dim=-1)
         if self.world_size > 1:
             if sp:
                 both = self.tp_group.reduce_scatter(both, dim=0)
             else:
-                self.tp_group.all_reduce(both)
+                from .prefill_comm import ergo_all_reduce
+
+                both = ergo_all_reduce(both, self.tp_group)
         routed, shared = both.float().chunk(2, dim=-1)
         return routed + self.mlp.shared_norm(shared)
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask=None):
         residual = hidden_states
         x = self.input_layernorm(hidden_states).to(self.dtype)
-        x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
-        x = self.post_attention_layernorm(x)
-        hidden_states = self.attention_residual_gate(x, residual)
+        attn_out = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
 
-        residual = hidden_states
-        x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
-        x = self._ffn(x, is_decode, token_mask)
+        # K1: Fused post-attn norm + attention residual gate + pre-ffn norm + sigmoid router
+        # for decode / mid-T MoE layers (T <= 128).
+        use_fused_prologue = (
+            is_decode
+            and not self.dense
+            and attn_out.shape[0] <= 128
+            and envs.VLLM_NEURON_ERGO_FUSED_ROUTER
+            and not envs.VLLM_NEURON_CPU_MODE
+            and (attn_out.device.type != "cpu" or os.environ.get("NKI_SIMULATOR", "0") == "1")
+        )
+        if use_fused_prologue:
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from .kernels.prologue_router import (
+                ergo_prologue_router_kernel,
+                finalize_router_scores,
+            )
+
+            h_mid, x_ffn, scores = wrap_nki(ergo_prologue_router_kernel)[2](
+                attn_out=attn_out,
+                residual=residual,
+                w_post_attn=self.post_attention_layernorm.weight,
+                gate_branch=self.attention_residual_gate.branch,
+                gate_residual=self.attention_residual_gate.residual,
+                w_pre_ffn=self.pre_feedforward_layernorm.weight,
+                router_weight=self.mlp.router_weight,
+                eps=self.mlp.eps,
+            )
+            dense4_min_t = max(1, min(33, envs.VLLM_NEURON_ERGO_DENSE4_MIN_T))
+            comb, ctl_ids, ctl_count = finalize_router_scores(
+                scores=scores,
+                router_bias=self.mlp.router_bias,
+                top_k=self.mlp.top_k,
+                scale=self.mlp.scale,
+                x_dtype=self.dtype,
+                num_experts=self.mlp.num_experts,
+                tp_group=self.tp_group,
+                token_mask=token_mask,
+                need_ctl_meta=(x_ffn.shape[0] < dense4_min_t and x_ffn.shape[0] <= 32),
+            )
+            residual = h_mid
+            x = self._ffn(
+                x_ffn,
+                is_decode,
+                token_mask,
+                precomputed_comb=comb,
+                ctl_ids=ctl_ids,
+                ctl_count=ctl_count,
+            )
+        else:
+            x = self.post_attention_layernorm(attn_out)
+            hidden_states = self.attention_residual_gate(x, residual)
+
+            residual = hidden_states
+            x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
+            x = self._ffn(x, is_decode, token_mask)
+
         x = self.post_feedforward_layernorm(x)
         return self.feedforward_residual_gate(x, residual)
 
@@ -610,19 +1215,65 @@ class ErgoModel(nn.Module):
         self.config = config
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
+        embed_dtype = (
+            config.torch_dtype if envs.VLLM_NEURON_ERGO_BF16_EMBED else torch.float32
+        )
         self.embed_tokens = VocabDimShardedEmbedding(
             vocab_size=config.vocab_size,
             embed_dim=config.hidden_size,
-            dtype=torch.float32,
+            dtype=embed_dtype,
             tp_group=self.tp_group.device_group,
-        )  # fp32 table, vocab-sharded; the module sets its own loader
+        )  # bf16 (opt 7) or fp32 table, vocab-sharded; upcast to fp32 immediately after AR
         self.layers = nn.ModuleList(
             [ErgoDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
 
-    def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
+    def initialize_runtime_process_groups(self) -> None:
+        """Pre-create and distribute shared KV-replica and hierarchical AR groups
+        outside meta/tracing.
+
+        Traverses attention layers in deterministic order, obtains each shared
+        group once, and assigns it to every eligible layer. Idempotent.
+        """
+        from .prefill_comm import get_hierarchical_ar_groups, get_kv_replica_group
+
+        if (
+            envs.VLLM_NEURON_ERGO_HIERARCHICAL_AR
+            and self.world_size > 4
+            and self.world_size % 4 == 0
+        ):
+            get_hierarchical_ar_groups(self.tp_group, intra_size=4)
+
+        shared_groups: dict[tuple[int, int, int], object] = {}
+        for layer in self.layers:
+            attn = layer.self_attn
+            if not attn.is_kv_group_prefill_eligible():
+                attn.kv_replica_group = None
+                continue
+            key = (id(attn.tp_group), attn.num_kv_replicas, id(attn.dcp_group))
+            if attn.kv_replica_group is not None:
+                shared_groups.setdefault(key, attn.kv_replica_group)
+                continue
+            kv_group = shared_groups.get(key)
+            if kv_group is None:
+                kv_group = get_kv_replica_group(
+                    attn.tp_group, attn.num_kv_replicas, dcp_group=attn.dcp_group
+                )
+                shared_groups[key] = kv_group
+            attn.initialize_kv_replica_group(kv_group)
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        attn_metadata,
+        rank,
+        is_decode,
+        aux_hidden_state_layers: list[int] | None = None,
+        skip_final_norm: bool = False,
+    ):
         sp = not is_decode and self.world_size > 1
         hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank).float()
         position_embeddings = self.rotary_emb(positions, dtype=self.config.torch_dtype)
@@ -632,13 +1283,25 @@ class ErgoModel(nn.Module):
         # expert (decode skips idle experts; prefill runs routed blocks only).
         md0 = attn_metadata.get(self.layers[0].self_attn.layer_name) if attn_metadata else None
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
-        for layer in self.layers:
+        aux_set = set(aux_hidden_state_layers) if aux_hidden_state_layers else None
+        aux_outputs: list[torch.Tensor] = []
+        for idx, layer in enumerate(self.layers):
             hidden_states = layer(
                 hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
             )
-        hidden_states = self.norm(hidden_states)
+            if aux_set is not None and idx in aux_set:
+                h_aux = (
+                    self.tp_group.all_gather(hidden_states, dim=0)
+                    if sp
+                    else hidden_states
+                )
+                aux_outputs.append(h_aux.to(self.config.torch_dtype))
+        if not skip_final_norm:
+            hidden_states = self.norm(hidden_states)
         if sp:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+        if aux_set is not None:
+            return hidden_states, aux_outputs
         return hidden_states
 
 
@@ -681,6 +1344,10 @@ class ErgoForCausalLM(nn.Module):
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
         return cls(ErgoConfig.from_configs(hf_config, neuron_config))
 
+    def initialize_runtime_process_groups(self) -> None:
+        """Initialize Ergo runtime process groups after meta construction."""
+        self.model.initialize_runtime_process_groups()
+
     @torch.no_grad()
     def forward(
         self,
@@ -699,28 +1366,117 @@ class ErgoForCausalLM(nn.Module):
         positions = positions.to(torch.int32)
         md0 = attn_metadata["layers.0.self_attn"]
         max_query_len = md0["max_query_len"]
-        is_decode = max_query_len <= md0["decode_token_threshold"]
+        is_mixed_ride_along = bool(md0.get("is_mixed_ride_along", False))
+        is_decode = (max_query_len <= md0["decode_token_threshold"]) or is_mixed_ride_along
         T = input_ids.shape[0]
         if not is_decode and self.world_size > 1 and T % self.world_size:
             raise ValueError(f"prefill bucket {T} must be a multiple of TP={self.world_size}")
 
-        hidden_states = self.model(input_ids, positions, attn_metadata, rank, is_decode)
+        aux_layers = (
+            self.config.neuron_config.aux_hidden_state_layers
+            if self.config.neuron_config is not None
+            else None
+        )
+        use_fused_tail = (
+            is_decode
+            and envs.VLLM_NEURON_ERGO_TAIL_KERNEL
+            and self.on_device_sampling_config is not None
+            and not self._gather_logits
+            and logit_mask is None
+            and spec_decode_metadata is None
+            and sampling_positions is not None
+            and sampling_positions.shape[0] <= 128
+            and self.lm_head.weight.shape[0] % 512 == 0
+            and not envs.VLLM_NEURON_CPU_MODE
+            and (input_ids.device.type != "cpu" or os.environ.get("NKI_SIMULATOR", "0") == "1")
+        )
+        model_out = self.model(
+            input_ids,
+            positions,
+            attn_metadata,
+            rank,
+            is_decode,
+            aux_hidden_state_layers=aux_layers,
+            skip_final_norm=use_fused_tail,
+        )
+        if aux_layers:
+            hidden_states, aux_hidden_states = model_out
+        else:
+            hidden_states = model_out
+            aux_hidden_states = None
+
         if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
             hidden_states.shape[0] == sampling_positions.shape[0]
         ):
             h = hidden_states
         else:
             h = torch.index_select(hidden_states, 0, sampling_positions)
+
+        if use_fused_tail:
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from .kernels.decode_tail import (
+                ergo_fused_norm_lm_head_kernel,
+                greedy_argmax_from_sharded_logits,
+            )
+
+            lm_w_t = self.lm_head.weight.t().contiguous()
+            logits, local_max = wrap_nki(ergo_fused_norm_lm_head_kernel)[2](
+                hidden_states=h.float(),
+                norm_weight=self.model.norm.weight,
+                lm_head_weight_t=lm_w_t,
+                eps=self.model.norm.eps,
+            )
+            if self.on_device_sampling_config.all_greedy:
+                sampled = greedy_argmax_from_sharded_logits(
+                    logits, local_max, self.tp_group, tp_rank=rank
+                )
+            else:
+                sampled = self.sampler(logits, sampling_params, logit_mask=None, tp_rank=rank)
+            if aux_hidden_states is not None:
+                return sampled, None, aux_hidden_states
+            return sampled, None
+
         logits = self.lm_head(h.to(self.config.torch_dtype))
 
         if self.on_device_sampling_config is None:
-            return logits.float()
+            return (logits.float(), aux_hidden_states) if aux_hidden_states is not None else logits.float()
+
+        if spec_decode_metadata is not None:
+            from vllm_neuron.nn.rejection_sampler import (
+                probabilistic_rejection_sampler,
+                rejection_sampler,
+                resolve_synthetic_conditional_rates,
+            )
+
+            synthetic_rates = resolve_synthetic_conditional_rates()
+            use_prob_rejection = (
+                synthetic_rates is None
+                and envs.VLLM_NEURON_ERGO_PROBABILISTIC_REJECTION_SAMPLER
+                and not self.on_device_sampling_config.all_greedy
+                and sampling_params is not None
+            )
+            if use_prob_rejection:
+                rejected = probabilistic_rejection_sampler(
+                    spec_decode_metadata=spec_decode_metadata,
+                    logits=logits,
+                    sampling_params=sampling_params,
+                    tp_group=self.tp_group,
+                    tp_rank=rank,
+                )
+            else:
+                sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
+                rejected = rejection_sampler(
+                    spec_decode_metadata,
+                    sampled,
+                    synthetic_conditional_rates=synthetic_rates,
+                )
+            return (rejected, aux_hidden_states) if aux_hidden_states is not None else rejected
+
         sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
-        if spec_decode_metadata is not None:
-            from vllm_neuron.nn.rejection_sampler import rejection_sampler
-
-            return rejection_sampler(spec_decode_metadata, sampled)
+        if aux_hidden_states is not None:
+            return sampled, gathered, aux_hidden_states
         return sampled, gathered
 
     # -- KV cache -------------------------------------------------------------
@@ -747,6 +1503,18 @@ class ErgoForCausalLM(nn.Module):
                 raise KeyError(f"KV cache for layer {name} not initialized")
             layer.self_attn.k_cache = kv_caches[name][0]
             layer.self_attn.v_cache = kv_caches[name][1]
+            layer.self_attn.fp8_packed = (
+                layer.self_attn.k_cache.dim() == layer.self_attn.v_cache.dim() + 1
+            )
+            if layer.self_attn.k_cache.dtype in _FP8_DTYPES:
+                if layer.self_attn.k_scale is None:
+                    layer.self_attn.k_scale = torch.ones(
+                        1, dtype=torch.float32, device=layer.self_attn.k_cache.device
+                    )
+                if layer.self_attn.v_scale is None:
+                    layer.self_attn.v_scale = torch.ones(
+                        1, dtype=torch.float32, device=layer.self_attn.v_cache.device
+                    )
 
     # -- weights --------------------------------------------------------------
 
@@ -787,9 +1555,11 @@ class ErgoForCausalLM(nn.Module):
         root = os.environ.get("VLLM_NEURON_ERGO_SHARD_CACHE")
         if not root:
             return None
+        embed_tag = "bf16e" if envs.VLLM_NEURON_ERGO_BF16_EMBED else "fp32e"
+        mxfp4_tag = "_mxfp4" if envs.VLLM_NEURON_ERGO_MXFP4_RESIDENT else ""
         tag = (
             f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
-            f"_{_checkpoint_fingerprint(checkpoint_path)}"
+            f"_{embed_tag}{mxfp4_tag}_{_checkpoint_fingerprint(checkpoint_path)}"
         )
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 

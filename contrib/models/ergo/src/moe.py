@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from vllm.distributed.parallel_state import get_tp_group
 
+from vllm_neuron import envs
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -32,13 +33,15 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import ErgoConfig
 
-# Routed experts run on two NKI kernels: the block-sparse prefill kernel
-# (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
-# kernel (kernels/moe_tkg.py) for up to 32. Other sizes, and every size with
-# VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
-# dense-masked torch path: every local expert on every token.
+# Routed experts run on three NKI kernels:
+# - T < dense4_min_t (default 33, max 32): busy-expert decode kernel (ctl, K2 fused)
+# - dense4_min_t <= T <= 128: static 4-expert mid-T "Dense-4" kernel (K3, K2 fused)
+# - T > 128: block-sparse prefill kernel (kernels/moe_cte.py, block 128 or 256)
+# Dense torch fallback is only used under VLLM_NEURON_CPU_MODE=1,
+# VLLM_NEURON_ERGO_MOE_REFERENCE=1, or VLLM_NEURON_ERGO_EXPERTS=torch.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 _TKG_MAX_T = 32
+_MID_T_MAX_T = 128
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
 from .mxfp4 import MAX_SHIFT, mxfp4_to_fp8_rows
@@ -167,13 +170,50 @@ class ErgoMoE(nn.Module):
         self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
 
         # Routed experts, this core's slice.
-        self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
+        # Opt 11: When VLLM_NEURON_ERGO_MXFP4_RESIDENT=1 (default False until
+        # hardware gate < 61.5 us/expert passes), store packed MXFP4 uint8 +
+        # int8 rel_shift and unpack to fp8 in SBUF via K4 on the fly.
+        self.mxfp4_resident = envs.VLLM_NEURON_ERGO_MXFP4_RESIDENT
+        if self.mxfp4_resident:
+            self.up_weight_mxfp4 = nn.Parameter(
+                torch.empty(El, I, H // 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.up_rel_shift = nn.Parameter(
+                torch.empty(El, I, H // 32, dtype=torch.int8), requires_grad=False
+            )
+            self.down_weight_mxfp4 = nn.Parameter(
+                torch.empty(El, H, I // 2, dtype=torch.uint8), requires_grad=False
+            )
+            self.down_rel_shift = nn.Parameter(
+                torch.empty(El, H, I // 32, dtype=torch.int8), requires_grad=False
+            )
+            set_weight_loader(self.up_weight_mxfp4, _ep_loader(El, torch.uint8))
+            set_weight_loader(self.down_weight_mxfp4, _ep_loader(El, torch.uint8))
+
+            def _rel_shift_loader(n_local: int) -> SafetensorsWeightLoader:
+                def transform(slices, rank):
+                    from .mxfp4 import MIN_SHIFT
+
+                    s = _ep_rows(slices[0], rank, n_local).to(torch.int16)
+                    S = s.amax(dim=-1, keepdim=True) - MAX_SHIFT
+                    sh = s - S
+                    return torch.where(sh < MIN_SHIFT, torch.full_like(sh, -128), sh).to(torch.int8)
+
+                return SafetensorsWeightLoader(transform=transform)
+
+            set_weight_loader(self.up_rel_shift, _rel_shift_loader(El))
+            set_weight_loader(self.down_rel_shift, _rel_shift_loader(El))
+            self.up_weight = None
+            self.down_weight = None
+        else:
+            self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
+            self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
+            set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
+            set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
+
         self.up_scale = nn.Parameter(torch.empty(El, I, dtype=torch.float32))
-        self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
         self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
-        set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
-        set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
         set_weight_loader(self.up_scale, _expert_scale_loader(El))
         set_weight_loader(self.down_scale, _expert_scale_loader(El))
         set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
@@ -186,100 +226,240 @@ class ErgoMoE(nn.Module):
         set_weight_loader(self.shared_up, sharding_weight_loader(shard_dim=1, shard_size=n, num_shards=tp))
         set_weight_loader(self.shared_down, sharding_weight_loader(shard_dim=0, shard_size=n, num_shards=tp))
 
+    def _resolve_expert_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(up_weight [El, H, I] fp8, down_weight [El, I, H] fp8)``,
+        unpacking on-chip from MXFP4 when ``VLLM_NEURON_ERGO_MXFP4_RESIDENT=1``."""
+        if not self.mxfp4_resident:
+            return self.up_weight, self.down_weight
+        from .kernels.mxfp4_unpack import mxfp4_unpack_zero_lut_torch
+
+        up_f8 = mxfp4_unpack_zero_lut_torch(
+            self.up_weight_mxfp4, self.up_rel_shift
+        ).transpose(1, 2).contiguous()
+        dn_f8 = mxfp4_unpack_zero_lut_torch(
+            self.down_weight_mxfp4, self.down_rel_shift
+        ).transpose(1, 2).contiguous()
+        return up_f8, dn_f8
+
     def mappings(self, prefix: str, ckpt: str) -> dict:
         f = f"{ckpt}.feed_forward"
         p = f"{prefix}.mlp"
-        return {
+        m = {
             f"{p}.router_weight": f"{f}.gate_kernel",
             f"{p}.router_bias": f"{f}.router_bias",
-            f"{p}.up_weight": [f"{f}.up_proj", f"{f}.up_proj_scale"],
             f"{p}.up_scale": f"{f}.up_proj_scale",
-            f"{p}.down_weight": [f"{f}.down_proj", f"{f}.down_proj_scale"],
             f"{p}.down_scale": f"{f}.down_proj_scale",
             f"{p}.expert_norm": f"{f}.expert_output_norm.scale",
             f"{p}.shared_up": f"{f}.shared_up_proj",
             f"{p}.shared_down": f"{f}.shared_down_proj",
             f"{p}.shared_norm_weight": f"{f}.shared_expert_output_norm.scale",
         }
+        if self.mxfp4_resident:
+            m[f"{p}.up_weight_mxfp4"] = f"{f}.up_proj"
+            m[f"{p}.up_rel_shift"] = f"{f}.up_proj_scale"
+            m[f"{p}.down_weight_mxfp4"] = f"{f}.down_proj"
+            m[f"{p}.down_rel_shift"] = f"{f}.down_proj_scale"
+        else:
+            m[f"{p}.up_weight"] = [f"{f}.up_proj", f"{f}.up_proj_scale"]
+            m[f"{p}.down_weight"] = [f"{f}.down_proj", f"{f}.down_proj_scale"]
+        return m
 
     def shared_norm(self, x: torch.Tensor) -> torch.Tensor:
         x = x.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
         return x * self.shared_norm_weight
 
-    def _routed_tkg(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
-        """Local experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
+    def _use_torch_experts(self, x: torch.Tensor) -> bool:
+        return (
+            _REFERENCE
+            or envs.VLLM_NEURON_CPU_MODE
+            or envs.VLLM_NEURON_ERGO_EXPERTS == "torch"
+            or (x.device.type == "cpu" and os.environ.get("NKI_SIMULATOR", "0") != "1")
+        )
+
+    def _routed_tkg(
+        self,
+        x: torch.Tensor,
+        comb: torch.Tensor,
+        ctl_ids: torch.Tensor | None = None,
+        ctl_count: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Local experts at decode (T <= 32), skipping experts no token picked. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .kernels.moe_tkg import ergo_moe_tkg_ctl_kernel
+        from .kernels.moe_tkg import (
+            ergo_moe_tkg_ctl_fused_kernel,
+            ergo_moe_tkg_ctl_kernel,
+        )
 
-        active = (comb != 0).any(dim=0)                                   # [El]
-        El = active.shape[0]
-        key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
-        ids = torch.argsort(key).to(torch.int32).view(1, El, 1)          # busy experts first
+        dge = envs.VLLM_NEURON_ERGO_TKG_DGE
+        nbuf = envs.VLLM_NEURON_ERGO_TKG_NBUF
+        fused_epilogue = envs.VLLM_NEURON_ERGO_FUSED_EPILOGUE
+        up_w, dn_w = self._resolve_expert_weights()
+
+        active = None
+        if ctl_ids is None or ctl_count is None:
+            active = (comb != 0).any(dim=0)                               # [El]
+            El = active.shape[0]
+            key = (~active).to(torch.int32) * El + torch.arange(
+                El, dtype=torch.int32, device=x.device
+            )
+            ctl_ids = torch.argsort(key).to(torch.int32).view(1, El, 1)   # busy experts first
+            ctl_count = active.sum().to(torch.int32).view(1, 1)
+
+        if fused_epilogue:
+            out = wrap_nki(ergo_moe_tkg_ctl_fused_kernel)[2](
+                x=x,
+                ids=ctl_ids,
+                count=ctl_count,
+                up_weight=up_w,
+                up_scale=self.up_scale,
+                down_weight=dn_w,
+                down_scale=self.down_scale,
+                expert_norm=self.expert_norm,
+                comb=comb.contiguous(),
+                eps=self.eps,
+                dge=dge,
+                nbuf=nbuf,
+            )
+            return out[0] if isinstance(out, (tuple, list)) else out
+
         out = wrap_nki(ergo_moe_tkg_ctl_kernel)[2](
-            x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
-            up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
-            dge="auto", nbuf=6,
+            x=x,
+            ids=ctl_ids,
+            count=ctl_count,
+            up_weight=up_w,
+            up_scale=self.up_scale,
+            down_weight=dn_w,
+            dge=dge,
+            nbuf=nbuf,
         )
         out = out[0] if isinstance(out, (tuple, list)) else out
+        if active is None:
+            active = (comb != 0).any(dim=0)
         y = out.sum(0).transpose(1, 2) * self.down_scale.unsqueeze(2)    # [El, H, T]
         y = torch.where(active.view(-1, 1, 1), y, 0.0)  # skipped: never written
         r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
         w = comb.t() * r                                                  # [El, T]
         return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
 
+    def _routed_mid_t(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Local experts for mid-T (T <= 128) via K3 static Dense-4 NKI kernel. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg import ergo_moe_mid_t_kernel
+
+        up_w, dn_w = self._resolve_expert_weights()
+        out = wrap_nki(ergo_moe_mid_t_kernel)[2](
+            x=x,
+            up_weight=up_w,
+            up_scale=self.up_scale,
+            down_weight=dn_w,
+            down_scale=self.down_scale,
+            expert_norm=self.expert_norm,
+            comb=comb.contiguous(),
+            eps=self.eps,
+            dge=envs.VLLM_NEURON_ERGO_TKG_DGE,
+            nbuf=envs.VLLM_NEURON_ERGO_TKG_NBUF,
+            up_fp8=envs.VLLM_NEURON_ERGO_DENSE4_UP_FP8,
+        )
+        return out[0] if isinstance(out, (tuple, list)) else out
+
+    def _select_prefill_block_size(self, T: int) -> int:
+        mode = envs.VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK
+        if mode == "128":
+            return 128
+        if mode == "256":
+            return 256
+        # "auto": block-128 for 128 < T <= 4096 (cuts 2-8x padding waste), 256 for T > 4096.
+        return 128 if T <= 4096 else 256
+
     def _routed_blocksparse(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
         import vllm_neuron.functional as NF
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .kernels.moe_cte import ergo_moe_cte_kernel
+        from .kernels.moe_cte import ergo_moe_cte_b128_kernel, ergo_moe_cte_kernel
 
+        block_size = self._select_prefill_block_size(x.shape[0])
         aff, tok, blk, cond = NF.build_blockwise_mapping(
             expert_affinities=comb,
             num_local_experts=self.num_local,
             num_experts_per_token=self.top_k,
-            block_size=_PREFILL_BLOCK,
+            block_size=block_size,
             moe_group=self.tp_group,
             tp_degree=1,
         )
         cond = torch.cat([cond, cond.new_zeros(2)])
-        # The kernel reads the gate/up scale as [E, 2, I]; Ergo has no gate.
+        up_w, dn_w = self._resolve_expert_weights()
+        if block_size == 128:
+            out = wrap_nki(ergo_moe_cte_b128_kernel)[2](
+                hidden_states=x,
+                expert_affinities_masked=aff.float(),
+                up_weight=up_w,
+                up_scale=self.up_scale,
+                down_weight=dn_w,
+                down_scale=self.down_scale,
+                expert_norm=self.expert_norm,
+                token_position_to_id=tok,
+                block_to_expert=blk,
+                conditions=cond,
+                block_size=128,
+                eps=self.eps,
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
+
+        # The block-256 nkilib kernel reads gate/up scale as [E, 2, I]; Ergo has no gate.
         up_s = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1)
         out = wrap_nki(ergo_moe_cte_kernel)[2](
             hidden_states=x,
             expert_affinities_masked=aff.to(x.dtype),
-            up_weight=self.up_weight,
+            up_weight=up_w,
             up_scale=up_s,
-            down_weight=self.down_weight,
+            down_weight=dn_w,
             down_scale=self.down_scale.view(self.num_local, 1, -1),
             expert_norm=self.expert_norm,
             token_position_to_id=tok,
             block_to_expert=blk,
             conditions=cond,
-            block_size=_PREFILL_BLOCK,
+            block_size=block_size,
             num_static_block=0,
             eps=self.eps,
         )
         out = out[0] if isinstance(out, (tuple, list)) else out
         return out.float()
 
-    def forward(self, x: torch.Tensor, token_mask=None) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_mask=None,
+        precomputed_comb: torch.Tensor | None = None,
+        ctl_ids: torch.Tensor | None = None,
+        ctl_count: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
         bucket padding. Returns partial sums (fp32 routed, bf16 shared)."""
-        weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
-        if token_mask is not None and token_mask.shape[0] == x.shape[0]:
-            weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
-        comb = dense_routing(weights, ids, self.num_experts)          # [T, E]
-        if self.tp_group.world_size > 1:
-            comb = shard_select(comb, 1, self.tp_group)               # [T, El]
+        if precomputed_comb is not None:
+            comb = precomputed_comb
+        else:
+            weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
+            if token_mask is not None and token_mask.shape[0] == x.shape[0]:
+                weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
+            comb = dense_routing(weights, ids, self.num_experts)          # [T, E]
+            if self.tp_group.world_size > 1:
+                comb = shard_select(comb, 1, self.tp_group)               # [T, El]
 
         T = x.shape[0]
-        if not _REFERENCE and T >= _PREFILL_MIN_T:
+        dense4_min_t = max(1, min(_TKG_MAX_T + 1, envs.VLLM_NEURON_ERGO_DENSE4_MIN_T))
+        if self._use_torch_experts(x):
+            routed = self._routed_reference(x, comb)
+        elif T >= _PREFILL_MIN_T:
             routed = self._routed_blocksparse(x, comb)
-        elif not _REFERENCE and T <= _TKG_MAX_T:
-            routed = self._routed_tkg(x, comb)
+        elif T < dense4_min_t and T <= _TKG_MAX_T:
+            routed = self._routed_tkg(x, comb, ctl_ids=ctl_ids, ctl_count=ctl_count)
+        elif T <= _MID_T_MAX_T:
+            routed = self._routed_mid_t(x, comb)
         else:
             routed = self._routed_reference(x, comb)
         shared = relu2(x @ self.shared_up) @ self.shared_down
@@ -287,13 +467,14 @@ class ErgoMoE(nn.Module):
 
     def _routed_reference(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Every local expert on every token, in torch. fp32 ``[T, H]``."""
+        up_w, dn_w = self._resolve_expert_weights()
         routed = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float32, device=x.device)
         for e in range(self.num_local):
             y = expert_ffn(
                 x,
-                self.up_weight[e],
+                up_w[e],
                 self.up_scale[e],
-                self.down_weight[e],
+                dn_w[e],
                 self.down_scale[e],
                 self.expert_norm[e],
                 self.eps,

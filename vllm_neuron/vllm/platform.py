@@ -1080,10 +1080,14 @@ class NeuronPlatform(Platform):
                 "default it to block_size, or set it to match --block-size."
             )
 
-        # TEMPORARY: DCP ownership is computed from one active position per request.
-        # Lifting this needs that math generalized to a token span, not just this
-        # gate deleted (with test_dcp_with_speculative_decoding_rejected).
-        if vllm_config.speculative_config is not None:
+        # Multi-token DCP decode (S = 1 + K >= 1) is supported for ErgoForCausalLM
+        # (including N-gram / speculative decoding and jump-forward decoding).
+        # Other models still assume S == 1 in DCP decode.
+        hf_config = vllm_config.model_config.hf_config
+        model_type = getattr(hf_config, "model_type", "")
+        architectures = getattr(hf_config, "architectures", None) or []
+        is_ergo = model_type == "ergo" or "ErgoForCausalLM" in architectures
+        if vllm_config.speculative_config is not None and not is_ergo:
             raise ValueError(
                 "DCP does not support speculative decoding. Disable speculative "
                 "decoding or set decode_context_parallel_size=1."

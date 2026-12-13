@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 # What this contrib model was validated with (see README.md).
 VALIDATED_TP = 64
 VALIDATED_DCP = 8
+# BF16 only: FP8 KV (fp8, fp8_e4m3, ...) is not supported yet (README compatibility matrix).
 SUPPORTED_KV_CACHE_DTYPES = ("auto", "bfloat16")
 
 
