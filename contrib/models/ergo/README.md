@@ -118,6 +118,23 @@ probe case `q5_alias_pair_u8_bf16` before serving. If it fails, `VLLM_NEURON_FP8
 layers to their own uint8 allocation so no two inputs overlap; it costs one extra buffer per FP8 layer that vLLM's block
 budget does not count. An FP8 layer whose buffer no BF16 layer uses is bound directly, with no carrier.
 
+### FP8 decode write switches
+
+The decode step of an FP8 global layer writes the new K and V rows into the cache outside the attention kernel. These
+variables select how. Each is read once at import (a compiled graph keeps the path of its trace), and each new switch is
+off by default, so the default graph is the one that was already served.
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS` | `1` | One gather and one scatter for the packed K write of a decode step, instead of two parity passes |
+| `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP` | `1` | Clamp the prescaled decode rows to the largest finite FP8 value before the cast |
+| `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW` | `0` | `1` does that clamp without the float32 round trip: in the row dtype (BF16 / FP16 / FP32), or on the bytes of an FP8 row. Other dtypes or limits keep the float32 path. The written bytes are the same for every input except the sign bit of a NaN (see below). Only acts with `..._DECODE_CLAMP=1` |
+
+NaN with `..._CLAMP_NARROW=1`: a NaN row value stays NaN, but torch's BF16 clamp on CPU flips the sign of some NaN
+patterns, so the cache byte can be `0xFF` where the float32 path writes `0x7F`. Both are the e4m3fn NaN, which every
+reader treats alike. The CPU test compares the two as equal and asserts that every non-NaN input has identical bytes.
+What the Neuron clamp does with the sign of a NaN has not been checked on a device.
+
 ## Compatibility Matrix
 
 | Instance | Neuron SDK | vLLM / vllm-neuron | Python | Parallelism | Max context | KV cache | Status |

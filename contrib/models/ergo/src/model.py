@@ -73,6 +73,42 @@ _FP8_DECODE_ONE_PASS = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS", "1
 # on trn2 (max finite 240) an unclamped |x| > 240 casts to a byte that the kernels
 # read as inf/NaN, and that byte stays in the cache for every later read of the slot.
 _FP8_DECODE_CLAMP = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP", "1") == "1"
+# Off by default. With the decode clamp on, do it without the float32 round trip where the
+# result is byte-identical: clamp in the dtype the rows already have (BF16 / FP16 / FP32), or on
+# the bytes of an FP8 row. Rows or limits the helper does not know keep the float32 path.
+_FP8_DECODE_CLAMP_NARROW = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW", "0") == "1"
+# Largest-finite-value byte of float8_e4m3fn for the clamp limits trn2 (240) and OCP (448) use.
+_E4M3FN_LIMIT_BYTE = {240.0: 0x77, 448.0: 0x7E}
+_E4M3FN_NAN_MAG = 0x7F  # magnitude bits of the e4m3fn NaN (there is no inf)
+# Limits that every row dtype below holds exactly (3 significant bits), so clamping in that
+# dtype gives the value a float32 clamp gives.
+_NARROW_ROW_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_NARROW_EXACT_LIMITS = (240.0, 448.0, 57344.0)
+
+
+def _clamp_rows_narrow(x, limit):
+    """Clamp rows to +-limit; after the cast to FP8 the bytes equal those of ``x.float().clamp(-limit, limit)``.
+
+    BF16 / FP16 / FP32 rows: the clamp runs in the row dtype (the limits above are exact in
+    each, and a clamp only picks one of its operands, so it commutes with the exact widening to
+    float32). One exception, NaN: it stays NaN, but the sign bit of the NaN is up to torch's
+    clamp (its BF16 clamp on CPU flips +NaN to -NaN for some patterns), so a NaN input can
+    write byte 0xFF where the float32 path writes 0x7F. Both are the e4m3fn NaN; byte identity
+    is claimed for every other input. float8_e4m3fn rows: the clamp is on the bytes, since torch
+    has no FP8 clamp; a magnitude above the limit byte (NaN excluded) becomes the limit byte
+    with the row's sign, and NaN bytes are left as they are, as the float32 round trip leaves
+    them. Any other dtype or limit takes the float32 path of the unflagged code.
+    """
+    dt = x.dtype
+    if dt in _NARROW_ROW_DTYPES and limit in _NARROW_EXACT_LIMITS:
+        return x.clamp(-limit, limit)
+    if dt == torch.float8_e4m3fn and limit in _E4M3FN_LIMIT_BYTE:
+        top = _E4M3FN_LIMIT_BYTE[limit]
+        u = x.view(torch.uint8)
+        mag = u & 0x7F
+        over = (mag > top) & (mag != _E4M3FN_NAN_MAG)
+        return torch.where(over, (u & 0x80) | top, u).view(torch.float8_e4m3fn)
+    return x.float().clamp(-limit, limit)
 
 
 def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
@@ -565,6 +601,9 @@ class ErgoAttention(nn.Module):
         if cache_dtype in _FP8_DTYPES and not prescaled:
             k_flat = (k.reshape(-1, D) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
             v_flat = (v.reshape(-1, D) * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+        elif cache_dtype in _FP8_DTYPES and _FP8_DECODE_CLAMP and _FP8_DECODE_CLAMP_NARROW:
+            k_flat = _clamp_rows_narrow(k.reshape(-1, D), FP8_CLAMP_MAX)
+            v_flat = _clamp_rows_narrow(v.reshape(-1, D), FP8_CLAMP_MAX)
         elif cache_dtype in _FP8_DTYPES and _FP8_DECODE_CLAMP:
             # Prescaled rows (decode): no scale, but the same saturation. Through float32
             # so rows that come back as FP8 already are clamped by value, not by byte.
