@@ -130,6 +130,14 @@ off by default, so the default graph is the one that was already served.
 | `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP` | `1` | Clamp the prescaled decode rows to the largest finite FP8 value before the cast |
 | `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW` | `0` | `1` does that clamp without the float32 round trip: in the row dtype (BF16 / FP16 / FP32), or on the bytes of an FP8 row. Other dtypes or limits keep the float32 path. The written bytes are the same for every input except the sign bit of a NaN (see below). Only acts with `..._DECODE_CLAMP=1` |
 | `VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX` | `0` | `1` builds the write indices of a decode step (blocks, heads, positions, live, odd, take) once per KV cache group and shares them across its FP8 global layers, instead of recomputing them in each layer. The first layer stores them in the group's metadata dict under `_ergo_decode_write_index`. Written bytes are unchanged. On CPU the write section is 44 graph ops per layer without it and 18 per layer with it (the first layer of a group still has 44) |
+| `VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER` | `0` | `1` writes the decode K of a packed cache as one scatter of the new bytes into their lane (`k[block, head, pos // 2, :, pos % 2] = row`), replacing the gather of the stored slot, the select and the full-slot scatter. Needs `..._DECODE_ONE_PASS=1`; uint8-carrier and plain-FP8 caches only (the BF16 carrier keeps its word write). **Do not enable before the device microbench** (`tools/fp8_write_bench.py`): it writes single bytes at a stride of 2, which may lower to more and smaller DMA descriptors than the contiguous slot scatter it replaces |
+
+Lane scatter and block 0: every byte of every block above 0 equals the one-pass write (also for two rows of one slot,
+which the one-pass write does not support). The one-pass write leaves block 0 unchanged for padding and non-owned rows.
+The lane scatter writes zero bytes from those rows to lane 0 of slot 0 of block 0, so that lane reads zero afterwards.
+Block 0 is the null block that padding and non-owned rows point at, and zero is finite; a block 0 that was zero stays
+zero. Whether a device kernel ever reads block 0 unmasked has not been checked. The CPU tests check the byte equality
+above and this block-0 behaviour.
 
 NaN with `..._CLAMP_NARROW=1`: a NaN row value stays NaN, but torch's BF16 clamp on CPU flips the sign of some NaN
 patterns, so the cache byte can be `0xFF` where the float32 path writes `0x7F`. Both are the e4m3fn NaN, which every

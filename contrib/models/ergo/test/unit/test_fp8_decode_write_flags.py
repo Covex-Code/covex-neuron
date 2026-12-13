@@ -397,3 +397,155 @@ def test_hoisted_write_traces_fullgraph(make, monkeypatch):
     run([a for a, _ in ref], k, slots)
     for (_, got), (_, want) in zip(layers, ref):
         assert torch.equal(got, want) and got.any()
+
+
+# -- Build 3: lane scatter ---------------------------------------------------------------------
+
+
+def _decode_rows_gt0(n_req, seed, dead):
+    """One live row per request in its own block (> 0), random positions (odd and even), plus
+    ``dead`` rows on block 0 (padding, non-owned rows), in random order."""
+    g = torch.Generator().manual_seed(seed)
+    blocks = torch.randperm(NB - 1, generator=g)[:n_req] + 1
+    pos = torch.randint(0, BS, (n_req,), generator=g)
+    blocks = torch.cat([blocks, torch.zeros(dead, dtype=torch.long)])
+    pos = torch.cat([pos, torch.randint(0, BS, (dead,), generator=g) * (seed % 2)])  # block-0 rows at any position
+    perm = torch.randperm(blocks.shape[0], generator=g)
+    return blocks[perm], pos[perm]
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_lane_scatter_k_write_equals_one_pass_for_blocks_above_zero(seed):
+    n_req = 1 + seed % 9
+    dead = seed % 4  # 0 .. 3 null-block rows
+    blocks, pos = _decode_rows_gt0(n_req, seed, dead)
+    heads = torch.zeros_like(blocks)
+    g = torch.Generator().manual_seed(500 + seed)
+    start = torch.randint(0, 256, (NB, H, BS // 2, D, 2), generator=g, dtype=torch.uint8)
+    rows = torch.randint(0, 256, (blocks.shape[0], D), generator=g, dtype=torch.uint8)
+    old, two, new = start.clone(), start.clone(), start.clone()
+    M._write_packed_k_bytes_one_pass(old, rows, blocks, heads, pos)
+    M._write_packed_k_bytes(two, rows, blocks, heads, pos)
+    M._write_packed_k_bytes_lane_scatter(new, rows, blocks, heads, pos)
+    assert torch.equal(old[1:], new[1:]) and torch.equal(two[1:], new[1:])
+    assert not torch.equal(new[1:], start[1:])
+    # block 0: the one-pass write leaves it as it was; the lane scatter zeroes lane 0 of slot 0
+    # when a null-block row is present, and touches nothing else of block 0
+    assert torch.equal(old[0], start[0])
+    want = start[0].clone()
+    if dead:
+        want[:, 0, :, 0] = 0
+    assert torch.equal(new[0], want)
+
+
+def test_lane_scatter_keeps_the_other_lane_and_both_rows_of_one_slot():
+    """Distinct requests never share a slot, but if two live rows do (lanes 0 and 1 of one slot), both stay."""
+    start = torch.randint(0, 256, (NB, H, BS // 2, D, 2), dtype=torch.uint8, generator=torch.Generator().manual_seed(8))
+    blocks = torch.tensor([3, 3, 5, 0])
+    pos = torch.tensor([4, 5, 7, 0])  # block 3 slot 2 lanes 0 and 1; block 5 slot 3 lane 1
+    heads = torch.zeros_like(blocks)
+    rows = torch.randint(0, 256, (4, D), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
+    new, two = start.clone(), start.clone()
+    M._write_packed_k_bytes_lane_scatter(new, rows, blocks, heads, pos)
+    M._write_packed_k_bytes(two, rows, blocks, heads, pos)  # two parity passes: exact for shared slots
+    assert torch.equal(new[1:], two[1:])
+    assert torch.equal(new[3, 0, 2, :, 0], rows[0]) and torch.equal(new[3, 0, 2, :, 1], rows[1])
+    assert torch.equal(new[5, 0, 3, :, 1], rows[2]) and torch.equal(new[5, 0, 3, :, 0], start[5, 0, 3, :, 0])
+
+
+@pytest.mark.parametrize("hoist", [False, True])
+def test_lane_scatter_k_write_with_hoisted_indices(hoist):
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0, 9 * BS + 31, 3])
+    blocks, pos = M.paged_slot_indices(slots, BS, NB)
+    heads = torch.zeros_like(blocks)
+    rows = torch.randint(0, 256, (6, D), dtype=torch.uint8, generator=torch.Generator().manual_seed(1))
+    start = torch.randint(0, 256, (NB, H, BS // 2, D, 2), dtype=torch.uint8, generator=torch.Generator().manual_seed(2))
+    a, b = start.clone(), start.clone()
+    M._write_packed_k_bytes_lane_scatter(a, rows, blocks, heads, pos)
+    pre = M._decode_write_index(slots, BS, NB, 1, slots.device) if hoist else None
+    M._write_packed_k_bytes_lane_scatter(b, rows, blocks, heads, pos, pre=pre)
+    assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+@pytest.mark.parametrize("hoist", [False, True])
+def test_lane_scatter_write_kv_matches_the_one_pass_write(make, hoist, monkeypatch):
+    """Through _write_kv, decode step by step on a cache that starts zeroed: every byte, block 0 included."""
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+    runs = []
+    for lane in (False, True):
+        monkeypatch.setattr(M, "_FP8_DECODE_LANE_SCATTER", lane)
+        layers = [make() for _ in range(3)]
+        g = torch.Generator().manual_seed(33)
+        for step in range(40):
+            slots = _random_slots(1 + step % 7, step)
+            k = (torch.randn(1, slots.shape[0], D, generator=g) * 120).bfloat16()
+            v = (torch.randn(1, slots.shape[0], D, generator=g) * 120).bfloat16()
+            _group_step([a for a, _ in layers], _md(slots), k, v, slots)
+        runs.append([raw.clone() for _, raw in layers])
+    for off, on in zip(*runs):
+        assert torch.equal(off, on) and off.any()
+
+
+def test_lane_scatter_needs_the_one_pass_switch(monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_LANE_SCATTER", True)
+    monkeypatch.setattr(M, "_FP8_DECODE_ONE_PASS", False)
+    seen = []
+    monkeypatch.setattr(M, "_write_packed_k_bytes_lane_scatter", lambda *a, **k: seen.append(1))
+    a, _ = _u8()
+    k = torch.randn(1, 2, D).bfloat16()
+    ErgoAttention._write_kv(a, k, k, torch.tensor([2 * BS + 1, 2 * BS + 2]), BS, True, one_row_per_slot=True)
+    assert not seen  # the two-pass write ran
+
+
+def test_lane_scatter_is_off_by_default_and_flag_off_graph_is_unchanged():
+    assert M._FP8_DECODE_LANE_SCATTER is False  # the flag-off graph is checked in test_flags_off_graph_is_the_old_write
+
+
+def test_lane_scatter_op_count(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = torch.randn(1, 4, D).bfloat16()
+    n = {}
+    for hoist, lane in ((False, False), (True, False), (False, True), (True, True)):
+        monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+        monkeypatch.setattr(M, "_FP8_DECODE_LANE_SCATTER", lane)
+        per = []
+        for layers in (1, 2):
+            ls = [_u8()[0] for _ in range(layers)]
+            gm = make_fx(lambda k, s: _group_step(ls, _md(s), k, k, s))(k, slots)
+            per.append(sum(1 for x in gm.graph.nodes if x.op == "call_function"))
+        n[hoist, lane] = (per[1] - per[0], per[0])
+        gathers = [x for x in gm.graph.nodes if x.op == "call_function" and "index.Tensor" in str(x.target)]
+        n[hoist, lane] += (len(gathers),)
+    print("write ops per layer (marginal layer, first layer, gathers in 2 layers) by (hoist, lane scatter): " + str(n))
+    assert n[False, True][0] < n[False, False][0]  # fewer ops per layer
+    assert n[True, True][0] <= n[True, False][0]
+    assert n[False, True][2] == n[True, True][2] == 0 and n[False, False][2] == 2  # no K gather any more
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+@pytest.mark.parametrize("hoist", [False, True])
+def test_lane_scatter_write_traces_fullgraph(make, hoist, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+    monkeypatch.setattr(M, "_FP8_DECODE_LANE_SCATTER", True)
+    layers = [make() for _ in range(2)]
+    ref = [make() for _ in range(2)]
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = (torch.randn(1, 4, D) * 100).bfloat16()
+
+    def run(layers, k, s):
+        _group_step(layers, _md(s), k, k, s)
+        return k.sum()
+
+    torch._dynamo.reset()
+    torch.compile(run, fullgraph=True, backend="aot_eager")([a for a, _ in layers], k, slots)
+    monkeypatch.setattr(M, "_FP8_DECODE_LANE_SCATTER", False)
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", False)
+    run([a for a, _ in ref], k, slots)
+    for (_, got), (_, want) in zip(layers, ref):
+        assert torch.equal(got, want) and got.any()
