@@ -1886,6 +1886,10 @@ class NeuronScheduler(Scheduler):
         state_pool = getattr(self, "_state_pool", None)
         if state_pool is not None:
             pools.append(state_pool)
+        # The sliding pool of the split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1), last.
+        sliding_pool = getattr(self.kv_cache_manager.coordinator, "sliding_pool", None)
+        if sliding_pool is not None:
+            pools.append(sliding_pool)
         return tuple(pool.get_num_free_blocks() for pool in pools)
 
     def _note_prefill_refusal(
@@ -1928,7 +1932,18 @@ class NeuronScheduler(Scheduler):
             return
         request, shortfall = failed
         free = self._free_kv_blocks()
-        if shortfall is None:
+        coordinator = self.kv_cache_manager.coordinator
+        pool_need = getattr(coordinator, "last_pool_need", None)
+        if (
+            shortfall is None
+            and pool_need is not None
+            and getattr(coordinator, "sliding_pool", None) is not None
+            and len(free) == 2
+        ):
+            # Split KV pool: the coordinator kept the block need of each pool, so the
+            # sliding shortfall behind its sentinel count is known.
+            need = (max(free[0], pool_need[0]), max(free[1] + 1, pool_need[1]))
+        elif shortfall is None:
             need = tuple(blocks + 1 for blocks in free)
         else:
             # The main pool explains the refusal. The other pools need no more
