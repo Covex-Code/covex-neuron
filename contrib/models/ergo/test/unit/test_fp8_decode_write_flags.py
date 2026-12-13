@@ -549,3 +549,100 @@ def test_lane_scatter_write_traces_fullgraph(make, hoist, monkeypatch):
     run([a for a, _ in ref], k, slots)
     for (_, got), (_, want) in zip(layers, ref):
         assert torch.equal(got, want) and got.any()
+
+
+# -- Build 4: diagnostic skip of the KV write (timing experiments only) -----------------------
+
+SKIP = "VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE"
+ALLOW = "VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT"
+
+
+def test_diag_skip_is_off_by_default():
+    assert M._DIAG_SKIP_KV_WRITE is False
+    assert M._diag_skip_kv_write({}) is False
+    assert M._diag_skip_kv_write({SKIP: "0"}) is False
+    assert M._diag_skip_kv_write({ALLOW: "1"}) is False  # the permission alone changes nothing
+
+
+def test_diag_skip_refuses_without_the_second_variable():
+    for env in ({SKIP: "1"}, {SKIP: "1", ALLOW: "0"}, {SKIP: "1", ALLOW: ""}):
+        with pytest.raises(RuntimeError) as e:
+            M._diag_skip_kv_write(env)
+        assert SKIP in str(e.value) and ALLOW in str(e.value) and "Refusing to start" in str(e.value)
+
+
+def test_diag_skip_with_both_variables_warns_loudly(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger=M.logger.name):
+        assert M._diag_skip_kv_write({SKIP: "1", ALLOW: "1"}) is True
+    text = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert "WRONG OUTPUT" in text and "SKIPPED" in text and SKIP in text
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) >= 4
+
+
+def _import_model(env_extra):
+    """Import ergo_neuron.model in a fresh interpreter with the given switches (the server's start)."""
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in (SKIP, ALLOW)}
+    env.update(env_extra)
+    code = "import logging; logging.basicConfig(level=logging.WARNING); import ergo_neuron.model as m; print('SKIP=%s' % m._DIAG_SKIP_KV_WRITE)"
+    return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+
+
+def test_server_start_refuses_and_warns():
+    refused = _import_model({SKIP: "1"})
+    assert refused.returncode != 0 and "Refusing to start" in refused.stderr
+    allowed = _import_model({SKIP: "1", ALLOW: "1"})
+    assert allowed.returncode == 0, allowed.stderr[-2000:]
+    assert "SKIP=True" in allowed.stdout and "WRONG OUTPUT" in allowed.stdout + allowed.stderr
+    normal = _import_model({})
+    assert normal.returncode == 0 and "SKIP=False" in normal.stdout and "WRONG OUTPUT" not in normal.stdout + normal.stderr
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+def test_diag_skip_leaves_the_cache_of_a_global_layer_untouched(make, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    slots = torch.tensor([2 * BS + 7, 5 * BS + 4, 3 * BS + 1])
+    k = (torch.randn(1, 3, D) * 50).bfloat16()
+    for hoist in (False, True):
+        monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+        monkeypatch.setattr(M, "_DIAG_SKIP_KV_WRITE", False)
+        written, raw_w = make()
+        written.sliding_window = None
+        written._decode_write(k, k, _md(slots), slots, BS, 1, True)
+        assert raw_w.any()  # flag off: the write happens
+        monkeypatch.setattr(M, "_DIAG_SKIP_KV_WRITE", True)
+        glob, raw_g = make()
+        glob.sliding_window = None
+        glob._decode_write(k, k, _md(slots), slots, BS, 1, True)
+        assert not raw_g.any()  # global layer: no K and no V write
+        md = _md(slots)
+        glob._decode_write(k, k, md, slots, BS, 1, True)
+        assert M._WRITE_INDEX_KEY not in md  # and the indices are not even built
+        sliding, raw_s = make()
+        sliding.sliding_window = 128
+        sliding._decode_write(k, k, _md(slots), slots, BS, 1, True)
+        assert torch.equal(raw_s, raw_w)  # a sliding layer still writes
+        assert raw_s.any()
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+def test_diag_skip_traces_fullgraph(make, monkeypatch):
+    monkeypatch.setattr(M, "_DIAG_SKIP_KV_WRITE", True)
+    layers = [make() for _ in range(2)]
+    for a, _ in layers:
+        a.sliding_window = None
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = (torch.randn(1, 4, D) * 100).bfloat16()
+
+    def run(layers, k, s):
+        _group_step(layers, _md(s), k, k, s)
+        return k.sum()
+
+    torch._dynamo.reset()
+    torch.compile(run, fullgraph=True, backend="aot_eager")([a for a, _ in layers], k, slots)
+    for _, raw in layers:
+        assert not raw.any()

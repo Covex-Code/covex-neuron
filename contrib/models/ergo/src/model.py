@@ -89,6 +89,37 @@ _WRITE_INDEX_KEY = "_ergo_decode_write_index"  # per-step, per-KV-cache-group ca
 # write of a packed cache is one scatter of the new bytes into their lanes, with no gather of
 # the stored slot and no merge. Needs the one-pass switch on (decode rows of distinct requests).
 _FP8_DECODE_LANE_SCATTER = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER", "0") == "1"
+
+
+def _diag_skip_kv_write(environ=os.environ) -> bool:
+    """Timing experiments only: skip the K and V cache writes of every global layer in decode.
+
+    ``VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE=1`` leaves the cache without the new token, so every
+    output after the first decode step is wrong. It is refused unless
+    ``VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT=1`` is also set, and then it logs a loud warning.
+    Raises RuntimeError at import (the start of the server) when the second variable is missing.
+    """
+    if environ.get("VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE", "0") != "1":
+        return False
+    if environ.get("VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT", "0") != "1":
+        raise RuntimeError(
+            "VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE=1 makes every decode output wrong (the KV cache of the "
+            "global layers is never written). It is for timing experiments only. Refusing to start; set "
+            "VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT=1 as well if that is what you want."
+        )
+    banner = "!" * 78
+    for line in (
+        banner,
+        "VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE=1: the K and V cache writes of the global layers are SKIPPED.",
+        "WRONG OUTPUT: every token after the first decode step is garbage. Timing experiment only.",
+        "Do not use any result of this server for accuracy, quality or a benchmark claim.",
+        banner,
+    ):
+        logger.warning(line)
+    return True
+
+
+_DIAG_SKIP_KV_WRITE = _diag_skip_kv_write()
 # Largest-finite-value byte of float8_e4m3fn for the clamp limits trn2 (240) and OCP (448) use.
 _E4M3FN_LIMIT_BYTE = {240.0: 0x77, 448.0: 0x7E}
 _E4M3FN_NAN_MAG = 0x7F  # magnitude bits of the e4m3fn NaN (there is no inf)
@@ -688,6 +719,8 @@ class ErgoAttention(nn.Module):
 
     def _decode_write(self, k_rows, v_rows, md, slot_mapping, block_size: int, S: int, fp8_kv: bool):
         """The cache write of a decode step (one token per request when S == 1)."""
+        if _DIAG_SKIP_KV_WRITE and getattr(self, "sliding_window", None) is None:
+            return  # timing experiment: no K or V write on a global layer (output is wrong)
         write_index = None
         if _FP8_DECODE_HOIST_INDEX and fp8_kv:
             write_index = self._hoisted_write_index(md, slot_mapping, block_size)
