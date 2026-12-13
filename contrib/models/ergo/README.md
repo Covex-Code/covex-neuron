@@ -141,6 +141,18 @@ warm-up), and prints a table and JSON. `--cpu` is a dry run on CPU (eager timing
 `NEURON_RT_VISIBLE_CORES=0 python contrib/models/ergo/tools/fp8_write_bench.py --json out.json` runs it on one
 NeuronCore; that path has not been run yet, so there are no device numbers: **to be measured**.
 
+| Option | Meaning |
+|---|---|
+| `--preset default` / `served` | Shapes. `default` is block 32 for FP8 and BF16 (what the bench always ran). `served` is the per-rank served shape: one KV head per rank, block 32 for FP8 and 16 for BF16, 1,024 and 7,200 blocks per core, batch 1, 8, 32. The preset is printed in the output header and stored in the JSON (`meta.preset`, and `block_size` in every row). `--blocks` and `--batch` override the preset's lists |
+| `--cores N` | After the single-core measurement, starts N worker processes, worker i pinned to logical core i (`NEURON_RT_VISIBLE_CORES=i`, `NEURON_LOGICAL_NC_CONFIG=2`), all running the same variant at the same shape at the same time behind a start barrier, so the chip's HBM bandwidth is shared as in the full model. A second table gives every core's median and the max over cores beside the single-core median; the JSON rows get a `concurrent` block (`per_core_median_ms`, `max_median_ms`, `max_p90_ms`, `bytes_equal_all`). Default 1: one process, as before. The parent process never opens the device; a failing worker aborts the barrier and stops the run. With `--cpu` the workers are CPU processes, so the barrier and the aggregation run in the dry run too |
+| `--compare-to old.json` | Reads an earlier JSON of this bench and prints, per variant and shape, the change in the median, the change net of the no-op row and the change in the max over cores; a warning says when the two runs used a different preset, layer count, cache or device. Stored in the JSON as `compare_to` |
+| `--g2-delta-ms X` | The full-model G2 step-time difference (`--g2-variant` minus `--g2-baseline`, default `fp8_current` minus `bf16`). The bench prints its own difference for the same pair (the max over cores when `--cores` ran, else the single core) and the ratio bench/G2, with a note when it is off by more than 30%: the bench then misses something (overlap, contention, a different lowering) and is looked into before L0 is trusted to drop candidates. Stored in the JSON as `g2` |
+
+Example for the day record: `python contrib/models/ergo/tools/fp8_write_bench.py --preset served --cores 8 --compare-to
+yesterday.json --g2-delta-ms 1.8 --json today.json`. None of the device path (workers on real cores, the barrier on a
+chip) has been run; the CPU dry run and its tests cover the barrier, the aggregation, the JSON fields, the comparison
+and the ratio note.
+
 Lane scatter and block 0: every byte of every block above 0 equals the one-pass write (also for two rows of one slot,
 which the one-pass write does not support). The one-pass write leaves block 0 unchanged for padding and non-owned rows.
 The lane scatter writes zero bytes from those rows to lane 0 of slot 0 of block 0, so that lane reads zero afterwards.
