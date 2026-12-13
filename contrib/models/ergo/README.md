@@ -129,6 +129,7 @@ off by default, so the default graph is the one that was already served.
 | `VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS` | `1` | One gather and one scatter for the packed K write of a decode step, instead of two parity passes |
 | `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP` | `1` | Clamp the prescaled decode rows to the largest finite FP8 value before the cast |
 | `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW` | `0` | `1` does that clamp without the float32 round trip: in the row dtype (BF16 / FP16 / FP32), or on the bytes of an FP8 row. Other dtypes or limits keep the float32 path. The written bytes are the same for every input except the sign bit of a NaN (see below). Only acts with `..._DECODE_CLAMP=1` |
+| `VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX` | `0` | `1` builds the write indices of a decode step (blocks, heads, positions, live, odd, take) once per KV cache group and shares them across its FP8 global layers, instead of recomputing them in each layer. The first layer stores them in the group's metadata dict under `_ergo_decode_write_index`. Written bytes are unchanged. On CPU the write section is 44 graph ops per layer without it and 18 per layer with it (the first layer of a group still has 44) |
 
 NaN with `..._CLAMP_NARROW=1`: a NaN row value stays NaN, but torch's BF16 clamp on CPU flips the sign of some NaN
 patterns, so the cache byte can be `0xFF` where the float32 path writes `0x7F`. Both are the e4m3fn NaN, which every

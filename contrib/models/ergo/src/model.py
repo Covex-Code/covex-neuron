@@ -77,6 +77,12 @@ _FP8_DECODE_CLAMP = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP", "1") == 
 # result is byte-identical: clamp in the dtype the rows already have (BF16 / FP16 / FP32), or on
 # the bytes of an FP8 row. Rows or limits the helper does not know keep the float32 path.
 _FP8_DECODE_CLAMP_NARROW = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW", "0") == "1"
+# Off by default. The write indices of a decode step (blocks, heads, positions, live, odd, take)
+# depend only on the slot mapping, which the 16 global layers share. With this on, the first
+# FP8 layer of a KV cache group builds them and stores them in the group's metadata dict under
+# _WRITE_INDEX_KEY; the other layers reuse them. The written bytes do not change.
+_FP8_DECODE_HOIST_INDEX = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX", "0") == "1"
+_WRITE_INDEX_KEY = "_ergo_decode_write_index"  # per-step, per-KV-cache-group cache inside md
 # Largest-finite-value byte of float8_e4m3fn for the clamp limits trn2 (240) and OCP (448) use.
 _E4M3FN_LIMIT_BYTE = {240.0: 0x77, 448.0: 0x7E}
 _E4M3FN_NAN_MAG = 0x7F  # magnitude bits of the e4m3fn NaN (there is no inf)
@@ -225,6 +231,38 @@ def _write_packed_k_bytes_one_pass(k_bytes, k_rows, blocks, heads, positions):
     take = torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1)  # [n, 1, 2]
     pairs = k_rows.unsqueeze(-1).expand(-1, -1, 2)  # [n, D, 2]
     k_bytes.index_put_(index, torch.where(take, pairs, k_bytes[index]).contiguous())
+
+
+def _decode_write_index(slot_mapping, block_size, num_blocks, nkh, device):
+    """Everything the decode K/V write needs from the slot mapping, as ``_write_kv`` computes it per layer.
+
+    ``index`` is the (blocks, heads, positions) the V write and the two-pass K write use;
+    ``kidx`` and ``take`` are the one-pass K write's slot index and lane mask (see
+    ``_write_packed_k_bytes_one_pass``). All tensors are [nkh * n].
+    """
+    blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
+    heads = torch.arange(nkh, dtype=torch.long, device=device).repeat_interleave(slot_mapping.shape[0])
+    blocks, positions = blocks.repeat(nkh), pos.repeat(nkh)
+    zeros = torch.zeros_like(blocks)
+    live = blocks > 0
+    odd = positions % 2 == 1
+    return {
+        "blocks": blocks,
+        "heads": heads,
+        "positions": positions,
+        "index": (blocks, heads, positions),
+        "live": live,
+        "odd": odd,
+        "kidx": (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros)),
+        "take": torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1),  # [n, 1, 2]
+    }
+
+
+def _write_packed_k_bytes_one_pass_hoisted(k_bytes, k_rows, pre):
+    """``_write_packed_k_bytes_one_pass`` with the indices of ``_decode_write_index`` already built."""
+    index = pre["kidx"]
+    pairs = k_rows.unsqueeze(-1).expand(-1, -1, 2)  # [n, D, 2]
+    k_bytes.index_put_(index, torch.where(pre["take"], pairs, k_bytes[index]).contiguous())
 
 
 def _widen_block_table_for_packed_fp8(block_table, block_size, q_heads, s_active):
@@ -587,13 +625,48 @@ class ErgoAttention(nn.Module):
             return torch.ones_like(cos), torch.zeros_like(sin)
         return cos, sin
 
+    def _hoisted_write_index(self, md, slot_mapping, block_size: int):
+        """The write indices of this step, computed once per KV cache group and shared by its layers.
+
+        ``md`` is the metadata dict the runner hands to every layer of one KV cache group,
+        so a bundle stored in it under a private key (as the DCP mask is stored in
+        attn_metadata) is built by the first layer and reused by the other layers of the group.
+        The key holds what the indices depend on besides the slot mapping.
+        """
+        view = getattr(self, "_kv_view", None)
+        num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
+        nkh = self.num_kv_heads_per_rank
+        shared = md.get(_WRITE_INDEX_KEY)
+        if shared is None:
+            shared = md[_WRITE_INDEX_KEY] = {}
+        key = (num_blocks, block_size, nkh)
+        bundle = shared.get(key)
+        if bundle is None:
+            bundle = shared[key] = _decode_write_index(
+                slot_mapping, block_size, num_blocks, nkh, slot_mapping.device
+            )
+        return bundle
+
+    def _decode_write(self, k_rows, v_rows, md, slot_mapping, block_size: int, S: int, fp8_kv: bool):
+        """The cache write of a decode step (one token per request when S == 1)."""
+        write_index = None
+        if _FP8_DECODE_HOIST_INDEX and fp8_kv:
+            write_index = self._hoisted_write_index(md, slot_mapping, block_size)
+        self._write_kv(
+            k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1),
+            write_index=write_index,
+        )
+
     def _write_kv(
-        self, k, v, slot_mapping, block_size: int, prescaled: bool = False, one_row_per_slot: bool = False
+        self, k, v, slot_mapping, block_size: int, prescaled: bool = False, one_row_per_slot: bool = False,
+        write_index=None,
     ):
         """Write rows in head-major (head, token) order into the paged cache.
 
         one_row_per_slot: the caller guarantees one token per request (decode), so a
         packed K slot gets at most one live row and the one-pass K write is exact.
+        write_index: the indices of this step from ``_decode_write_index`` (hoisted); None
+        computes them here from slot_mapping.
         """
         nkh, D = self.num_kv_heads_per_rank, self.head_dim
         view = getattr(self, "_kv_view", None)  # (dtype, packed) of a carrier
@@ -611,28 +684,35 @@ class ErgoAttention(nn.Module):
             v_flat = v.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         else:
             k_flat, v_flat = k.reshape(-1, D), v.reshape(-1, D)
-        num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
-        blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
-        heads = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
-            slot_mapping.shape[0]
-        )
-        index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
+        if write_index is not None:
+            index = write_index["index"]
+        else:
+            num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
+            blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
+            heads = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
+                slot_mapping.shape[0]
+            )
+            index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
         if view is not None:
-            self._write_kv_carrier(k_flat, v_flat, index, one_row_per_slot)
+            self._write_kv_carrier(k_flat, v_flat, index, one_row_per_slot, write_index)
             return
         self.v_cache.index_put_(index, v_flat.to(self.v_cache.dtype))
         if self.fp8_packed:
             # A plain FP8 cache (FP8-only buffer, or VLLM_NEURON_FP8_KV_CARRIER=separate_fp8).
             # The one-pass write only gathers, selects and scatters, so it works on FP8
             # elements as on bytes.
-            if one_row_per_slot and _FP8_DECODE_ONE_PASS:
+            if one_row_per_slot and _FP8_DECODE_ONE_PASS and write_index is not None:
+                _write_packed_k_bytes_one_pass_hoisted(
+                    self.k_cache, k_flat.to(self.k_cache.dtype), write_index
+                )
+            elif one_row_per_slot and _FP8_DECODE_ONE_PASS:
                 _write_packed_k_bytes_one_pass(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
             else:
                 _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
         else:
             self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
 
-    def _write_kv_carrier(self, k_flat, v_flat, index, one_row_per_slot: bool = False):
+    def _write_kv_carrier(self, k_flat, v_flat, index, one_row_per_slot: bool = False, write_index=None):
         """Write into a carrier-bound FP8 cache (uint8 or BF16) at the carrier level.
 
         The cache is never reinterpreted as FP8 on the write path: only the new rows
@@ -648,6 +728,11 @@ class ErgoAttention(nn.Module):
             self._v_store.index_put_(index, v_flat.to(dtype).view(torch.uint8))
             if packed:
                 one_pass = one_row_per_slot and _FP8_DECODE_ONE_PASS
+                if one_pass and write_index is not None:
+                    _write_packed_k_bytes_one_pass_hoisted(
+                        self._k_store, k_flat.to(dtype).view(torch.uint8), write_index
+                    )
+                    return
                 write = _write_packed_k_bytes_one_pass if one_pass else _write_packed_k_bytes
                 write(self._k_store, k_flat.to(dtype).view(torch.uint8), *index)
             else:
@@ -895,9 +980,7 @@ class ErgoAttention(nn.Module):
         v_rows = V_new.reshape(B * S, self.head_dim)
         # One token per request (S == 1): each live row writes its request's own last
         # block, which no other request shares, so packed K slots never collide.
-        self._write_kv(
-            k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1)
-        )
+        self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
         if self.world_size > 1:
             self.tp_group.all_reduce(out)
         return out

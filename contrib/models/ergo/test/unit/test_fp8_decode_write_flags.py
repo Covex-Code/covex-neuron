@@ -233,3 +233,167 @@ def test_flags_off_graph_is_the_old_write(monkeypatch):
     new = make_fx(lambda k, s: ErgoAttention._write_kv(a, k, k, s, BS, True, one_row_per_slot=True))(k, slots)
     old = make_fx(lambda k, s: _ref_write_kv_old(b, k, k, s, BS))(k, slots)
     assert _targets(new) == _targets(old)
+    # the decode entry point the layers call, with its md dict, is the same graph
+    c, _ = _u8()
+    entry = make_fx(lambda k, s: c._decode_write(k, k, {"slot_mapping": s}, s, BS, 1, True))(k, slots)
+    assert _targets(entry) == _targets(old)
+
+
+# -- Build 2: the write indices once per step --------------------------------------------------
+
+
+def _random_slots(n, seed):
+    """Slot mappings of one decode step: distinct live blocks, odd and even positions, plus
+    block-0 rows (slots < BS), padding (-1) and out-of-range slots."""
+    g = torch.Generator().manual_seed(seed)
+    blocks = torch.randperm(NB - 1, generator=g)[:n] + 1
+    slots = blocks * BS + torch.randint(0, BS, (n,), generator=g)
+    extra = torch.tensor([-1, 0, 5, NB * BS + 3, 31][: 1 + seed % 5])  # block 0 and padding rows
+    slots = torch.cat([slots, extra])
+    return slots[torch.randperm(slots.shape[0], generator=g)]
+
+
+def _per_layer_indices(slots, nkh=H):
+    """What ``_write_kv`` and the one-pass K write compute on their own, spelled out."""
+    blocks, pos = M.paged_slot_indices(slots, BS, NB)
+    heads = torch.arange(nkh, dtype=torch.long).repeat_interleave(slots.shape[0])
+    blocks, pos = blocks.repeat(nkh), pos.repeat(nkh)
+    zeros = torch.zeros_like(blocks)
+    live = blocks > 0
+    odd = pos % 2 == 1
+    kidx = (torch.where(live, blocks, zeros), heads, torch.where(live, pos // 2, zeros))
+    take = torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1)
+    return blocks, heads, pos, live, odd, kidx, take
+
+
+@pytest.mark.parametrize("nkh", [1, 2])
+@pytest.mark.parametrize("seed", range(30))
+def test_hoisted_indices_equal_the_per_layer_ones(seed, nkh):
+    slots = _random_slots(1 + seed % 9, seed)
+    b = M._decode_write_index(slots, BS, NB, nkh, slots.device)
+    blocks, heads, pos, live, odd, kidx, take = _per_layer_indices(slots, nkh)
+    assert torch.equal(b["blocks"], blocks) and torch.equal(b["heads"], heads)
+    assert torch.equal(b["positions"], pos) and torch.equal(b["live"], live) and torch.equal(b["odd"], odd)
+    assert torch.equal(b["take"], take)
+    for got, want in zip(b["index"], (blocks, heads, pos)):
+        assert torch.equal(got, want)
+    for got, want in zip(b["kidx"], kidx):
+        assert torch.equal(got, want)
+    assert live.any() and (~live).any()
+
+
+def test_hoisted_indices_cover_block_zero_and_both_parities():
+    slots = torch.tensor([BS + 4, 2 * BS + 5, 0, -1, 5, NB * BS + 1])
+    b = M._decode_write_index(slots, BS, NB, 1, slots.device)
+    assert b["live"].tolist() == [True, True, False, False, False, False]
+    assert b["odd"].tolist() == [False, True, False, False, True, False]
+    assert b["take"][:, 0].tolist() == [[True, False], [False, True], [False, False], [False, False],
+                                        [False, False], [False, False]]
+    assert b["kidx"][0].tolist() == [1, 2, 0, 0, 0, 0] and b["kidx"][2].tolist() == [2, 2, 0, 0, 0, 0]
+
+
+def _group_step(layers, md, k, v, slots):
+    """What forward_decode does after the kernel, for every layer of a group sharing ``md``."""
+    for a in layers:
+        a._decode_write(k, v, md, slots, BS, 1, True)
+
+
+def _md(slots):
+    return {"slot_mapping": slots, "block_size": BS}
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+def test_hoisted_write_equals_the_per_layer_write(make, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    runs = []
+    for hoist in (False, True):
+        monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+        layers = [make() for _ in range(4)]
+        g = torch.Generator().manual_seed(21)
+        for step in range(40):
+            slots = _random_slots(1 + step % 7, step)
+            k = (torch.randn(1, slots.shape[0], D, generator=g) * 120).bfloat16()
+            v = (torch.randn(1, slots.shape[0], D, generator=g) * 120).bfloat16()
+            _group_step([a for a, _ in layers], _md(slots), k, v, slots)
+        runs.append([raw.clone() for _, raw in layers])
+    for off, on in zip(*runs):
+        assert torch.equal(off, on)
+        assert off.any()
+
+
+def test_hoisted_index_is_built_once_per_group(monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", True)
+    calls = []
+    orig = M._decode_write_index
+    monkeypatch.setattr(M, "_decode_write_index", lambda *a: calls.append(a) or orig(*a))
+    layers = [_u8()[0] for _ in range(16)]
+    slots = torch.tensor([2 * BS + 3, 5 * BS + 4, -1])
+    k = torch.randn(1, 3, D).bfloat16()
+    md = _md(slots)
+    _group_step(layers, md, k, k, slots)
+    assert len(calls) == 1
+    # another KV cache group has its own metadata dict, so its own indices
+    slots2 = torch.tensor([3 * BS + 1, -1, -1])
+    _group_step(layers[:2], _md(slots2), k, k, slots2)
+    assert len(calls) == 2
+    assert M._WRITE_INDEX_KEY in md
+
+
+def test_hoisting_is_off_by_default_and_for_non_fp8_layers(monkeypatch):
+    assert M._FP8_DECODE_HOIST_INDEX is False
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", True)
+    a, _ = _u8()
+    md = {}
+    k = torch.randn(1, 2, D).bfloat16()
+    a._decode_write(k, k, md, torch.tensor([2 * BS + 1, 2 * BS + 2]), BS, 1, False)  # a BF16 layer's write
+    assert M._WRITE_INDEX_KEY not in md
+
+
+def test_write_op_counts_per_layer_with_and_without_hoisting(monkeypatch):
+    """16 global layers of one group: graph size of the write section, per layer and in total."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = torch.randn(1, 4, D).bfloat16()
+    counts = {}
+    for hoist in (False, True):
+        monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", hoist)
+        for n_layers in (1, 2, 16):
+            layers = [_u8()[0] for _ in range(n_layers)]
+            gm = make_fx(lambda k, s: _group_step(layers, _md(s), k, k, s))(k, slots)
+            counts[hoist, n_layers] = sum(1 for n in gm.graph.nodes if n.op == "call_function")
+    off_per_layer = counts[False, 2] - counts[False, 1]
+    on_per_layer = counts[True, 2] - counts[True, 1]
+    print(f"write ops per global layer (make_fx call_function nodes): hoisting off {off_per_layer}, "
+          f"on {on_per_layer} (first layer of a group {counts[True, 1]}); "
+          f"16 layers: off {counts[False, 16]}, on {counts[True, 16]}")
+    assert counts[False, 16] == 16 * off_per_layer
+    assert counts[True, 16] == counts[True, 1] + 15 * on_per_layer
+    assert on_per_layer < off_per_layer
+    assert counts[True, 16] < counts[False, 16]
+
+
+@pytest.mark.parametrize("make", [_u8, _fp8_own], ids=["u8_carrier", "plain_fp8"])
+def test_hoisted_write_traces_fullgraph(make, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    calls = []
+    orig = M._decode_write_index
+    monkeypatch.setattr(M, "_decode_write_index", lambda *a: calls.append(a) or orig(*a))
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", True)
+    layers = [make() for _ in range(3)]
+    ref = [make() for _ in range(3)]
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = (torch.randn(1, 4, D) * 100).bfloat16()
+
+    def run(layers, k, s):
+        _group_step(layers, _md(s), k, k, s)
+        return k.sum()
+
+    torch._dynamo.reset()
+    torch.compile(run, fullgraph=True, backend="aot_eager")([a for a, _ in layers], k, slots)
+    assert len(calls) == 1  # traced once for the three layers
+    monkeypatch.setattr(M, "_FP8_DECODE_HOIST_INDEX", False)
+    run([a for a, _ in ref], k, slots)
+    for (_, got), (_, want) in zip(layers, ref):
+        assert torch.equal(got, want) and got.any()
