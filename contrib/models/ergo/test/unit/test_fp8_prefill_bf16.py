@@ -277,3 +277,74 @@ def test_one_pass_decode_write_traces_fullgraph():
     torch.compile(write, fullgraph=True, backend="aot_eager")(one, k, slots, True)
     write(two, k, slots, False)
     assert torch.equal(raw1, raw2)
+
+
+# -- a plain FP8 cache on its own buffer (VLLM_NEURON_FP8_KV_CARRIER=separate_fp8) -------------
+
+
+def _fp8_own():
+    """The separate_fp8 binding: own uint8 bytes viewed as FP8 outside the graph, no carrier."""
+    raw = torch.zeros(NB * 2 * BS * D, dtype=torch.uint8)
+    t = raw.view(FP8).view(2, NB, H, BS, D)
+    a = ErgoAttention.__new__(ErgoAttention)
+    nn.Module.__init__(a)
+    a.num_kv_heads_per_rank, a.head_dim = H, D
+    a._kv_view = None
+    a.k_cache, a.v_cache = t[0].view(NB, H, BS // 2, D, 2), t[1]
+    a.k_scale = torch.ones(1, 1, dtype=torch.bfloat16)
+    a.v_scale = torch.ones(1, 1, dtype=torch.bfloat16)
+    a.fp8_packed = True
+    return a, raw
+
+
+@pytest.mark.parametrize("one_pass", [True, False])
+def test_plain_fp8_cache_holds_the_bytes_of_the_uint8_carrier(one_pass, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_ONE_PASS", one_pass)
+    car, raw_c = _u8()
+    own, raw_o = _fp8_own()
+    assert own.k_cache.dtype == FP8 and own.v_cache.dtype == FP8
+    g = torch.Generator().manual_seed(11)
+    pre = torch.cat([torch.arange(5) + b * BS for b in (2, 5, 9)] + [torch.arange(3, 8) + 7 * BS])  # odd chunk start
+    k = torch.randn(1, pre.shape[0], D, generator=g).bfloat16() * 3
+    v = torch.randn(1, pre.shape[0], D, generator=g).bfloat16() * 3
+    for a in (car, own):
+        ErgoAttention._write_kv(a, k, v, pre, BS)
+    assert torch.equal(raw_o, raw_c), "prefill rows"
+    for step in range(5, 14):
+        slots = torch.tensor([2 * BS + step, -1, 5 * BS + step, 9 * BS + step, 0])
+        k = torch.randn(1, 5, D, generator=g).bfloat16() * 3
+        v = torch.randn(1, 5, D, generator=g).bfloat16() * 3
+        ErgoAttention._write_kv(car, k, v, slots, BS, False, one_row_per_slot=False)
+        ErgoAttention._write_kv(own, k, v, slots, BS, False, one_row_per_slot=True)
+        assert torch.equal(raw_o, raw_c), f"decode step {step}"
+    assert raw_o.any()
+
+
+def test_plain_fp8_decode_write_traces_fullgraph():
+    own, raw_o = _fp8_own()
+    car, raw_c = _u8()
+    slots = torch.tensor([2 * BS + 7, -1, 5 * BS + 4, 0])
+    k = torch.randn(1, 4, D).bfloat16()
+
+    def write(a, k, slots):
+        ErgoAttention._write_kv(a, k, k, slots, BS, False, one_row_per_slot=True)
+        return k.sum()
+
+    torch._dynamo.reset()
+    torch.compile(write, fullgraph=True, backend="aot_eager")(own, k, slots)
+    ErgoAttention._write_kv(car, k, k, slots, BS, False, one_row_per_slot=False)
+    assert torch.equal(raw_o, raw_c)
+
+
+def test_prefill_bf16_copy_of_a_plain_fp8_cache():
+    own, _ = _fp8_own()
+    g = torch.Generator().manual_seed(12)
+    slots = torch.arange(40) + 3 * BS + 1
+    k = torch.randn(1, 40, D, generator=g).bfloat16() * 2
+    ErgoAttention._write_kv(own, k, k, slots, BS)
+    own.k_scale_float = own.v_scale_float = 1.0
+    own.dtype = torch.bfloat16
+    kb, vb = own._prefill_bf16_cache(own.k_cache, own.v_cache)
+    want = k[0].float().clamp(-448, 448).to(FP8).to(torch.bfloat16)
+    assert torch.equal(kb[3, 0, 1:BS], want[: BS - 1]) and torch.equal(kb[4, 0, : 40 - (BS - 1)], want[BS - 1 :])
+    assert torch.equal(vb[3, 0, 1:BS], want[: BS - 1])

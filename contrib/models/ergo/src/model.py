@@ -166,6 +166,9 @@ def _write_packed_k_bytes(k_bytes, k_rows, blocks, heads, positions):
 def _write_packed_k_bytes_one_pass(k_bytes, k_rows, blocks, heads, positions):
     """``_write_packed_k_bytes`` with one gather and one scatter, for rows with distinct slots.
 
+    ``k_bytes`` is the packed K cache [blocks, heads, block // 2, D, 2] as uint8 (a uint8
+    carrier) or as FP8 (a plain FP8 cache); ``k_rows`` [n, D] has the same dtype.
+
     The result is byte-identical to the two-pass write when no two live rows
     (block > 0) share a slot (block, head, position // 2). A decode step writes one
     token per request into that request's own block, so this holds there; a prefill
@@ -570,7 +573,13 @@ class ErgoAttention(nn.Module):
             return
         self.v_cache.index_put_(index, v_flat.to(self.v_cache.dtype))
         if self.fp8_packed:
-            _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
+            # A plain FP8 cache (FP8-only buffer, or VLLM_NEURON_FP8_KV_CARRIER=separate_fp8).
+            # The one-pass write only gathers, selects and scatters, so it works on FP8
+            # elements as on bytes.
+            if one_row_per_slot and _FP8_DECODE_ONE_PASS:
+                _write_packed_k_bytes_one_pass(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
+            else:
+                _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
         else:
             self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
 
