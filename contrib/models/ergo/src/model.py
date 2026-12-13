@@ -68,6 +68,11 @@ _FP8_PREFILL_BF16 = os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "1") == 
 # Decode writes one token per request, so no two live rows share a packed K slot and
 # the two-parity write can be one gather and one scatter (byte-identical cache).
 _FP8_DECODE_ONE_PASS = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS", "1") == "1"
+# The decode kernel hands back the new K/V rows already scaled. Clamp them to the
+# largest finite FP8 value of the target before the cast, as the prefill write does:
+# on trn2 (max finite 240) an unclamped |x| > 240 casts to a byte that the kernels
+# read as inf/NaN, and that byte stays in the cache for every later read of the slot.
+_FP8_DECODE_CLAMP = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP", "1") == "1"
 
 
 def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
@@ -560,6 +565,11 @@ class ErgoAttention(nn.Module):
         if cache_dtype in _FP8_DTYPES and not prescaled:
             k_flat = (k.reshape(-1, D) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
             v_flat = (v.reshape(-1, D) * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+        elif cache_dtype in _FP8_DTYPES and _FP8_DECODE_CLAMP:
+            # Prescaled rows (decode): no scale, but the same saturation. Through float32
+            # so rows that come back as FP8 already are clamped by value, not by byte.
+            k_flat = k.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+            v_flat = v.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         else:
             k_flat, v_flat = k.reshape(-1, D), v.reshape(-1, D)
         num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]

@@ -348,3 +348,31 @@ def test_prefill_bf16_copy_of_a_plain_fp8_cache():
     want = k[0].float().clamp(-448, 448).to(FP8).to(torch.bfloat16)
     assert torch.equal(kb[3, 0, 1:BS], want[: BS - 1]) and torch.equal(kb[4, 0, : 40 - (BS - 1)], want[BS - 1 :])
     assert torch.equal(vb[3, 0, 1:BS], want[: BS - 1])
+
+
+# -- decode rows are clamped to the largest finite FP8 value before the cast ----------------------
+
+
+@pytest.mark.parametrize("bind", ["u8", "own"])
+@pytest.mark.parametrize("row_dtype", [torch.bfloat16, FP8])
+def test_prescaled_decode_rows_saturate(bind, row_dtype, monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", True)
+    a, raw = _u8() if bind == "u8" else _fp8_own()
+    big = torch.tensor([300.0, -1000.0, 400.0, 12.5] * (D // 4))
+    rows = big.to(row_dtype).view(1, 1, D) if row_dtype is not FP8 else big.to(FP8).view(1, 1, D)
+    slots = torch.tensor([2 * BS + 3])
+    ErgoAttention._write_kv(a, rows, rows, slots, BS, True, one_row_per_slot=True)
+    lim = M.FP8_CLAMP_MAX
+    want = rows.reshape(-1, D).float().clamp(-lim, lim).to(FP8).view(torch.uint8)
+    t = raw.view(2, NB, H, BS, D)
+    assert torch.equal(t[1, 2, 0, 3], want[0])  # V row
+    k = t[0, 2, 0].view(BS // 2, D, 2)[1, :, 1]  # packed K: position 3 -> pair 1, lane 1
+    assert torch.equal(k, want[0])
+
+
+def test_prescaled_decode_clamp_off_keeps_the_old_cast(monkeypatch):
+    monkeypatch.setattr(M, "_FP8_DECODE_CLAMP", False)
+    a, raw = _fp8_own()
+    rows = torch.full((1, 1, D), 300.0, dtype=torch.bfloat16)
+    ErgoAttention._write_kv(a, rows, rows, torch.tensor([2 * BS + 3]), BS, True, one_row_per_slot=True)
+    assert raw.view(2, NB, H, BS, D)[1, 2, 0, 3].eq(rows.to(FP8).view(torch.uint8)[0, 0]).all()
