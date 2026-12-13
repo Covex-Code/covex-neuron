@@ -387,3 +387,26 @@ def test_m_follows_measured_step_times_with_speculation(
     assert run.dev.verify_steps > 0
     assert s._step_time_ema["prefill"] == pytest.approx(prefill_s)
     assert s._step_time_ema["decode"] == pytest.approx(decode_s)
+
+
+@pytest.mark.parametrize(
+    "tokens, drafts, want",
+    [
+        ({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]}, "decode"),  # verify rows
+        ({"a": 2, "b": 3}, {"a": [1]}, "prefill"),  # a chunk row stays a prefill
+        ({"a": 2, "b": 2}, {"a": [1]}, "prefill"),  # drafts are taken off once, not twice
+        ({"a": 1, "b": 1}, None, "decode"),
+        ({"a": 5}, {}, "prefill"),
+    ],
+)
+def test_step_kind_takes_each_draft_off_the_count_once(model_dir, tokens, drafts, want):  # noqa: F811
+    from types import SimpleNamespace
+
+    s = make_scheduler(model_dir, interleave=1, target_ms=300, spec_tokens=K)
+    out = SimpleNamespace(
+        num_scheduled_tokens=tokens,
+        total_num_scheduled_tokens=sum(tokens.values()),
+        scheduled_spec_decode_tokens=drafts,
+    )
+    s._note_step_scheduled(out)
+    assert s._pending_step_kinds[id(out)][0] == want
