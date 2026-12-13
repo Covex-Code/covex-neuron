@@ -2,10 +2,9 @@ name: covex-benchmark-gate
 
 # Blocks PRs into main that change runtime behavior without benchmark evidence,
 # and blocks promotion of partial, error-bearing, or precision-noncompliant
-# Ergo AgentX curves into README.md / docs/assets/ergo-*.
+# Ergo AgentX curves into README.md / docs/assets/ergo-* (including split
+# chart-only or README-only PRs).
 # See CONTRIBUTING-COVEX.md section 2 and benchmarks/README.md.
-# Label a PR `no-perf-change` to skip for pure docs/CI/test changes that do not
-# promote new Ergo benchmark results to the README headline curve.
 on:
   pull_request:
     branches: [main]
@@ -23,7 +22,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check benchmark evidence
+      - name: Run AgentX scorer and benchmark-gate unit tests
+        run: |
+          python3 -I test/unit/benchmarks/test_agentx_score_and_gate.py -v
+
+      - name: Check PR benchmark evidence and Ergo headline promotion gate
         env:
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           HEAD_REF: ${{ github.head_ref }}
@@ -32,239 +35,8 @@ jobs:
         run: |
           git diff --name-only "$BASE_SHA"...HEAD > /tmp/changed_files.txt
           printf '%s' "$BODY" > /tmp/body.md
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import sys
-          from pathlib import Path
-
-          labels = {
-              x.strip()
-              for x in os.environ.get("LABELS", "").split(",")
-              if x.strip()
-          }
-          head_ref = os.environ.get("HEAD_REF", "")
-          changed = [
-              ln.strip()
-              for ln in Path("/tmp/changed_files.txt").read_text().splitlines()
-              if ln.strip()
-          ]
-          body = Path("/tmp/body.md").read_text()
-
-          if head_ref == "upstream-main":
-              print("Exempt (upstream sync).")
-              sys.exit(0)
-
-          touches_results = any(f.startswith("benchmarks/results/") for f in changed)
-          touches_ergo_results = any(
-              f.startswith("benchmarks/results/") and "ergo" in f.lower()
-              for f in changed
-          )
-          touches_ergo_code = any(
-              f.startswith("contrib/models/ergo/") for f in changed
-          )
-          touches_ergo_headline_surface = any(
-              f == "README.md" or f.startswith("docs/assets/ergo-")
-              for f in changed
-          )
-          promotes_ergo_headline = touches_ergo_headline_surface and (
-              touches_ergo_results or touches_ergo_code
-          )
-
-          if "no-perf-change" in labels and not promotes_ergo_headline:
-              print("Exempt (no-perf-change label without Ergo headline curve promotion).")
-              sys.exit(0)
-
-          if not touches_results:
-              print(
-                  "::error::Add the raw before/after results under benchmarks/results/ "
-                  "(see benchmarks/README.md)."
-              )
-              sys.exit(1)
-
-          m = re.search(r"^## Benchmark\s*$(.*?)(?=^## |\Z)", body, re.S | re.M)
-          if not m:
-              print(
-                  "::error::The PR description is missing the '## Benchmark' section "
-                  "from the template."
-              )
-              sys.exit(1)
-
-          bench_section = m.group(1)
-          header_first_cells = {"metric", "c", "concurrency", "sessions", "point"}
-          unmeasured_prefixes = ("not run", "n/a", "na", "-", "—", "–")
-
-          def is_unmeasured(val: str) -> bool:
-              v = val.strip().lower()
-              return not v or any(
-                  v == p or v.startswith(p + " ") or v.startswith(p + "(")
-                  for p in unmeasured_prefixes
-              )
-
-          generic_rows = []
-          ergo_measured_rows = {}
-          for line in bench_section.splitlines():
-              s = line.strip()
-              if not s.startswith("|"):
-                  continue
-              cells = [c.strip() for c in s.strip("|").split("|")]
-              if len(cells) < 5:
-                  continue
-              if set("".join(cells)) <= set("-: "):
-                  continue
-              c0_low = cells[0].lower()
-              if c0_low in header_first_cells:
-                  continue
-
-              if len(cells) >= 8 and re.fullmatch(r"c?(1|4|8|16|24|32)", c0_low):
-                  conc_key = "c" + c0_low.lstrip("c")
-                  if is_unmeasured(cells[1]) and all(is_unmeasured(x) for x in cells[2:8]):
-                      continue
-                  missing_cols = [
-                      idx + 1
-                      for idx, col_val in enumerate(cells[:8])
-                      if is_unmeasured(col_val)
-                  ]
-                  if missing_cols:
-                      print(
-                          f"::error::Ergo AgentX row '{cells[0]}' is missing required "
-                          f"column(s) {missing_cols} (must report P90 decode tok/s/user, "
-                          "total tok/s/chip, output tok/s/chip, P90 TTFT, P90 E2E, "
-                          "window/profiled count, and profiling/warmup errors on the same row)."
-                      )
-                      sys.exit(1)
-                  ergo_measured_rows[conc_key] = cells[:8]
-              else:
-                  if all(cells[:4]) and not is_unmeasured(cells[3]):
-                      generic_rows.append(cells)
-
-          total_filled = len(generic_rows) + len(ergo_measured_rows)
-          if total_filled == 0:
-              print(
-                  "::error::Fill in at least one measured row in the '## Benchmark' "
-                  "table (headers and 'not run' rows do not count)."
-              )
-              sys.exit(1)
-
-          print(
-              f"Benchmark section has {len(generic_rows)} generic row(s) and "
-              f"{len(ergo_measured_rows)} Ergo AgentX row(s)."
-          )
-
-          if promotes_ergo_headline:
-              required_concs = ("c1", "c4", "c8", "c16", "c24", "c32")
-              missing_table = [c.upper() for c in required_concs if c not in ergo_measured_rows]
-              if missing_table:
-                  print(
-                      "::error::Promoting an Ergo curve to README.md or docs/assets/ergo-* "
-                      f"requires all 6 C1-C32 rows filled in '### Ergo AgentX (C1–C32)'; "
-                      f"missing: {', '.join(missing_table)}."
-                  )
-                  sys.exit(1)
-
-              promo_m = re.search(
-                  r"^### Ergo Headline / SemiAnalysis Promotion Gate\s*$(.*?)(?=^### |^## |\Z)",
-                  bench_section,
-                  re.S | re.M,
-              )
-              if not promo_m:
-                  print(
-                      "::error::Promoting an Ergo curve to README.md or docs/assets/ergo-* "
-                      "requires the '### Ergo Headline / SemiAnalysis Promotion Gate' "
-                      "checklist in the PR body."
-                  )
-                  sys.exit(1)
-              checked = re.findall(r"^\s*-\s*\[[xX]\]\s+.+$", promo_m.group(1), re.M)
-              unchecked = re.findall(r"^\s*-\s*\[\s\]\s+.+$", promo_m.group(1), re.M)
-              if len(checked) < 6 or unchecked:
-                  print(
-                      "::error::All 6 checkboxes in '### Ergo Headline / SemiAnalysis "
-                      f"Promotion Gate' must be checked before updating README.md or "
-                      f"docs/assets/ergo-* (found {len(checked)} checked, "
-                      f"{len(unchecked)} unchecked)."
-                  )
-                  sys.exit(1)
-
-              ergo_jsons = [
-                  Path(f)
-                  for f in changed
-                  if f.startswith("benchmarks/results/")
-                  and f.endswith(".json")
-                  and "ergo" in f.lower()
-                  and Path(f).exists()
-              ]
-              if not ergo_jsons:
-                  print(
-                      "::error::Promoting an Ergo headline curve requires a machine-readable "
-                      "benchmarks/results/*ergo*.json summary in the PR."
-                  )
-                  sys.exit(1)
-
-              qualifying_json = None
-              last_errors = []
-              for jf in ergo_jsons:
-                  errs = []
-                  data = json.loads(jf.read_text())
-                  raw_points = data.get("points") or {}
-                  points = {str(k).lower(): v for k, v in raw_points.items()}
-                  raw_records = data.get("sanitized_records") or {}
-                  records = {str(k).lower(): v for k, v in raw_records.items()}
-                  for c in required_concs:
-                      if c not in points:
-                          errs.append(f"{jf}: missing point '{c}'")
-                          continue
-                      pt = points[c]
-                      def is_num(x):
-                          return not isinstance(x, bool) and isinstance(x, (int, float))
-
-                      def is_int(x):
-                          return not isinstance(x, bool) and isinstance(x, int)
-
-                      dur = pt.get("duration_s")
-                      if not is_num(dur) or dur < 3500:
-                          errs.append(f"{jf} [{c}]: duration_s={dur!r} (< 3500s 1h requirement)")
-                      prof_err = pt.get("profiling_requests_error")
-                      if not is_int(prof_err) or prof_err != 0:
-                          errs.append(
-                              f"{jf} [{c}]: profiling_requests_error={prof_err!r} (must be integer 0)"
-                          )
-                      prof_ok = pt.get("profiling_requests_ok", pt.get("profiled"))
-                      if not is_int(prof_ok) or prof_ok <= 0:
-                          errs.append(f"{jf} [{c}]: profiling_requests_ok={prof_ok!r} (must be > 0)")
-                      for req_metric in (
-                          "p90_interactivity_tok_s_per_user",
-                          "total_tok_s_per_chip",
-                          "output_tok_s_per_chip",
-                          "ttft_p90_s",
-                          "e2e_p90_s",
-                      ):
-                          val = pt.get(req_metric)
-                          if not is_num(val) or val <= 0:
-                              errs.append(f"{jf} [{c}]: {req_metric}={val!r} (must be > 0)")
-                      rec_rel = records.get(c)
-                      if not rec_rel:
-                          errs.append(f"{jf} [{c}]: missing sanitized_records['{c}'] path")
-                      else:
-                          rec_path = (
-                              Path(rec_rel)
-                              if Path(rec_rel).exists()
-                              else (Path("benchmarks/results") / rec_rel)
-                          )
-                          if not rec_path.exists():
-                              errs.append(f"{jf} [{c}]: sanitized export not found at {rec_path}")
-                  if not errs:
-                      qualifying_json = jf
-                      break
-                  last_errors.extend(errs)
-
-              if qualifying_json is None:
-                  for e in last_errors:
-                      print(f"::error::{e}")
-                  sys.exit(1)
-
-              print(
-                  f"Ergo headline promotion gate passed ({qualifying_json}: "
-                  "all 6 C1-C32 1h points verified with 0 profiling errors)."
-              )
-          PY
+          python3 -I benchmarks/agentx/validate_pr_gate.py \
+            --repo-root . \
+            --changed-files /tmp/changed_files.txt \
+            --body-file /tmp/body.md \
+            --base-sha "$BASE_SHA"

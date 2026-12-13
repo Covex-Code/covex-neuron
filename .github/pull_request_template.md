@@ -8,7 +8,7 @@
 
 ## Benchmark
 
-<!-- Required unless the PR has the `no-perf-change` label. Follow benchmarks/README.md. -->
+<!-- Required unless the PR has the `no-perf-change` label (note: `no-perf-change` does NOT exempt edits to the README Ergo benchmark block or docs/assets/ergo-*). Follow benchmarks/README.md. -->
 
 - Instance / SDK / chips:
 - Baseline SHA -> This PR SHA (same instance, same settings):
@@ -37,14 +37,14 @@
 
 ### Ergo Headline / SemiAnalysis Promotion Gate
 
-<!-- Required ONLY when updating the README.md Ergo curve/table or docs/assets/ergo-*. Leave unchecked for internal feature PRs. -->
+<!-- Required whenever updating the README.md Ergo benchmark block or docs/assets/ergo-* (including chart/docs-only PRs). Replace each `Evidence:` placeholder with a link, repo path, or commit SHA. Leave unchecked for internal feature PRs. -->
 
-- [ ] All 6 points (`C1, C4, C8, C16, C24, C32`) have full ~1h profiles (`>= 3500s`), `0` profiling errors (`profiling_requests_error == 0`), and sanitized `profile_export.jsonl` committed per point
-- [ ] Native BF16 `Amazon-FMR/Ergo-dspark` served at `32,768` window (effective draft window, draft KV dtype, and measured vs. named golden acceptance recorded)
-- [ ] Native per-32-block `MXFP4` routed experts with `0` newly flushed/zeroed blocks
-- [ ] `FP32` accumulation for local prefill expert sums and cross-chip TP/EP reductions (source or compiled NEFF evidence linked)
-- [ ] Allowed KV cache dtypes (`BF16` sliding-window layers; `BF16` or `FP8` global layers)
-- [ ] Reproducible public commit SHA, checkpoint revisions, exact server/client commands, accuracy result, and `unofficial` label until published by SemiAnalysis
+- [ ] All 6 points (`C1, C4, C8, C16, C24, C32`) have full ~1h profiles (`>= 3500s`), `0` profiling errors (`profiling_requests_error == 0`), and distinct finalized `profile_export.jsonl` files committed per point — Evidence:
+- [ ] Native BF16 `Amazon-FMR/Ergo-dspark` served at `32,768` window (effective draft window, draft KV dtype, and measured vs. named golden acceptance recorded) — Evidence:
+- [ ] Native per-32-block `MXFP4` routed experts with `0` newly flushed/zeroed blocks — Evidence:
+- [ ] `FP32` accumulation for local prefill expert sums and cross-chip TP/EP reductions (source or compiled NEFF evidence linked) — Evidence:
+- [ ] Allowed KV cache dtypes (`BF16` sliding-window layers; `BF16` or `FP8` global layers) — Evidence:
+- [ ] Reproducible public commit SHA, checkpoint revisions, exact server/client commands, accuracy result, and `unofficial` label until published by SemiAnalysis — Evidence:
 
 ## Accuracy
 

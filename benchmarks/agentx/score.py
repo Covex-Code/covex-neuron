@@ -9,8 +9,10 @@ and it gave the same numbers as the scores we published for the same artifacts.
 
 - Records come from `profile_export.jsonl`. A record is dropped if its `metadata.benchmark_phase` is set and is not
   "profiling" (warmup), or if it carries an `error`; the rest are the profiled records. Request and error counts are
-  reported both overall (`warmup_dropped`, `error_dropped`, `errors`) and split by phase (`profiling_requests_ok`,
-  `profiling_requests_error`, `warmup_requests_ok`, `warmup_requests_error`, `profiling_errors`, `warmup_errors`).
+  reported both overall (`warmup_dropped`, `error_dropped`, `errors`), split by phase (`profiling_requests_ok`,
+  `profiling_requests_error`, `warmup_requests_ok`, `warmup_requests_error`, `profiling_errors`, `warmup_errors`), and
+  flagged when `metadata.benchmark_phase` is missing or unrecognized (`unknown_phase_requests_ok`,
+  `unknown_phase_requests_error`, `unknown_phases`).
 - duration = the last profiled request's end - the first profiled request's start; requests per minute = profiled /
   duration x 60.
 - Throughput = the profiled records' input_sequence_length (cached input included) and output_sequence_length summed, /
@@ -84,7 +86,7 @@ def _total(recs: list[dict], key: str) -> int:
     return n
 
 
-def load(artifact_dir: Path) -> tuple[list[dict], dict]:
+def load(artifact_dir: Path, *, strict_finalized: bool = False) -> tuple[list[dict], dict]:
     """The profiled records and the accounting of the dropped ones, split by benchmark phase."""
     recs: list[dict] = []
     acc: dict = {
@@ -93,10 +95,13 @@ def load(artifact_dir: Path) -> tuple[list[dict], dict]:
         "profiling_requests_error": 0,
         "warmup_requests_ok": 0,
         "warmup_requests_error": 0,
+        "unknown_phase_requests_ok": 0,
+        "unknown_phase_requests_error": 0,
         "warmup_dropped": 0,
         "error_dropped": 0,
         "profiling_errors": {},
         "warmup_errors": {},
+        "unknown_phases": {},
         "errors": {},
     }
     lines = (artifact_dir / "profile_export.jsonl").read_text().splitlines()
@@ -105,13 +110,20 @@ def load(artifact_dir: Path) -> tuple[list[dict], dict]:
         try:
             o = json.loads(ln)
         except ValueError:
-            if i == records[-1][0]:  # a half-written last record of a file still being written
+            if not strict_finalized and i == records[-1][0]:  # a half-written last record of a file still being written
                 continue
             raise SystemExit(f"profile_export.jsonl line {i} of {len(lines)} is not JSON: {ln[:120]!r}") from None
         acc["total"] += 1
         phase = o.get("metadata", {}).get("benchmark_phase")
         warm = phase is not None and phase != "profiling"
         err = o.get("error")
+        if phase not in ("profiling", "warmup"):
+            phase_key = "<missing>" if phase is None else str(phase)
+            acc["unknown_phases"][phase_key] = acc["unknown_phases"].get(phase_key, 0) + 1
+            if err:
+                acc["unknown_phase_requests_error"] += 1
+            else:
+                acc["unknown_phase_requests_ok"] += 1
         kind = None
         if err:
             acc["error_dropped"] += 1
@@ -137,12 +149,29 @@ def load(artifact_dir: Path) -> tuple[list[dict], dict]:
     return recs, acc
 
 
-def score(artifact_dir: Path, chips: int, prices: dict[str, float], label: str | None = None) -> dict:
-    recs, acc = load(artifact_dir)
+def score(
+    artifact_dir: Path,
+    chips: int,
+    prices: dict[str, float],
+    label: str | None = None,
+    *,
+    strict_finalized: bool = False,
+) -> dict:
+    recs, acc = load(artifact_dir, strict_finalized=strict_finalized)
     if not recs:
         raise SystemExit(f"{artifact_dir}: no profiled records")
-    starts = [int(r["metadata"]["request_start_ns"]) for r in recs if r.get("metadata", {}).get("request_start_ns")]
-    ends = [int(r["metadata"]["request_end_ns"]) for r in recs if r.get("metadata", {}).get("request_end_ns")]
+    starts = [
+        int(r["metadata"]["request_start_ns"])
+        for r in recs
+        if r.get("metadata", {}).get("request_start_ns") is not None
+    ]
+    ends = [
+        int(r["metadata"]["request_end_ns"])
+        for r in recs
+        if r.get("metadata", {}).get("request_end_ns") is not None
+    ]
+    if not starts or not ends or max(ends) <= min(starts):
+        raise SystemExit(f"{artifact_dir}: profiled records lack valid request_start_ns/request_end_ns window")
     dur = (max(ends) - min(starts)) / 1e9
     isl, osl = _total(recs, "input_sequence_length"), _total(recs, "output_sequence_length")
     ttft = stats(_seconds(recs, "time_to_first_token"))

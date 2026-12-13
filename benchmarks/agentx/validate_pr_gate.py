@@ -1,0 +1,705 @@
+"""Validate PR benchmark tables and Ergo AgentX headline curve promotions.
+
+Invoked by `.github/workflows/covex-benchmark-gate.yml` and tested directly by
+`test/unit/benchmarks/test_agentx_score_and_gate.py`.
+
+Key rules enforced:
+1. Any edit to `docs/assets/ergo-*` or to the Ergo section inside `README.md`'s
+   `## Benchmarks` block is treated as an Ergo headline curve promotion on its
+   own (closing the two-PR split loophole, even when labeled `no-perf-change`),
+   while unrelated `README.md` edits (logos, Get Started, other models) remain
+   unaffected.
+2. Internal feature PRs that do not touch the public Ergo headline curve may
+   report partial concurrencies (e.g. a `C24`-only experiment with other rows
+   marked `not run (reason)`), provided every measured Ergo row populates all
+   8 columns. Paired `base -> PR` regressions > 2% emit reviewer warnings and
+   fail CI if the author simultaneously checks the `<= 2% no-regression` box.
+3. Promoting an Ergo headline curve requires:
+   - All 6 `C1, C4, C8, C16, C24, C32` rows populated in `### Ergo AgentX (C1–C32)`.
+   - All 6 named requirements in `### Ergo Headline / SemiAnalysis Promotion Gate`
+     checked with non-empty supporting evidence references (URL, repo path, or
+     commit SHA).
+   - A `benchmarks/results/*ergo*.json` summary (changed in the PR or explicitly
+     referenced in `## Benchmark`) linking 6 distinct, finalized
+     `profile_export.jsonl` files with explicit `"profiling"` / `"warmup"`
+     phases (no truncated lines or unknown phases), each re-scoring via
+     `benchmarks/agentx/score.py` to `duration_s >= 3500`,
+     `profiling_requests_error == 0`, matching the summary JSON and PR table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score as score_mod  # noqa: E402
+from prices import DEFAULT_PRICES  # noqa: E402
+
+REQUIRED_CONCS = ("c1", "c4", "c8", "c16", "c24", "c32")
+HEADER_FIRST_CELLS = {"metric", "c", "concurrency", "sessions", "point"}
+UNMEASURED_PREFIXES = ("not run", "n/a", "na", "-", "—", "–")
+
+NAMED_PROMOTION_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "6-point 1h zero-error sweep & profile_export.jsonl",
+        re.compile(
+            r"all\s+6\s+points.*3500s?.*0.*profiling\s+errors.*profile_export\.jsonl",
+            re.I,
+        ),
+    ),
+    (
+        "native BF16 Ergo-dspark at 32,768 window & acceptance",
+        re.compile(r"native\s+bf16.*ergo-dspark.*32,?768.*acceptance", re.I),
+    ),
+    (
+        "native per-32-block MXFP4 with 0 flushed/zeroed blocks",
+        re.compile(r"native\s+per-32-block.*mxfp4.*0.*(?:flushed|zeroed)", re.I),
+    ),
+    (
+        "FP32 prefill local sums & cross-chip TP/EP reductions",
+        re.compile(r"fp32.*prefill.*(?:tp/ep|cross-chip|reductions|collectives)", re.I),
+    ),
+    (
+        "allowed KV cache dtypes (BF16 sliding-window)",
+        re.compile(r"kv\s+cache\s+dtypes.*bf16.*sliding-window", re.I),
+    ),
+    (
+        "public commit SHA, commands, accuracy & unofficial label",
+        re.compile(r"public\s+commit.*accuracy.*unofficial", re.I),
+    ),
+)
+
+EVIDENCE_TOKEN_RE = re.compile(
+    r"(https?://\S+|"
+    r"(?:benchmarks|contrib|vllm_neuron|docs|test|examples)/\S+|"
+    r"\b[0-9a-f]{7,40}\b|"
+    r"#\d+)",
+    re.I,
+)
+
+
+def extract_ergo_readme_benchmark_lines(readme_text: str) -> list[str]:
+    """Extract normalized Ergo-specific lines inside README.md's `## Benchmarks` block.
+
+    Isolates the Ergo headline benchmark block so edits to logos, Architecture,
+    Get Started, Documentation, or non-Ergo `### <Other Model>` subsections under
+    `## Benchmarks` do not trigger the Ergo headline promotion gate.
+    """
+    m = re.search(r"^## Benchmarks\s*$(.*?)(?=^## |\Z)", readme_text, re.S | re.M)
+    if not m:
+        return []
+    block = m.group(1)
+    # Keep content inside `## Benchmarks` that precedes any non-Ergo `###` subsection
+    # or lies within an `### ...Ergo...` subsection.
+    kept_lines: list[str] = []
+    in_ergo_sub = True
+    for raw in block.splitlines():
+        sub_m = re.match(r"^###\s+(.+)$", raw.strip())
+        if sub_m:
+            in_ergo_sub = "ergo" in sub_m.group(1).lower()
+        if in_ergo_sub:
+            s = raw.strip()
+            if s:
+                kept_lines.append(s)
+    return kept_lines
+
+
+def readme_ergo_benchmarks_changed(
+    repo_root: Path,
+    base_sha: str | None = None,
+    base_readme_text: str | None = None,
+    head_readme_text: str | None = None,
+) -> bool:
+    """Return True if README.md's Ergo `## Benchmarks` content changed vs base."""
+    if head_readme_text is None:
+        readme_path = repo_root / "README.md"
+        head_readme_text = readme_path.read_text() if readme_path.exists() else ""
+    if base_readme_text is None:
+        if not base_sha:
+            return True
+        p = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{base_sha}:README.md"],
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode != 0:
+            return True
+        base_readme_text = p.stdout
+    return extract_ergo_readme_benchmark_lines(
+        base_readme_text
+    ) != extract_ergo_readme_benchmark_lines(head_readme_text)
+
+
+def is_unmeasured(val: str) -> bool:
+    v = val.strip().lower()
+    return not v or any(
+        v == p or v.startswith(p + " ") or v.startswith(p + "(")
+        for p in UNMEASURED_PREFIXES
+    )
+
+
+def _is_num(x: object) -> bool:
+    return not isinstance(x, bool) and isinstance(x, (int, float))
+
+
+def _is_int(x: object) -> bool:
+    return not isinstance(x, bool) and isinstance(x, int)
+
+
+def _parse_pair_or_single(cell: str) -> tuple[float | None, float | None]:
+    """Parse `base -> cand` (or `base → cand` or single `cand`) floats from a table cell."""
+    cleaned = re.sub(r"\([^)]*\)", " ", cell)
+    cleaned = cleaned.replace(",", "")
+    arrow_parts = re.split(r"->|→", cleaned)
+    nums_per_part = [
+        [float(x) for x in re.findall(r"[-+]?\d+(?:\.\d+)?", part)]
+        for part in arrow_parts
+    ]
+    if len(nums_per_part) >= 2 and nums_per_part[0] and nums_per_part[1]:
+        return nums_per_part[0][0], nums_per_part[1][0]
+    if len(nums_per_part) == 1 and nums_per_part[0]:
+        return None, nums_per_part[0][0]
+    return None, None
+
+
+def validate_gate(
+    repo_root: Path,
+    changed_files: list[str],
+    body: str,
+    labels: set[str] | None = None,
+    head_ref: str = "",
+    base_sha: str | None = None,
+    base_readme_text: str | None = None,
+    head_readme_text: str | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Run benchmark-gate checks. Returns `(ok, errors, warnings)`."""
+    labels = labels or set()
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if head_ref == "upstream-main":
+        return True, [], []
+
+    touches_results = any(f.startswith("benchmarks/results/") for f in changed_files)
+    touches_ergo_assets = any(f.startswith("docs/assets/ergo-") for f in changed_files)
+    touches_readme_ergo = (
+        "README.md" in changed_files
+        and readme_ergo_benchmarks_changed(
+            repo_root,
+            base_sha=base_sha,
+            base_readme_text=base_readme_text,
+            head_readme_text=head_readme_text,
+        )
+    )
+    promotes_ergo_headline = touches_ergo_assets or touches_readme_ergo
+
+    if "no-perf-change" in labels and not promotes_ergo_headline:
+        return True, [], []
+
+    if not touches_results and not promotes_ergo_headline:
+        return (
+            False,
+            [
+                "Add the raw before/after results under benchmarks/results/ "
+                "(see benchmarks/README.md)."
+            ],
+            [],
+        )
+
+    m = re.search(r"^## Benchmark\s*$(.*?)(?=^## |\Z)", body, re.S | re.M)
+    if not m:
+        return (
+            False,
+            [
+                "The PR description is missing the '## Benchmark' section "
+                "from the template."
+            ],
+            [],
+        )
+
+    bench_section = m.group(1)
+
+    # Split `### Ergo AgentX...` subsection from the generic benchmark area so
+    # incomplete 5-to-7-cell Ergo rows cannot fall through into `generic_rows`.
+    ergo_sub_m = re.search(
+        r"^### Ergo AgentX[^\n]*$(.*?)(?=^### |^## |\Z)",
+        bench_section,
+        re.S | re.M,
+    )
+    ergo_sub_text = ergo_sub_m.group(1) if ergo_sub_m else ""
+    generic_area_text = (
+        bench_section[: ergo_sub_m.start()] + bench_section[ergo_sub_m.end() :]
+        if ergo_sub_m
+        else bench_section
+    )
+
+    generic_rows: list[list[str]] = []
+    ergo_measured_rows: dict[str, list[str]] = {}
+
+    def _parse_ergo_row(cells: list[str]) -> None:
+        c0_low = cells[0].lower()
+        if not re.fullmatch(r"c?(1|4|8|16|24|32)", c0_low):
+            errors.append(
+                f"Unexpected concurrency label '{cells[0]}' in Ergo AgentX table "
+                "(expected C1, C4, C8, C16, C24, or C32)."
+            )
+            return
+        conc_key = "c" + c0_low.lstrip("c")
+        if len(cells) >= 2 and all(is_unmeasured(x) for x in cells[1:]):
+            return
+        if len(cells) < 8:
+            errors.append(
+                f"Ergo AgentX row '{cells[0]}' has only {len(cells)} column(s); "
+                "all 8 columns are required for measured Ergo rows."
+            )
+            return
+        missing_cols = [
+            idx + 1 for idx, col_val in enumerate(cells[:8]) if is_unmeasured(col_val)
+        ]
+        if missing_cols:
+            errors.append(
+                f"Ergo AgentX row '{cells[0]}' is missing required column(s) "
+                f"{missing_cols} (must report P90 decode tok/s/user, total tok/s/chip, "
+                "output tok/s/chip, P90 TTFT, P90 E2E, window/profiled count, and "
+                "profiling/warmup errors on the same row)."
+            )
+            return
+        ergo_measured_rows[conc_key] = cells[:8]
+
+    for line in ergo_sub_text.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2 or set("".join(cells)) <= set("-: "):
+            continue
+        if cells[0].lower() in HEADER_FIRST_CELLS:
+            continue
+        _parse_ergo_row(cells)
+
+    in_ergo_shaped_table = False
+    for line in generic_area_text.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            in_ergo_shaped_table = False
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2 or set("".join(cells)) <= set("-: "):
+            continue
+        c0_low = cells[0].lower()
+        if c0_low in HEADER_FIRST_CELLS:
+            in_ergo_shaped_table = c0_low in {"c", "concurrency", "sessions", "point"}
+            continue
+        if in_ergo_shaped_table or re.fullmatch(r"c(1|4|8|16|24|32)", c0_low):
+            _parse_ergo_row(cells)
+        elif len(cells) >= 5 and all(cells[:4]) and not is_unmeasured(cells[3]):
+            generic_rows.append(cells)
+
+    if errors:
+        return False, errors, warnings
+
+    if len(generic_rows) + len(ergo_measured_rows) == 0:
+        return (
+            False,
+            [
+                "Fill in at least one measured row in the '## Benchmark' table "
+                "(headers and 'not run' rows do not count)."
+            ],
+            warnings,
+        )
+
+    # Compute paired base -> PR regressions (> 2%) and improvements (+3% / -5%)
+    regressions_over_2pct: list[str] = []
+    has_qualifying_gain = False
+    metric_specs = (
+        (1, "P90 decode tok/s/user", "higher"),
+        (2, "Total tok/s/chip", "higher"),
+        (3, "Output tok/s/chip", "higher"),
+        (4, "P90 TTFT s", "lower"),
+        (5, "P90 E2E s", "lower"),
+    )
+    for conc_key, row_cells in sorted(ergo_measured_rows.items()):
+        for col_idx, col_name, direction in metric_specs:
+            base_v, cand_v = _parse_pair_or_single(row_cells[col_idx])
+            if base_v is None or cand_v is None or base_v <= 0:
+                continue
+            pct = (cand_v - base_v) / base_v
+            if direction == "higher":
+                if pct >= 0.03:
+                    has_qualifying_gain = True
+                if pct < -0.02:
+                    regressions_over_2pct.append(
+                        f"{conc_key.upper()} {col_name}: {base_v} -> {cand_v} ({pct * 100:.1f}%)"
+                    )
+            else:
+                if pct <= -0.05:
+                    has_qualifying_gain = True
+                if pct > 0.02:
+                    regressions_over_2pct.append(
+                        f"{conc_key.upper()} {col_name}: {base_v} -> {cand_v} (+{pct * 100:.1f}%)"
+                    )
+
+    for reg in regressions_over_2pct:
+        warnings.append(f"Paired Ergo metric regression > 2%: {reg}")
+
+    claims_no_2pct_regression = bool(
+        re.search(
+            r"^\s*-\s*\[[xX]\]\s+At least \+3% tok/s.*worse by more than 2%",
+            body,
+            re.M | re.I,
+        )
+    )
+    if claims_no_2pct_regression and regressions_over_2pct:
+        errors.append(
+            "Checklist ticks '<= 2% no-regression', but paired Ergo table values show "
+            f"> 2% regression ({'; '.join(regressions_over_2pct)}). Untick that checkbox "
+            "and explain the tradeoff for reviewer sign-off, or resolve the regression."
+        )
+        return False, errors, warnings
+
+    if not promotes_ergo_headline:
+        return True, [], warnings
+
+    # --- Full Ergo Headline / SemiAnalysis Promotion Gate ---
+    missing_table = [c.upper() for c in REQUIRED_CONCS if c not in ergo_measured_rows]
+    if missing_table:
+        errors.append(
+            "Promoting an Ergo curve to README.md or docs/assets/ergo-* requires all "
+            f"6 C1-C32 rows filled in '### Ergo AgentX (C1–C32)'; missing: "
+            f"{', '.join(missing_table)}."
+        )
+        return False, errors, warnings
+
+    promo_m = re.search(
+        r"^### Ergo Headline / SemiAnalysis Promotion Gate\s*$(.*?)(?=^### |^## |\Z)",
+        bench_section,
+        re.S | re.M,
+    )
+    if not promo_m:
+        errors.append(
+            "Promoting an Ergo curve to README.md or docs/assets/ergo-* requires the "
+            "'### Ergo Headline / SemiAnalysis Promotion Gate' checklist in the PR body."
+        )
+        return False, errors, warnings
+
+    promo_block = promo_m.group(1)
+    checked_lines = re.findall(r"^\s*-\s*\[[xX]\]\s+(.+)$", promo_block, re.M)
+    unchecked_lines = re.findall(r"^\s*-\s*\[\s\]\s+(.+)$", promo_block, re.M)
+    if unchecked_lines:
+        errors.append(
+            f"{len(unchecked_lines)} item(s) in '### Ergo Headline / SemiAnalysis "
+            "Promotion Gate' are still unchecked."
+        )
+    if len(checked_lines) != len(NAMED_PROMOTION_CHECKS):
+        errors.append(
+            f"Expected {len(NAMED_PROMOTION_CHECKS)} checked items in '### Ergo Headline / "
+            f"SemiAnalysis Promotion Gate', found {len(checked_lines)}."
+        )
+
+    for label_name, pat in NAMED_PROMOTION_CHECKS:
+        matches = [ln for ln in checked_lines if pat.search(ln)]
+        if not matches:
+            errors.append(
+                "Missing checked promotion requirement in '### Ergo Headline / "
+                f"SemiAnalysis Promotion Gate': {label_name}."
+            )
+            continue
+        if len(matches) > 1:
+            errors.append(
+                f"Duplicate checked promotion requirement for '{label_name}' "
+                "(each of the 6 named requirements must appear once)."
+            )
+            continue
+        matched_line = matches[0]
+        # Strip the template text before `Evidence:` if present so only supplied evidence matches
+        if "Evidence:" not in matched_line:
+            errors.append(
+                f"Promotion requirement '{label_name}' must include 'Evidence: <link/path/SHA>'."
+            )
+            continue
+        ev_part = matched_line.split("Evidence:", 1)[1].strip()
+        ev_part = re.sub(r"<!--.*?-->", "", ev_part).strip()
+        if not ev_part or not EVIDENCE_TOKEN_RE.search(ev_part):
+            errors.append(
+                f"Promotion requirement '{label_name}' must include a supporting "
+                "evidence link, repo file path, or commit SHA after 'Evidence:'."
+            )
+
+    if errors:
+        return False, errors, warnings
+
+    # Locate candidate Ergo summary JSON(s): changed in PR diff OR cited in `## Benchmark`
+    candidate_jsons: list[Path] = []
+    seen_json_paths: set[Path] = set()
+    for f in changed_files:
+        if f.startswith("benchmarks/results/") and f.endswith(".json") and "ergo" in f.lower():
+            p = (repo_root / f).resolve()
+            if p.exists() and p not in seen_json_paths:
+                candidate_jsons.append(p)
+                seen_json_paths.add(p)
+    for cited in re.findall(r"benchmarks/results/[A-Za-z0-9_./-]*ergo[A-Za-z0-9_./-]*\.json", bench_section, re.I):
+        p = (repo_root / cited).resolve()
+        if p.exists() and p not in seen_json_paths:
+            candidate_jsons.append(p)
+            seen_json_paths.add(p)
+
+    if not candidate_jsons:
+        errors.append(
+            "Promoting an Ergo headline curve requires a benchmarks/results/*ergo*.json "
+            "summary file (either modified in the PR or linked in '## Benchmark')."
+        )
+        return False, errors, warnings
+
+    qualifying_json: Path | None = None
+    last_json_errors: list[str] = []
+
+    for jf in candidate_jsons:
+        j_errs: list[str] = []
+        try:
+            data = json.loads(jf.read_text())
+        except ValueError as exc:
+            last_json_errors.append(f"{jf}: invalid JSON ({exc})")
+            continue
+
+        for prov_field in ("model", "checkpoint_revision"):
+            if not str(data.get(prov_field) or "").strip():
+                j_errs.append(f"{jf.name}: missing required provenance field '{prov_field}'")
+        if not (data.get("engine") or data.get("commit_sha") or data.get("candidate")):
+            j_errs.append(
+                f"{jf.name}: missing declared build provenance ('engine', 'commit_sha', or 'candidate')"
+            )
+
+        chips = data.get("chips_used", 16)
+        if not _is_int(chips) or chips <= 0:
+            j_errs.append(f"{jf}: chips_used={chips!r} must be a positive integer")
+            chips = 16
+
+        raw_points = data.get("points") or {}
+        points = {str(k).lower(): v for k, v in raw_points.items()}
+        raw_records = data.get("sanitized_records") or {}
+        records = {str(k).lower(): v for k, v in raw_records.items()}
+        resolved_exports: set[Path] = set()
+        rescored_by_conc: dict[str, dict] = {}
+
+        for c in REQUIRED_CONCS:
+            if c not in points:
+                j_errs.append(f"{jf.name}: missing point '{c}'")
+                continue
+            pt = points[c]
+            rec_rel = records.get(c)
+            if not rec_rel:
+                j_errs.append(f"{jf.name} [{c}]: missing sanitized_records['{c}'] path")
+                continue
+
+            cand_paths = [repo_root / rec_rel, repo_root / "benchmarks/results" / rec_rel]
+            export_path = next((cp.resolve() for cp in cand_paths if cp.exists()), None)
+            if export_path is None:
+                j_errs.append(f"{jf.name} [{c}]: sanitized export not found at {rec_rel}")
+                continue
+            if export_path.name != "profile_export.jsonl":
+                j_errs.append(
+                    f"{jf.name} [{c}]: export must be named 'profile_export.jsonl' (got {export_path.name})"
+                )
+                continue
+            if export_path in resolved_exports:
+                j_errs.append(
+                    f"{jf.name} [{c}]: duplicate profile_export.jsonl path shared with another concurrency"
+                )
+                continue
+            resolved_exports.add(export_path)
+
+            try:
+                actual = score_mod.score(
+                    export_path.parent,
+                    int(chips),
+                    dict(DEFAULT_PRICES),
+                    c,
+                    strict_finalized=True,
+                )
+            except (SystemExit, ValueError, ZeroDivisionError, KeyError, TypeError) as exc:
+                j_errs.append(f"{jf.name} [{c}]: score.py rejected {export_path}: {exc}")
+                continue
+
+            if actual["unknown_phases"]:
+                j_errs.append(
+                    f"{jf.name} [{c}]: export contains unknown/missing benchmark_phase records "
+                    f"{actual['unknown_phases']} (all records must be 'profiling' or 'warmup')"
+                )
+                continue
+
+            rescored_by_conc[c] = actual
+
+            if actual["duration_s"] < 3500.0:
+                j_errs.append(
+                    f"{jf.name} [{c}]: re-scored duration_s={actual['duration_s']} (< 3500s 1h requirement)"
+                )
+            if actual["profiling_requests_error"] != 0:
+                j_errs.append(
+                    f"{jf.name} [{c}]: re-scored profiling_requests_error="
+                    f"{actual['profiling_requests_error']} (must be 0)"
+                )
+            if actual["profiling_requests_ok"] <= 0:
+                j_errs.append(f"{jf.name} [{c}]: re-scored profiling_requests_ok <= 0")
+
+            # Verify summary JSON matches re-scored export counts and metrics
+            for exact_key in (
+                "profiling_requests_ok",
+                "profiling_requests_error",
+                "warmup_requests_ok",
+                "warmup_requests_error",
+            ):
+                s_val = pt.get(exact_key)
+                if not _is_int(s_val) or s_val != actual[exact_key]:
+                    j_errs.append(
+                        f"{jf.name} [{c}]: summary {exact_key}={s_val!r} does not match "
+                        f"re-scored export ({actual[exact_key]})"
+                    )
+
+            float_checks = (
+                ("duration_s", 0.5),
+                ("p90_interactivity_tok_s_per_user", 0.02),
+                ("total_tok_s_per_chip", 0.5),
+                ("output_tok_s_per_chip", 0.02),
+                ("ttft_p90_s", 0.1),
+                ("e2e_p90_s", 0.1),
+            )
+            for m_key, tol in float_checks:
+                s_val = pt.get(m_key)
+                a_val = actual[m_key]
+                if not _is_num(s_val) or abs(float(s_val) - float(a_val)) > tol:
+                    j_errs.append(
+                        f"{jf.name} [{c}]: summary {m_key}={s_val!r} does not match "
+                        f"re-scored export ({a_val})"
+                    )
+
+            # Verify PR markdown table row matches re-scored export values
+            row_cells = ergo_measured_rows[c]
+            table_checks = (
+                (1, "p90_interactivity_tok_s_per_user", "P90 decode tok/s/user"),
+                (2, "total_tok_s_per_chip", "Total tok/s/chip"),
+                (3, "output_tok_s_per_chip", "Output tok/s/chip"),
+                (4, "ttft_p90_s", "P90 TTFT s"),
+                (5, "e2e_p90_s", "P90 E2E s"),
+            )
+            for col_idx, m_key, col_label in table_checks:
+                _, cand_v = _parse_pair_or_single(row_cells[col_idx])
+                a_val = float(actual[m_key])
+                row_tol = max(0.15, 0.015 * abs(a_val))
+                if cand_v is None or abs(cand_v - a_val) > row_tol:
+                    j_errs.append(
+                        f"PR table [{c.upper()}] {col_label} ({row_cells[col_idx]!r}) "
+                        f"does not match re-scored export ({a_val})"
+                    )
+
+            win_ok_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", row_cells[6].replace(",", ""))]
+            if (
+                len(win_ok_nums) < 2
+                or abs(win_ok_nums[0] - float(actual["duration_s"])) > 2.0
+                or int(round(win_ok_nums[1])) != actual["profiling_requests_ok"]
+            ):
+                j_errs.append(
+                    f"PR table [{c.upper()}] Window s / Profiled OK ({row_cells[6]!r}) "
+                    f"does not match re-scored export ({actual['duration_s']}s / "
+                    f"{actual['profiling_requests_ok']})"
+                )
+
+            err_nums = [int(x) for x in re.findall(r"\d+", row_cells[7])]
+            if len(err_nums) < 2 or err_nums[0] != actual["profiling_requests_error"] or err_nums[1] != actual["warmup_requests_error"]:
+                j_errs.append(
+                    f"PR table [{c.upper()}] Profiling / Warmup Err ({row_cells[7]!r}) "
+                    f"does not match re-scored export ({actual['profiling_requests_error']} / "
+                    f"{actual['warmup_requests_error']})"
+                )
+
+        # If README.md's Ergo table added/edited a C1-C32 row, verify its 6 numbers match re-scored exports
+        if touches_readme_ergo and len(rescored_by_conc) == 6:
+            curr_readme = (
+                head_readme_text
+                if head_readme_text is not None
+                else ((repo_root / "README.md").read_text() if (repo_root / "README.md").exists() else "")
+            )
+            prev_readme = base_readme_text
+            if prev_readme is None and base_sha:
+                p = subprocess.run(
+                    ["git", "-C", str(repo_root), "show", f"{base_sha}:README.md"],
+                    capture_output=True,
+                    text=True,
+                )
+                prev_readme = p.stdout if p.returncode == 0 else ""
+            prev_lines = set(extract_ergo_readme_benchmark_lines(prev_readme or ""))
+            added_table_rows = [
+                ln
+                for ln in extract_ergo_readme_benchmark_lines(curr_readme)
+                if ln.startswith("|")
+                and ln not in prev_lines
+                and not set(ln.replace("|", "")) <= set("-: ")
+                and not ln.strip().strip("|").split("|")[0].strip().lower().startswith("release")
+            ]
+            for r_ln in added_table_rows:
+                r_cells = [c.strip() for c in r_ln.strip().strip("|").split("|")]
+                if len(r_cells) >= 7:
+                    for idx_c, c_key in enumerate(REQUIRED_CONCS, start=1):
+                        _, r_val = _parse_pair_or_single(r_cells[idx_c].replace("*", ""))
+                        exp_v = float(rescored_by_conc[c_key]["p90_interactivity_tok_s_per_user"])
+                        if r_val is None or abs(r_val - exp_v) > max(0.15, 0.015 * exp_v):
+                            j_errs.append(
+                                f"README.md new Ergo table row [{c_key.upper()}] ({r_cells[idx_c]!r}) "
+                                f"does not match re-scored export ({exp_v})"
+                            )
+
+        if not j_errs:
+            qualifying_json = jf
+            break
+        last_json_errors.extend(j_errs)
+
+    if qualifying_json is None:
+        errors.extend(last_json_errors)
+        return False, errors, warnings
+
+    return True, [], warnings
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Validate PR benchmark evidence and Ergo headline gate.")
+    ap.add_argument("--repo-root", type=Path, default=Path("."))
+    ap.add_argument("--changed-files", type=Path, required=True)
+    ap.add_argument("--body-file", type=Path, required=True)
+    ap.add_argument("--labels", default=os.environ.get("LABELS", ""))
+    ap.add_argument("--head-ref", default=os.environ.get("HEAD_REF", ""))
+    ap.add_argument("--base-sha", default=os.environ.get("BASE_SHA", ""))
+    args = ap.parse_args(argv)
+
+    changed = [
+        ln.strip()
+        for ln in args.changed_files.read_text().splitlines()
+        if ln.strip()
+    ]
+    body = args.body_file.read_text()
+    label_set = {x.strip() for x in args.labels.split(",") if x.strip()}
+
+    ok, errors, warnings = validate_gate(
+        repo_root=args.repo_root.resolve(),
+        changed_files=changed,
+        body=body,
+        labels=label_set,
+        head_ref=args.head_ref,
+        base_sha=args.base_sha or None,
+    )
+    for w in warnings:
+        print(f"::warning::{w}")
+    if not ok:
+        for e in errors:
+            print(f"::error::{e}")
+        return 1
+    print("Benchmark gate passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
