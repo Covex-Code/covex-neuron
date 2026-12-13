@@ -134,6 +134,13 @@ off by default, so the default graph is the one that was already served.
 | `VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE` | `0` | **Timing experiments only; the output is wrong.** `1` skips the K and V cache writes of every global layer in decode, to measure what the write costs. The server refuses to start unless `VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT=1` is also set, and then logs a warning block at start. Never use a result of such a server for accuracy, quality or a benchmark claim |
 | `VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT` | `0` | The permission `..._DIAG_SKIP_KV_WRITE` needs; alone it changes nothing |
 
+Microbench of the write: `contrib/models/ergo/tools/fp8_write_bench.py` compiles and times only the decode write
+of 16 global layers (BF16 two `index_put_`, the current FP8 one-pass write with clamp, each switch above, all three
+together, and a no-write floor) at N = 1,024 and 7,200 blocks and batch 1, 8, 32 (200 timed iterations after the
+warm-up), and prints a table and JSON. `--cpu` is a dry run on CPU (eager timings, not device numbers).
+`NEURON_RT_VISIBLE_CORES=0 python contrib/models/ergo/tools/fp8_write_bench.py --json out.json` runs it on one
+NeuronCore; that path has not been run yet, so there are no device numbers: **to be measured**.
+
 Lane scatter and block 0: every byte of every block above 0 equals the one-pass write (also for two rows of one slot,
 which the one-pass write does not support). The one-pass write leaves block 0 unchanged for padding and non-owned rows.
 The lane scatter writes zero bytes from those rows to lane 0 of slot 0 of block 0, so that lane reads zero afterwards.
