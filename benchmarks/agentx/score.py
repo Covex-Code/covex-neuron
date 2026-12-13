@@ -1,6 +1,6 @@
 """Score one AgentX run (agentx-harness's AIPerf artifact directory) with InferenceX's AgentX metric definitions.
 
-    python3 -I benchmarks/agentx/score.py ARTIFACT_DIR [--chips 8] [--price NAME=USD_PER_CHIP_HOUR ...] [--label L]
+    python3 -I benchmarks/agentx/score.py ARTIFACT_DIR [--chips 16] [--price NAME=USD_PER_CHIP_HOUR ...] [--label L]
 
 A restatement of InferenceX's scoring (SemiAnalysisAI/InferenceX, inferencex-e2e/infx/results/agentic:
 artifacts.load_records_with_accounting, request_metrics.compute_latency_stats / compute_throughput_stats,
@@ -8,11 +8,13 @@ common.percentile), not its code. InferenceX's own code is the authority; this e
 and it gave the same numbers as the scores we published for the same artifacts.
 
 - Records come from `profile_export.jsonl`. A record is dropped if its `metadata.benchmark_phase` is set and is not
-  "profiling" (warmup), or if it carries an `error`; the rest are the profiled records.
+  "profiling" (warmup), or if it carries an `error`; the rest are the profiled records. Request and error counts are
+  reported both overall (`warmup_dropped`, `error_dropped`, `errors`) and split by phase (`profiling_requests_ok`,
+  `profiling_requests_error`, `warmup_requests_ok`, `warmup_requests_error`, `profiling_errors`, `warmup_errors`).
 - duration = the last profiled request's end - the first profiled request's start; requests per minute = profiled /
   duration x 60.
 - Throughput = the profiled records' input_sequence_length (cached input included) and output_sequence_length summed, /
-  duration; per chip = / --chips (8 for one engine, half a trn2.48xlarge).
+  duration; per chip = / --chips (pass `--chips 16` for a full 16-chip `trn2.48xlarge`; default 8 is half an instance).
 - Time to first token, end-to-end latency and inter-token latency: per record, ms -> s, finite and > 0 only; their
   mean and linearly interpolated p50 / p75 / p90 / p95.
 - Interactivity (tokens / s / user) at a statistic = 1 / that statistic of the inter-token latency, so P90
@@ -83,9 +85,20 @@ def _total(recs: list[dict], key: str) -> int:
 
 
 def load(artifact_dir: Path) -> tuple[list[dict], dict]:
-    """The profiled records and the accounting of the dropped ones."""
+    """The profiled records and the accounting of the dropped ones, split by benchmark phase."""
     recs: list[dict] = []
-    acc: dict = {"total": 0, "warmup_dropped": 0, "error_dropped": 0, "errors": {}}
+    acc: dict = {
+        "total": 0,
+        "profiling_requests_ok": 0,
+        "profiling_requests_error": 0,
+        "warmup_requests_ok": 0,
+        "warmup_requests_error": 0,
+        "warmup_dropped": 0,
+        "error_dropped": 0,
+        "profiling_errors": {},
+        "warmup_errors": {},
+        "errors": {},
+    }
     lines = (artifact_dir / "profile_export.jsonl").read_text().splitlines()
     records = [(i, ln) for i, ln in enumerate(lines, 1) if ln.strip()]  # the file's own line numbers, blanks skipped
     for i, ln in records:
@@ -99,17 +112,27 @@ def load(artifact_dir: Path) -> tuple[list[dict], dict]:
         phase = o.get("metadata", {}).get("benchmark_phase")
         warm = phase is not None and phase != "profiling"
         err = o.get("error")
-        if warm:
-            acc["warmup_dropped"] += 1
+        kind = None
         if err:
             acc["error_dropped"] += 1
-            kind = (
+            kind = str(
                 (err.get("type") or err.get("error_type") or err.get("code") or "unknown")
                 if isinstance(err, dict)
                 else str(err)[:40]
             )
-            acc["errors"][str(kind)] = acc["errors"].get(str(kind), 0) + 1
-        if not (err or warm):
+            acc["errors"][kind] = acc["errors"].get(kind, 0) + 1
+        if warm:
+            acc["warmup_dropped"] += 1
+            if err:
+                acc["warmup_requests_error"] += 1
+                acc["warmup_errors"][kind] = acc["warmup_errors"].get(kind, 0) + 1
+            else:
+                acc["warmup_requests_ok"] += 1
+        elif err:
+            acc["profiling_requests_error"] += 1
+            acc["profiling_errors"][kind] = acc["profiling_errors"].get(kind, 0) + 1
+        else:
+            acc["profiling_requests_ok"] += 1
             recs.append(o)
     return recs, acc
 
@@ -156,7 +179,12 @@ def score(artifact_dir: Path, chips: int, prices: dict[str, float], label: str |
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     ap.add_argument("artifact_dir", type=Path)
-    ap.add_argument("--chips", type=positive_int, default=8, help="chips behind the served endpoint (8: one engine)")
+    ap.add_argument(
+        "--chips",
+        type=positive_int,
+        default=8,
+        help="chips behind the served endpoint (pass 16 for a full trn2.48xlarge; default 8 is half an instance)",
+    )
     ap.add_argument("--price", type=parse_price, action="append", default=None, help="NAME=USD_PER_CHIP_HOUR (repeat)")
     ap.add_argument("--label", default=None)
     a = ap.parse_args(argv)
