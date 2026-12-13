@@ -864,6 +864,7 @@ class NeuronScheduler(Scheduler):
                 queue.remove(block)
             queue.append_n(list(moved.values()))
             self.prefix_refresh_blocks_moved += len(moved)
+        # prefix_refresh_s refreshes blocks of the global pool only (not the split sliding pool).
         # Its cost on the scheduler thread, logged once a minute.
         self._refresh_calls += 1
         self._refresh_seconds += time.perf_counter() - started
@@ -1892,6 +1893,29 @@ class NeuronScheduler(Scheduler):
             pools.append(sliding_pool)
         return tuple(pool.get_num_free_blocks() for pool in pools)
 
+    def _log_split_pool_free(self) -> None:
+        """Log the free ids of the sliding pool, once a minute, with the split KV pool.
+
+        KVCacheManager.usage covers the global pool only, so the sliding pool shows
+        in no other metric. Without the split pool this logs nothing.
+        """
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        sliding_pool = getattr(coordinator, "sliding_pool", None)
+        if sliding_pool is None:
+            return
+        now = self._clock()
+        logged_at = getattr(self, "_split_free_logged_at", None)
+        if logged_at is not None and now - logged_at < 60.0:
+            return
+        self._split_free_logged_at = now
+        logger.info(
+            "Split KV pool free ids: global %d of %d, sliding %d of %d",
+            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.kv_cache_manager.block_pool.num_gpu_blocks - 1,
+            sliding_pool.get_num_free_blocks(),
+            sliding_pool.num_gpu_blocks - 1,
+        )
+
     def _note_prefill_refusal(
         self, running_holdback: list[Request], scheduler_output: "SchedulerOutput"
     ) -> None:
@@ -2904,6 +2928,7 @@ class NeuronScheduler(Scheduler):
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
         self._note_prefill_refusal(running_holdback, scheduler_output)
+        self._log_split_pool_free()
         self._record_resumed_prefill_ends(scheduler_output)
 
         # Step 5: Restore holdbacks

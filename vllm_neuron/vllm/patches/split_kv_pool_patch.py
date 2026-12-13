@@ -324,7 +324,9 @@ def split_kv_cache_config(stock, sliding_blocks: int):
     per_tensor_blocks = []
     group_of_tensor = []
     for tensor in stock.kv_cache_tensors:
-        names = list(getattr(tensor, "layers", None) or getattr(tensor, "shared_by", []))
+        names = list(
+            getattr(tensor, "layers", None) or getattr(tensor, "shared_by", [])
+        )
         owners = {layer_group[n] for n in names}
         if len(owners) != 1:
             raise ValueError(
@@ -332,8 +334,11 @@ def split_kv_cache_config(stock, sliding_blocks: int):
                 "needs one group per tensor."
             )
         if getattr(tensor, "layer_stride", None) is None:
-            raise ValueError("The split pool needs layer-outermost KV tensors (layer_stride).")
+            raise ValueError(
+                "The split pool needs layer-outermost KV tensors (layer_stride)."
+            )
         group_of_tensor.append(owners.pop())
+
     # byte ranges: global pool first, sliding pool after it
     def span_of(gid: int) -> int:
         return (g_blocks if gid in global_ids else s_blocks) * page
@@ -360,7 +365,9 @@ def split_kv_cache_config(stock, sliding_blocks: int):
         )
         per_tensor_blocks.append(n)
 
-    fields = {f.name: getattr(stock, f.name) for f in dataclasses.fields(stock) if f.init}
+    fields = {
+        f.name: getattr(stock, f.name) for f in dataclasses.fields(stock) if f.init
+    }
     fields["num_blocks"] = g_blocks
     fields["kv_cache_tensors"] = new_tensors
     return SplitKVCacheConfig(
@@ -377,7 +384,9 @@ def split_max_concurrency(vllm_config: "VllmConfig", config) -> float:
     for gid, group in enumerate(config.kv_cache_groups):
         spec = group.kv_cache_spec
         pool = "sliding" if gid in config.sliding_group_ids else "global"
-        required[pool] += _cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
+        required[pool] += _cdiv(
+            spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes
+        )
     limits = []
     if required["global"]:
         limits.append(config.num_blocks / required["global"])
@@ -393,7 +402,9 @@ def _check_pools_fit(vllm_config: "VllmConfig", config) -> None:
     for gid, group in enumerate(config.kv_cache_groups):
         spec = group.kv_cache_spec
         pool = "sliding" if gid in config.sliding_group_ids else "global"
-        required[pool] += _cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
+        required[pool] += _cdiv(
+            spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes
+        )
     if config.num_blocks - 1 < required["global"]:
         raise ValueError(
             f"The global pool (G={config.num_blocks} ids, one is the null block) cannot hold "
@@ -412,7 +423,9 @@ def _check_pools_fit(vllm_config: "VllmConfig", config) -> None:
 def _log_capacity(vllm_config: "VllmConfig", stock, config) -> None:
     """The start-up capacity line: G, S, global tokens, sliding ids, rule."""
     specs = [_spec_of(g) for g in config.kv_cache_groups]
-    global_specs = [specs[i] for i in range(len(specs)) if i not in config.sliding_group_ids]
+    global_specs = [
+        specs[i] for i in range(len(specs)) if i not in config.sliding_group_ids
+    ]
     sliding_specs = [specs[i] for i in config.sliding_group_ids]
     dcp = max(1, vllm_config.parallel_config.decode_context_parallel_size)
     tokens_per_id = global_specs[0].block_size * dcp
@@ -495,11 +508,11 @@ def split_kv_cache_configs(
 
 
 def _make_coordinator_classes():
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_coordinator import (
         HybridKVCacheCoordinator,
         KVCacheCoordinatorNoPrefixCache,
     )
-    from vllm.v1.core.block_pool import BlockPool
 
     class _TwoPoolMixin:
         """Gives the managers of the sliding groups a second block pool."""
@@ -544,6 +557,9 @@ def _make_coordinator_classes():
             main_need = self._pool_need.get(id(self.block_pool), 0)
             sliding_need = self._pool_need.get(id(self.sliding_pool), 0)
             self.last_pool_need = (main_need, sliding_need)
+            # Only the free ids of the sliding pool are checked, on purpose: the watermark
+            # and reserved_blocks of an allocation apply to the global pool
+            # (KVCacheManager), and S is sized by the sizing rule.
             if sliding_need > self.sliding_pool.get_num_free_blocks():
                 # KVCacheManager checks the global pool only. An impossible count makes
                 # allocate_slots return None, as a global shortfall does.
@@ -611,7 +627,10 @@ def apply_split_kv_pool_patch() -> bool:
     # ``from ... import get_kv_cache_configs`` binds the name in the importing module.
     for module_name in ("vllm.v1.engine.core",):
         module = sys.modules.get(module_name)
-        if module is not None and getattr(module, "get_kv_cache_configs", None) is original_configs:
+        if (
+            module is not None
+            and getattr(module, "get_kv_cache_configs", None) is original_configs
+        ):
             module.get_kv_cache_configs = get_kv_cache_configs
 
     original_concurrency = kv_utils.get_max_concurrency_for_kv_cache_config
@@ -623,7 +642,9 @@ def apply_split_kv_pool_patch() -> bool:
             return split_max_concurrency(vllm_config, kv_cache_config)
         return original_concurrency(vllm_config, kv_cache_config)
 
-    kv_utils.get_max_concurrency_for_kv_cache_config = get_max_concurrency_for_kv_cache_config
+    kv_utils.get_max_concurrency_for_kv_cache_config = (
+        get_max_concurrency_for_kv_cache_config
+    )
 
     original_coordinator = kv_manager_module.get_kv_cache_coordinator
 
@@ -633,7 +654,9 @@ def apply_split_kv_pool_patch() -> bool:
         hybrid, no_prefix = get_two_pool_coordinator_classes()
         enable_caching = kwargs.get("enable_caching")
         if enable_caching is None:
-            raise TypeError("The split pool coordinator needs enable_caching as a keyword.")
+            raise TypeError(
+                "The split pool coordinator needs enable_caching as a keyword."
+            )
         if not enable_caching:
             # The stock factory does not pass these two to the no-prefix coordinator.
             kwargs.pop("enable_caching")
@@ -661,4 +684,3 @@ def remove_split_kv_pool_patch() -> None:
         module.get_kv_cache_configs = original
     kv_utils.get_max_concurrency_for_kv_cache_config = _ORIGINALS["concurrency"]
     kv_manager_module.get_kv_cache_coordinator = _ORIGINALS["coordinator"]
-

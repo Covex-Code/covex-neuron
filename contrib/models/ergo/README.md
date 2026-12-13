@@ -142,8 +142,8 @@ code path is the one described above) the pool is split instead, and no two laye
   `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` to that number and raise S by 867 each, taking the ids from G.
   The log warns when S is below the rule, and the server refuses to start if one maximum-length sequence does not fit
   either pool.
-- **Refused:** the offload connector, Model Runner V2, speculative decoding, non-FP8 KV, and FP8 without
-  `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `evict_blocks` and
+- **Refused:** the offload connector, Model Runner V2, speculative decoding, the stacked GK KV layout, non-FP8 KV,
+  and FP8 without `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `evict_blocks` and
   `take_events` act on the global pool only; both exist for connectors, which are refused.
 - **Compile cache:** the sliding id count is part of the compile-cache key when the flag is on, so a new S compiles
   again; with the flag off the keys are unchanged.

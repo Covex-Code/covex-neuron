@@ -211,6 +211,13 @@ def maybe_convert_int(value: str | None) -> int | None:
     return int(value)
 
 
+def _requested_sliding_blocks() -> int:
+    """S of the split KV pool. The parser is the one the patch uses."""
+    from vllm_neuron.vllm.patches.split_kv_pool_patch import requested_sliding_blocks
+
+    return requested_sliding_blocks()
+
+
 def optional_perf_int(name: str) -> int:
     """Read an opt-in performance knob, and return 0 for anything unusable.
 
@@ -433,10 +440,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_KV_SPLIT_POOL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_KV_SPLIT_POOL")) or False
     ),
-    # Block ids of the sliding pool (S). The rule is in patches/split_kv_pool_patch.py.
-    "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS": lambda: (
-        maybe_convert_int(os.getenv("VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS")) or 4600
-    ),
+    # Block ids of the sliding pool (S). One parser: requested_sliding_blocks() in
+    # patches/split_kv_pool_patch.py (unset or empty is 4600; 0 or invalid raises).
+    "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS": lambda: _requested_sliding_blocks(),
     # Prefills that run at the same time, for the start-up check of S only.
     "VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS")) or 1
