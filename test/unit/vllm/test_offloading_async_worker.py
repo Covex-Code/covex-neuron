@@ -25,6 +25,7 @@ from offloading_async_utils import (  # noqa: F401
     snapshot,
     stand_in,
     store,
+    test_deadline,
     write_blocks,
 )
 

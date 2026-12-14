@@ -102,3 +102,18 @@ def write_blocks(rank, blocks, base: int = 0) -> None:
 
 def snapshot(rank, blocks) -> dict[int, torch.Tensor]:
     return {block: rank.page(block).clone() for block in blocks}
+
+
+@pytest.fixture(autouse=True)
+def test_deadline():
+    """Fail a test that hangs (a worker thread that never finishes) instead of waiting for it."""
+    import signal
+
+    def expired(signum, frame):
+        raise TimeoutError("the test did not finish in 60 s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, 60)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)

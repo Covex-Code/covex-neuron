@@ -26,8 +26,9 @@ of the library (nothing here was observed on a device):
 Tests steer it through ``CONTROL``: ``dma_budget`` (DMAs per call, slows a copy
 down), ``hold`` (no DMA progresses while it is set), ``fail_dma`` (the n-th DMA of a
 transfer fails, counted from 0 per transfer) and ``unobservable`` (finish raises the
-token the worker treats as "completion can no longer be observed"). ``CONTROL.log``
-lists every DMA in the order it ran.
+token the worker treats as "completion can no longer be observed"), plus per-transfer
+predicates (``can_progress``, ``fail_if``, ``unobservable_if``) and a per-DMA delay
+(``dma_delay_s``). ``CONTROL.log`` lists every DMA in the order it ran.
 
 This is not a performance model: a copy here is a memory copy.
 """
@@ -84,8 +85,21 @@ class Control:
     submits: list = field(default_factory=list)
     # Called before each DMA: ``on_dma(transfer id, to_host, dma index)``.
     on_dma: object = None
+    # Seconds each DMA takes (a sleep inside the op call that runs it).
+    dma_delay_s: float = 0.0
+    # ``can_progress(transfer)`` -> False keeps that transfer's DMAs from running (one rank
+    # held back while the others finish).
+    can_progress: object = None
+    # ``fail_if(transfer)`` -> True fails that transfer at its first DMA; ``unobservable_if`` likewise
+    # makes its finish raise the unobservable token.
+    fail_if: object = None
+    unobservable_if: object = None
 
     def reset(self) -> None:
+        self.fail_if = None
+        self.unobservable_if = None
+        self.dma_delay_s = 0.0
+        self.can_progress = None
         self.dma_budget = 1 << 30
         self.hold.clear()
         self.fail_dma = None
@@ -164,12 +178,19 @@ def _advance(transfer: _Transfer, budget: int) -> None:
     """Run up to ``budget`` DMAs of ``transfer`` (none while ``CONTROL.hold`` is set)."""
     if CONTROL.hold.is_set():
         return
+    if CONTROL.can_progress is not None and not CONTROL.can_progress(transfer):
+        return
     budget = min(budget, CONTROL.dma_budget)
     while budget > 0 and transfer.done < len(transfer.dmas) and transfer.error is None:
         index = transfer.done
         dma = transfer.dmas[index]
+        if CONTROL.dma_delay_s:
+            time.sleep(CONTROL.dma_delay_s)
         if CONTROL.on_dma is not None:
             CONTROL.on_dma(transfer.transfer_id, transfer.to_host, index)
+        if CONTROL.fail_if is not None and CONTROL.fail_if(transfer):
+            transfer.error = "injected transfer failure"
+            return
         if CONTROL.fail_dma is not None and index == CONTROL.fail_dma:
             transfer.error = f"injected DMA failure at DMA {index}"
             return
@@ -225,7 +246,9 @@ def _finish(transfer_id: int, timeout_ms: int = -1) -> bool:
     while True:
         with _LOCK:
             transfer = _get(transfer_id)
-            if CONTROL.unobservable:
+            if CONTROL.unobservable or (
+                CONTROL.unobservable_if is not None and CONTROL.unobservable_if(transfer)
+            ):
                 del _TRANSFERS[transfer_id]
                 raise RuntimeError(f"{UNOBSERVABLE}: completion of transfer {transfer_id} cannot be observed")
             _advance(transfer, 256)
