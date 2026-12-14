@@ -105,6 +105,7 @@ def gen_attention_decode_mask(
     local_filled_slots: Optional[Tensor] = None,
     dcp_active_mask: Optional[Tensor] = None,
     is_causal: bool = True,
+    tree_ancestor_mask: Optional[Tensor] = None,
 ) -> Tensor:
     """
     Generate an attention mask for token-generation (TKG).
@@ -140,36 +141,57 @@ def gen_attention_decode_mask(
 
     # DCP interleaved-cache prior mask. Block-KV stores this rank's owned prior
     # tokens tile-shuffled, so gate by each slot's sequential position (block-KV
-    # iota), not a flat arange; active token sits unshuffled at s_prior-1.
+    # iota), not a flat arange; active tokens sit unshuffled at the last
+    # s_active slots and use a causal [s_active, s_active] staircase (or
+    # bidirectional all-ones if is_causal=False) gated by dcp_active_mask so
+    # the active block is counted exactly once across the DCP group.
     if local_filled_slots is not None:
-        # Build via the gen_mask_tkg_hbm kernel (SBUF → HBM), same as the non-CP
-        # path: local_filled becomes pos_ids so the kernel's prior mask
-        # (iota < min_pos) equals (iota < local_filled), and the per-rank owner
-        # gate folds into active_mask. The torch build below is the fallback for
-        # when the kernel cannot run (can_run_kernel False: CPU without the NKI
-        # simulator, or kernels disabled). The NKI-simulator lane runs the kernel.
+        if tree_ancestor_mask is not None:
+            # tree_ancestor_mask: [bs, s_active, s_active] (query, key) -> [s_active (key), bs, q_head, s_active (query)]
+            active_mask = (
+                tree_ancestor_mask.to(torch.float32)
+                .permute(2, 0, 1)
+                .unsqueeze(2)
+                .expand(s_active, bs, q_head, s_active)
+                .contiguous()
+            )
+        else:
+            if is_causal:
+                active_2d = torch.triu(
+                    torch.ones(
+                        s_active, s_active, dtype=torch.float32, device=pos_ids.device
+                    )
+                )
+            else:
+                active_2d = torch.ones(
+                    s_active, s_active, dtype=torch.float32, device=pos_ids.device
+                )
+            active_mask = (
+                active_2d[:, None, None, :]
+                .expand(s_active, bs, q_head, s_active)
+                .contiguous()
+            )
+        if dcp_active_mask is not None:
+            dam = dcp_active_mask.to(torch.float32)
+            if dam.dim() == 2 and dam.shape == (bs, s_active):
+                active_mask = active_mask * dam.transpose(0, 1).view(
+                    s_active, bs, 1, 1
+                )
+            else:
+                active_mask = active_mask * dam.reshape(1, -1, 1, 1)
+
         if (
-            s_active == 1
-            and block_len > 0
+            block_len > 0
             and _can_use_kernel(pos_ids, bs, s_active, s_prior)
         ):
-            kernel_pos_ids = local_filled_slots.to(torch.float32).reshape(1, -1)
-            if kernel_pos_ids.shape[1] == 1 and bs > 1:
-                kernel_pos_ids = kernel_pos_ids.expand(1, bs)
-            active_mask = torch.ones(
-                s_active,
-                bs,
-                q_head,
-                s_active,
-                dtype=torch.float32,
-                device=pos_ids.device,
+            lf_2d = local_filled_slots.to(torch.float32).reshape(-1, 1)
+            if lf_2d.shape[0] == 1 and bs > 1:
+                lf_2d = lf_2d.expand(bs, 1)
+            kernel_pos_ids = (
+                lf_2d.expand(bs, s_active).reshape(1, bs * s_active).contiguous()
             )
-            if dcp_active_mask is not None:
-                active_mask = active_mask * dcp_active_mask.to(torch.float32).reshape(
-                    1, -1, 1, 1
-                )
             return _gen_mask_via_kernel(
-                kernel_pos_ids.contiguous(),
+                kernel_pos_ids,
                 bs,
                 q_head,
                 s_active,
@@ -180,52 +202,56 @@ def gen_attention_decode_mask(
             )
 
         if block_len > 0:
-            block_len = _resize_block_len(block_len, bs, q_head, s_active, s_prior)
+            resized_bl = _resize_block_len(block_len, bs, q_head, s_active, s_prior)
             seq_pos = _build_block_kv_iota(
-                s_prior, block_len, pos_ids.device, torch.float32
+                s_prior, resized_bl, pos_ids.device, torch.float32
             ).view(s_prior, 1)
         else:
+            resized_bl = 0
             seq_pos = torch.arange(
                 s_prior, device=pos_ids.device, dtype=torch.float32
             ).view(s_prior, 1)
-        slot_idx = torch.arange(
-            s_prior, device=pos_ids.device, dtype=torch.float32
-        ).view(s_prior, 1)
-        # [s_prior, 1] vs [1, bs_lf] broadcasts to a per-request threshold; a
-        # scalar local_filled_slots collapses bs_lf to 1 and reproduces the
-        # single-threshold mask exactly.
         lf = local_filled_slots.to(torch.float32).reshape(1, -1)
         prior_mask = (seq_pos < lf).float()
-        active_slots = (slot_idx >= (s_prior - s_active)).float()
-        if dcp_active_mask is not None:
-            active_slots = active_slots * dcp_active_mask.to(torch.float32).reshape(
-                1, -1
-            )
-        mask = (prior_mask + active_slots).clamp(max=1.0)
-        # [s_prior, bs_lf, 1, 1] → full shape. bs_lf is 1 (broadcast) or bs.
         mask = (
-            mask.view(s_prior, mask.shape[1], 1, 1)
+            prior_mask.view(s_prior, prior_mask.shape[1], 1, 1)
             .expand(s_prior, bs, q_head, s_active)
             .contiguous()
         )
+        for k in range(s_active):
+            seq_slot = s_prior - s_active + k
+            lin_idx = (
+                _seq_pos_to_linear_idx(seq_slot, resized_bl)
+                if resized_bl > 0
+                else seq_slot
+            )
+            mask[lin_idx, :, :, :] = active_mask[k, :, :, :]
         return mask
 
     # Build the active-token sub-mask over the two s_active dims (dim 0 and 3).
     # Causal (default): triu staircase among active tokens. Non-causal (DFlash):
-    # all-ones, so the active block attends bidirectionally.
-    if is_causal:
-        active = torch.triu(
-            torch.ones(s_active, s_active, dtype=torch.float32, device=pos_ids.device)
+    # all-ones. Tree verification: per-request tree_ancestor_mask [bs, s_active, s_active].
+    if tree_ancestor_mask is not None:
+        active_mask = (
+            tree_ancestor_mask.to(torch.float32)
+            .permute(2, 0, 1)
+            .unsqueeze(2)
+            .expand(s_active, bs, q_head, s_active)
+            .contiguous()
         )
     else:
-        active = torch.ones(
-            s_active, s_active, dtype=torch.float32, device=pos_ids.device
+        if is_causal:
+            active = torch.triu(
+                torch.ones(s_active, s_active, dtype=torch.float32, device=pos_ids.device)
+            )
+        else:
+            active = torch.ones(
+                s_active, s_active, dtype=torch.float32, device=pos_ids.device
+            )
+        # Broadcast to [s_active, bs, q_head, s_active]
+        active_mask = (
+            active[:, None, None, :].expand(s_active, bs, q_head, s_active).contiguous()
         )
-
-    # Broadcast to [s_active, bs, q_head, s_active]
-    active_mask = (
-        active[:, None, None, :].expand(s_active, bs, q_head, s_active).contiguous()
-    )
 
     # SWA + s_active > 1: NKI mask kernel now supports per-token start bounds.
     if _can_use_kernel(pos_ids, bs, s_active, s_prior):

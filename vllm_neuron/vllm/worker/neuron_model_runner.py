@@ -990,6 +990,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if self._dcp_size > 1
             else 1
         )
+        bucket_ratio = neuron_config_dict.get("num_batched_tokens_bucket_ratio")
+        if bucket_ratio is None:
+            env_ratio = envs.VLLM_NEURON_NUM_BATCHED_TOKENS_BUCKET_RATIO
+            bucket_ratio = env_ratio if env_ratio > 1.0 else None
         self.neuron_config.num_batched_tokens_buckets = (
             resolve_num_batched_tokens_buckets(
                 self.max_num_batched_tokens,
@@ -998,6 +1002,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 auto_buckets=auto_num_batched_tokens_buckets,
                 dcp_stride=dcp_stride,
                 default_step=neuron_config_dict.get("num_batched_tokens_bucket_step"),
+                bucket_ratio=bucket_ratio,
             )
         )
 
@@ -1899,6 +1904,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self.vllm_config.model_config.hf_config,
                     self.neuron_config,
                 )
+
+        # Initialize model-specific runtime process groups outside the meta
+        # device context and before weight loading, graph extraction, or warmup.
+        initializer = getattr(self.model, "initialize_runtime_process_groups", None)
+        if initializer is not None:
+            initializer()
 
         # Generic --convert seam: retype any *ForCausalLM into a pooling model
         # here. See pooling_adapter.as_neuron_pooling_model.

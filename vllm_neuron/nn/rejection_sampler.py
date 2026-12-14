@@ -195,3 +195,293 @@ def rejection_sampler(
     )
 
     return result
+
+
+def _distributed_argmax_sharded(
+    scores: torch.Tensor,
+    tp_group=None,
+    tp_rank: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SPMD-safe distributed argmax over vocab-sharded ``scores`` ``[T, V_shard]``.
+
+    Returns global token IDs ``[T]`` int32 with zero host round-trips.
+    """
+    import torch.distributed as dist
+
+    T, V_shard = scores.shape
+    local_vals, local_idx = scores.max(dim=-1)  # [T], [T]
+    if tp_group is None:
+        return local_idx.to(torch.int32)
+
+    pg = getattr(tp_group, "device_group", tp_group)
+    world_size = getattr(tp_group, "world_size", dist.get_world_size(pg))
+    if world_size <= 1:
+        return local_idx.to(torch.int32)
+
+    rank_t = (
+        tp_rank.to(torch.int64).reshape(1)
+        if tp_rank is not None
+        else tp_group.rank_in_group_tensor.to(torch.int64).reshape(1)
+    )
+    global_idx = local_idx.to(torch.int64) + rank_t * V_shard
+
+    # All-reduce MAX of local_vals to find global maximum value per row
+    global_max = local_vals.clone()
+    dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=pg)
+
+    # Only the winning shard(s) contribute their global index; take MAX for deterministic tie-break
+    is_winner = local_vals >= global_max
+    winner_idx = torch.where(
+        is_winner, global_idx, torch.full_like(global_idx, -1)
+    )
+    dist.all_reduce(winner_idx, op=dist.ReduceOp.MAX, group=pg)
+    return winner_idx.to(torch.int32)
+
+
+@torch.no_grad()
+def probabilistic_rejection_sampler(
+    spec_decode_metadata: SpecDecodeMetadata,
+    logits: torch.Tensor,  # [num_target_tokens, V_shard]
+    sampling_params: torch.Tensor | None = None,  # [num_target_tokens, 3] -> [top_k, top_p, temp]
+    tp_group=None,
+    tp_rank: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """On-device probabilistic rejection sampler over vocab-sharded logits.
+
+    Supports ``temperature > 0`` (and optional ``top_k`` / ``top_p``) for
+    greedy-drafter (``q = delta_x``, e.g. N-gram / EAGLE) verification with
+    zero host round-trips:
+
+    1. Scales ``l = logits.float() / tau`` and computes distributed row-max
+       ``m_j`` via ``all_reduce(MAX)``.
+    2. Computes ``Z_local = exp(l - m_j).sum(-1, keepdim=True)`` and local
+       drafted-token ``exp(l_{x_j} - m_j)`` on its owning vocab shard
+       ``(x_j // V_shard) == tp_rank``; combines both in ONE ``[T, 2]``
+       ``all_reduce(SUM)``.
+    3. Draws ``u ~ U(0, 1)`` on-device, accepts draft ``x_j`` iff
+       ``u < p(x_j)``, and finds the first rejection ``r_i``.
+    4. Samples the correction token from ``p \\ {x_{r_i}}`` via masked
+       Gumbel-max (``l_v + G_v`` with ``v = x_{r_i}`` masked to ``-inf`` on its
+       owning shard) + distributed argmax, and samples bonus tokens from full
+       ``p`` via Gumbel-max + distributed argmax.
+
+    For greedy rows (``tau <= 0``), falls back cleanly to exact greedy target
+    comparison (``draft == argmax(logits)``).
+
+    Returns:
+        ``[batch_size, max_spec_len + 1]`` int32 with ``-1`` beyond the
+        rejection boundary (or bonus token if all drafts accepted).
+    """
+    import torch.distributed as dist
+
+    assert spec_decode_metadata.max_spec_len <= MAX_SPEC_LEN
+    device = logits.device
+    T, V_shard = logits.shape
+    max_spec_len = spec_decode_metadata.max_spec_len
+    draft_ids = spec_decode_metadata.draft_token_ids
+    cu = spec_decode_metadata.cu_num_draft_tokens
+    batch_size = cu.shape[0]
+
+    pg = getattr(tp_group, "device_group", tp_group) if tp_group is not None else None
+    world_size = (
+        getattr(tp_group, "world_size", dist.get_world_size(pg))
+        if tp_group is not None
+        else 1
+    )
+    if world_size > 1:
+        rank_t = (
+            tp_rank.to(torch.int64).reshape(1)
+            if tp_rank is not None
+            else tp_group.rank_in_group_tensor.to(torch.int64).reshape(1)
+        )
+    else:
+        rank_t = torch.zeros(1, dtype=torch.int64, device=device)
+
+    # Extract per-row temperature (default 1.0 if sampling_params is None)
+    if sampling_params is not None:
+        if sampling_params.shape[0] == T:
+            temp = sampling_params[:, 2].float()
+        else:
+            # Broadcast per-request sampling_params [batch_size, 3] to [T]
+            temp = sampling_params[:, 2].float().repeat_interleave(max_spec_len + 1)[:T]
+    else:
+        temp = torch.ones(T, dtype=torch.float32, device=device)
+
+    is_greedy_row = temp <= 1e-6
+    safe_tau = torch.where(is_greedy_row, torch.ones_like(temp), temp).unsqueeze(-1)
+    l = logits.float() / safe_tau  # [T, V_shard]
+
+    # Step 1: Distributed row-max m_j [T, 1]
+    row_max = l.max(dim=-1, keepdim=True).values
+    if world_size > 1:
+        dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=pg)
+
+    # Map each target position in [0, T) to its corresponding draft token (0 for bonus slots)
+    batch_idx = torch.arange(batch_size, device=device)
+    pos = torch.arange(max_spec_len, device=device).unsqueeze(0)  # [1, max_spec_len]
+    num_drafts = torch.diff(
+        cu, prepend=torch.zeros(1, device=device, dtype=cu.dtype)
+    )  # [batch_size]
+    valid = pos < num_drafts.unsqueeze(1)  # [batch_size, max_spec_len]
+    cu_start = torch.cat(
+        [torch.zeros(1, device=device, dtype=cu.dtype), cu[:-1]]
+    )  # [batch_size]
+    draft_idx = (cu_start.unsqueeze(1) + pos).clamp(max=max(0, draft_ids.shape[0] - 1))
+    drafts_2d = torch.where(valid, draft_ids[draft_idx], PLACEHOLDER_TOKEN_ID)
+    target_idx = (cu_start.unsqueeze(1) + batch_idx.unsqueeze(1) + pos).clamp(
+        max=T - 1
+    )
+
+    # Build flat draft token ID per target row [T] (-1 for bonus/unused rows).
+    # Scatter invalid entries into a sentinel slot at index T, then slice [:T]
+    # (100% branchless for torch.compile fullgraph traceability).
+    row_draft_padded = torch.full(
+        (T + 1,), PLACEHOLDER_TOKEN_ID, dtype=torch.int64, device=device
+    )
+    valid_flat = valid.reshape(-1)
+    t_idx_flat = target_idx.reshape(-1)
+    d_tok_flat = drafts_2d.reshape(-1).to(torch.int64)
+    safe_idx = torch.where(valid_flat, t_idx_flat, torch.full_like(t_idx_flat, T))
+    safe_tok = torch.where(
+        valid_flat, d_tok_flat, torch.full_like(d_tok_flat, PLACEHOLDER_TOKEN_ID)
+    )
+    row_draft_padded.scatter_(0, safe_idx, safe_tok)
+    row_draft = row_draft_padded[:T]
+
+    # Step 2: Local Z and local drafted-token exp(l_{x_j} - m_j), reduced in ONE [T, 2] all_reduce
+    exp_l = torch.exp(l - row_max)  # [T, V_shard]
+    z_local = exp_l.sum(dim=-1, keepdim=True)  # [T, 1]
+
+    owner_rank = torch.div(row_draft, V_shard, rounding_mode="floor")
+    is_owner = (row_draft >= 0) & (owner_rank == rank_t)
+    local_col = (row_draft % V_shard).clamp(min=0, max=V_shard - 1).unsqueeze(-1)
+    gathered_exp = torch.gather(exp_l, 1, local_col)
+    exp_draft_local = torch.where(
+        is_owner.unsqueeze(-1), gathered_exp, torch.zeros_like(gathered_exp)
+    )
+
+    packed_stats = torch.cat([z_local, exp_draft_local], dim=-1).contiguous()  # [T, 2]
+    if world_size > 1:
+        dist.all_reduce(packed_stats, op=dist.ReduceOp.SUM, group=pg)
+    z_total = packed_stats[:, 0]
+    exp_draft_total = packed_stats[:, 1]
+    p_draft = exp_draft_total / (z_total + 1e-20)  # [T]
+
+    # Step 3: Sample bonus tokens (unmasked Gumbel-max) & correction tokens (masked Gumbel-max)
+    eps = 1e-10
+    u_gumbel = torch.rand(
+        (T, V_shard), dtype=torch.float32, device=device, generator=generator
+    ).clamp(min=eps, max=1.0 - eps)
+    gumbel = -torch.log(-torch.log(u_gumbel))
+
+    # Full p sample (used for bonus tokens and greedy comparison)
+    full_scores = torch.where(is_greedy_row.unsqueeze(-1), l, l + gumbel)
+    full_sampled = _distributed_argmax_sharded(full_scores, tp_group=tp_group, tp_rank=tp_rank)
+
+    # Residual p \ {x_j} sample via masked Gumbel-max (mask v == x_j on its owning shard)
+    vocab_local = torch.arange(V_shard, dtype=torch.int64, device=device).unsqueeze(0)
+    mask_draft = is_owner.unsqueeze(-1) & (vocab_local == local_col)
+    residual_scores = torch.where(
+        mask_draft, torch.full_like(full_scores, float("-inf")), full_scores
+    )
+    residual_sampled = _distributed_argmax_sharded(
+        residual_scores, tp_group=tp_group, tp_rank=tp_rank
+    )
+    # For greedy rows, correction token is simply the greedy argmax (full_sampled)
+    correction_tokens = torch.where(is_greedy_row, full_sampled, residual_sampled)
+
+    # Step 4: Per-position acceptance decision u < p_draft (or exact match for greedy rows)
+    u_accept = torch.rand(
+        (batch_size, max_spec_len),
+        dtype=torch.float32,
+        device=device,
+        generator=generator,
+    )
+    if world_size > 1:
+        # Broadcast u_accept from rank 0 so all TP ranks agree on accept/reject decisions
+        dist.broadcast(u_accept, src=tp_group.ranks[0] if hasattr(tp_group, "ranks") else 0, group=pg)
+
+    p_draft_2d = p_draft[target_idx]
+    greedy_2d = is_greedy_row[target_idx]
+    full_2d = full_sampled[target_idx]
+    corr_2d = correction_tokens[target_idx]
+
+    prob_accept = u_accept < p_draft_2d
+    greedy_accept = drafts_2d == full_2d
+    matches = torch.where(greedy_2d, greedy_accept, prob_accept) & valid
+
+    # Step 5: Assemble [batch_size, max_spec_len + 1] output
+    mismatches_with_sentinel = torch.cat(
+        [~matches, torch.ones(batch_size, 1, device=device, dtype=torch.bool)], dim=1
+    )
+    first_mismatch_pos = mismatches_with_sentinel.float().argmax(dim=1)
+    pos_indices = torch.arange(max_spec_len, device=device).unsqueeze(0)
+    strictly_accepted = (pos_indices < first_mismatch_pos.unsqueeze(1)) & valid
+    boundary = (pos_indices == first_mismatch_pos.unsqueeze(1)) & valid
+    output = torch.where(
+        strictly_accepted,
+        drafts_2d.to(torch.int32),
+        torch.where(boundary, corr_2d.to(torch.int32), PLACEHOLDER_TOKEN_ID),
+    )
+
+    bonus_tokens = full_sampled[cu + batch_idx]
+    all_accepted = (matches & valid).all(dim=1)
+    result = torch.cat(
+        [
+            output,
+            torch.full(
+                (batch_size, 1), PLACEHOLDER_TOKEN_ID, device=device, dtype=torch.int32
+            ),
+        ],
+        dim=1,
+    )
+    result[batch_idx, num_drafts.long()] = torch.where(
+        all_accepted, bonus_tokens.to(torch.int32), PLACEHOLDER_TOKEN_ID
+    )
+    return result
+
+
+@torch.no_grad()
+def tree_rejection_sampler(
+    tree_parent_indices: torch.Tensor,  # [batch_size, S] int64 (-1 for root at col 0)
+    draft_token_ids: torch.Tensor,  # [batch_size, S] int32 (col 0 = root / last accepted token)
+    target_token_ids: torch.Tensor,  # [batch_size, S] int32 (target sampled token at each node)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract the longest accepted root-to-leaf path + bonus token for token-tree verification.
+
+    Node ``j > 0`` with parent ``p = tree_parent_indices[b, j]`` is accepted iff
+    its parent is accepted AND ``draft_token_ids[b, j] == target_token_ids[b, p]``.
+    Returns:
+        ``(accepted_tokens [batch_size, max_depth + 1] int32, accepted_node_indices [batch_size, max_depth + 1] int32)``
+        padded with ``PLACEHOLDER_TOKEN_ID = -1``.
+    """
+    B, S = draft_token_ids.shape
+    device = draft_token_ids.device
+    accepted_paths = torch.full((B, S + 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device)
+    accepted_nodes = torch.full((B, S + 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device)
+
+    for b in range(B):
+        parents = tree_parent_indices[b].tolist()
+        drafts = draft_token_ids[b].tolist()
+        targets = target_token_ids[b].tolist()
+
+        # Root (node 0) is always active; trace longest matching chain from root
+        valid_chain: dict[int, list[int]] = {0: [0]}
+        best_chain = [0]
+        for j in range(1, S):
+            p = int(parents[j])
+            if p in valid_chain and drafts[j] == targets[p]:
+                chain = valid_chain[p] + [j]
+                valid_chain[j] = chain
+                if len(chain) > len(best_chain):
+                    best_chain = chain
+
+        # Emit accepted draft tokens along best_chain[1:] + bonus target token at leaf
+        out_tokens = [drafts[node] for node in best_chain[1:]] + [targets[best_chain[-1]]]
+        for k, tok in enumerate(out_tokens):
+            accepted_paths[b, k] = int(tok)
+        for k, node in enumerate(best_chain):
+            accepted_nodes[b, k] = int(node)
+
+    return accepted_paths, accepted_nodes

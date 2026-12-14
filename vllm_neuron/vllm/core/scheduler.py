@@ -8,6 +8,7 @@ bucket-aware admission control.
 """
 
 import logging
+import math
 from collections import deque
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -228,11 +229,48 @@ class NeuronScheduler(Scheduler):
         self._jf_total_injections: int = 0
         self._jf_total_tokens_injected: int = 0
 
-        # Get max_jump_forward_tokens from config
+        # Get NeuronConfig scheduling knobs (with env overrides)
         neuron_config = vllm_config.additional_config.get("neuron_config", {})
-        self.max_jump_forward_tokens: int = NeuronConfig.from_dict(
-            neuron_config
-        ).max_jump_forward_tokens
+        parsed_nc = NeuronConfig.from_dict(neuron_config)
+        self.max_jump_forward_tokens: int = parsed_nc.max_jump_forward_tokens
+
+        env_q = envs.VLLM_NEURON_PREFILL_STALL_TARGET_QUANTILE
+        self.prefill_stall_target_quantile: float = (
+            env_q if env_q > 0.0 else parsed_nc.prefill_stall_target_quantile
+        )
+        env_chunk_cap = envs.VLLM_NEURON_PREFILL_MAX_CHUNK_TOKENS_UNDER_DECODE
+        self.prefill_max_chunk_tokens_under_decode: int | None = (
+            env_chunk_cap
+            if env_chunk_cap > 0
+            else parsed_nc.prefill_max_chunk_tokens_under_decode
+        )
+        self.prefill_stall_max_burst: float = parsed_nc.prefill_stall_max_burst
+        self._prefill_stall_credits: float = 1.0
+
+        self.enable_srpt_prefill: bool = (
+            parsed_nc.enable_srpt_prefill or envs.VLLM_NEURON_ENABLE_SRPT_PREFILL
+        )
+        self.srpt_max_deferrals: int = (
+            envs.VLLM_NEURON_SRPT_MAX_DEFERRALS
+            if envs.VLLM_NEURON_ENABLE_SRPT_PREFILL
+            else parsed_nc.srpt_max_deferrals
+        )
+        self._srpt_deferral_counts: dict[str, int] = {}
+        self.enable_equal_tail_chunking: bool = (
+            parsed_nc.enable_equal_tail_chunking
+            or envs.VLLM_NEURON_ENABLE_EQUAL_TAIL_CHUNKING
+        )
+        # Wave 2 (Opt 8 & 9): Ride-along mixed prefill-in-decode & length-aware batching
+        self.enable_prefill_ride_along: bool = parsed_nc.enable_prefill_ride_along
+        self.ride_along_token_ceiling: int = parsed_nc.ride_along_token_ceiling
+        self.min_ride_along_tokens: int = parsed_nc.min_ride_along_tokens
+        self.enable_length_aware_batching: bool = (
+            parsed_nc.enable_length_aware_batching
+        )
+        self._active_ride_along_step: bool = False
+        self._decode_ctx_buckets: list[int] = list(
+            parsed_nc.decode_context_length_buckets or []
+        )
 
         #  Roll back so upstream base update_from_output can re-accept [jf.., bonus].
         if self.max_jump_forward_tokens > 0:
@@ -267,6 +305,10 @@ class NeuronScheduler(Scheduler):
         dcp_stride = (
             dcp_size * vllm_config.cache_config.block_size if dcp_size > 1 else 1
         )
+        bucket_ratio = neuron_config.get("num_batched_tokens_bucket_ratio")
+        if bucket_ratio is None:
+            env_ratio = envs.VLLM_NEURON_NUM_BATCHED_TOKENS_BUCKET_RATIO
+            bucket_ratio = env_ratio if env_ratio > 1.0 else None
         self.num_batched_tokens_buckets = resolve_num_batched_tokens_buckets(
             max_num_batched_tokens,
             configured_buckets=neuron_config.get("num_batched_tokens_buckets"),
@@ -274,6 +316,7 @@ class NeuronScheduler(Scheduler):
             auto_buckets=auto_num_batched_tokens_buckets,
             dcp_stride=dcp_stride,
             default_step=neuron_config.get("num_batched_tokens_bucket_step"),
+            bucket_ratio=bucket_ratio,
         )
 
         if user_set_num_batched_tokens_buckets:
@@ -1049,7 +1092,12 @@ class NeuronScheduler(Scheduler):
                     continue
 
                 prefill_count += 1
-                padded_tokens = self._calculate_padded_count(num_tokens)
+                if self.enable_prefill_ride_along and self._active_ride_along_step:
+                    # Ride-along prefill shares the replicated mixed-decode bucket (<= 128);
+                    # do not pad it up to a dedicated SP prefill bucket.
+                    padded_tokens = num_tokens
+                else:
+                    padded_tokens = self._calculate_padded_count(num_tokens)
                 padding_added = padded_tokens - num_tokens
 
                 # Store padded count separately
@@ -1116,13 +1164,16 @@ class NeuronScheduler(Scheduler):
                 bucket_name=bucket_name,
             ).observe(decode_count)
 
-        # Safety check: Neuron requires prefill and decode to be separate
+        # Safety check: Neuron requires prefill and decode to be separate,
+        # EXCEPT when Opt 8's validated ride-along mixed step is active (1
+        # prefill chunk riding along inside a replicated decode batch <= 128).
         if prefill_count > 0 and decode_count > 0:
-            raise RuntimeError(
-                f"Neuron constraint violated: Mixed prefill ({prefill_count}) "
-                f"and decode ({decode_count}) in the same batch. This indicates a bug "
-                "in the scheduling logic."
-            )
+            if not (self.enable_prefill_ride_along and self._active_ride_along_step and prefill_count == 1):
+                raise RuntimeError(
+                    f"Neuron constraint violated: Mixed prefill ({prefill_count}) "
+                    f"and decode ({decode_count}) in the same batch. This indicates a bug "
+                    "in the scheduling logic."
+                )
 
         # Log cumulative statistics periodically
         if self.log_stats and self.total_scheduled_tokens > 0:
@@ -1135,6 +1186,109 @@ class NeuronScheduler(Scheduler):
             )
 
         return scheduler_output
+
+    def _stall_credit_refill(self) -> float:
+        """Per-decode-step credit refill for target stall quantile ``q``.
+
+        For target quantile ``q`` (e.g. ``0.10`` for P90), we interleave
+        ``m = max(1, ceil(1 / q) - 1)`` decode steps per prefill chunk (e.g.
+        ``m = 9`` for ``q = 0.10`` -> 1 prefill chunk + 9 decode steps = 10%
+        stalled steps). Refilling ``1.0 / m`` per decode step guarantees that
+        after exactly ``m`` decode steps, credits reach ``>= 1.0`` for the next
+        prefill chunk.
+        """
+        q = self.prefill_stall_target_quantile
+        if q <= 0.0:
+            return 0.0
+        if q >= 1.0:
+            return 1.0
+        m = max(1, math.ceil(1.0 / q) - 1)
+        return 1.0 / m
+
+    def _context_bucket_tier(self, num_tokens: int) -> int:
+        """Return index of the smallest decode_context_length_bucket >= num_tokens."""
+        if not self._decode_ctx_buckets:
+            return 0
+        for idx, b in enumerate(self._decode_ctx_buckets):
+            if num_tokens <= b:
+                return idx
+        return len(self._decode_ctx_buckets)
+
+    def _compute_ride_along_budget(self, num_running_decodes: int) -> int:
+        """Compute even-aligned ride-along prefill token budget ``C_r`` for Opt 8."""
+        if not self.enable_prefill_ride_along or num_running_decodes <= 0:
+            return 0
+        b_padded = get_bucket_for_count(num_running_decodes, self.num_seqs_buckets)
+        num_spec = int(getattr(self, "num_spec_tokens", 0) or 0)
+        s_dec = 1 + num_spec
+        raw_cr = self.ride_along_token_ceiling - b_padded * s_dec
+        # Even-align for fp8_packed_kv pair writes
+        c_r = (raw_cr // 2) * 2
+        return c_r if c_r >= self.min_ride_along_tokens else 0
+
+    def _select_srpt_from_holdback(self) -> None:
+        """Move admissible waiting requests from ``holdback_queue`` into
+        ``self.waiting`` ordered by Shortest Remaining Prefill Tokens (SRPT),
+        with an anti-starvation deferral cap (``srpt_max_deferrals``).
+        """
+        if not self.holdback_queue:
+            return
+        admissible: list[tuple[int, Request]] = []
+        for idx, req in enumerate(self.holdback_queue):
+            if self.can_schedule(req):
+                admissible.append((idx, req))
+        if not admissible:
+            return
+
+        # Anti-starvation: if any admissible request reached max deferrals, pick
+        # the earliest such request immediately.
+        starved = [
+            (idx, req)
+            for idx, req in admissible
+            if self._srpt_deferral_counts.get(req.request_id, 0)
+            >= self.srpt_max_deferrals
+        ]
+        if starved:
+            chosen_idx, chosen_req = starved[0]
+        else:
+            chosen_idx, chosen_req = min(
+                admissible,
+                key=lambda item: (
+                    max(0, item[1].num_prompt_tokens - item[1].num_computed_tokens),
+                    item[0],
+                ),
+            )
+
+        # Increment deferral count for any earlier request in holdback_queue
+        # that was skipped in favor of chosen_req.
+        for idx in range(chosen_idx):
+            skipped_id = self.holdback_queue[idx].request_id
+            self._srpt_deferral_counts[skipped_id] = (
+                self._srpt_deferral_counts.get(skipped_id, 0) + 1
+            )
+        self._srpt_deferral_counts.pop(chosen_req.request_id, None)
+
+        # Remove chosen_req from holdback_queue and place at head of self.waiting.
+        del self.holdback_queue[chosen_idx]
+        self.waiting.append(chosen_req)
+
+    def _compute_equal_tail_chunk_budget(
+        self, req: Request, chunk_cap: int
+    ) -> int:
+        """Return equal-tail chunk token budget for ``req`` under ``chunk_cap``.
+
+        For ``R = num_prompt_tokens - num_computed_tokens`` remaining uncached
+        tokens, instead of front-loading ``chunk_cap, ..., tiny_remainder``,
+        target ``ceil(R / ceil(R / chunk_cap))`` rounded up to the smallest
+        compiled prefill bucket (clamped to ``chunk_cap``).
+        """
+        remaining = max(0, req.num_prompt_tokens - req.num_computed_tokens)
+        if remaining <= chunk_cap or chunk_cap <= 0:
+            return chunk_cap
+        num_chunks = math.ceil(remaining / chunk_cap)
+        target = math.ceil(remaining / num_chunks)
+        bucket = get_bucket_for_count(target, self.num_batched_tokens_buckets)
+        return min(bucket, chunk_cap)
 
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
@@ -1169,20 +1323,58 @@ class NeuronScheduler(Scheduler):
         while self.waiting:
             self.holdback_queue.append(self.waiting.popleft())
 
-        # Step 2: Selectively restore based on can_schedule()
+        # Decide the KV-admission hold once, right after Step 1 and before any
+        # reordering: _hold_blocked_prefill() compares holdback_queue[0] with the
+        # head recorded when the prompt failed admission (and advances its hold
+        # counter), so it must see the queue in that same order. Reordering first
+        # could move another prompt to the head, clear the hold spuriously and
+        # re-run the hidden-decode prefill step that cannot get KV blocks.
         hold_prefills = self.kv_cache_overcommit and self._hold_blocked_prefill()
-        while self.holdback_queue and not hold_prefills:
-            if self.can_schedule(self.holdback_queue[0]):
-                self.waiting.append(self.holdback_queue.popleft())
-            else:
-                # Stop to preserve priority order
-                break
+
+        # Length-aware admission ordering (Opt 9): prefer waiting prompts in the
+        # same decode_context_length_bucket tier as the currently running decodes.
+        # Skipped while a blocked prompt is held so it keeps its place at the head.
+        if (
+            not hold_prefills
+            and self.enable_length_aware_batching
+            and not self.enable_srpt_prefill
+            and len(self.holdback_queue) > 1
+            and self.running
+        ):
+            running_max_tier = max(
+                self._context_bucket_tier(r.num_computed_tokens) for r in self.running
+            )
+            reordered = sorted(
+                enumerate(self.holdback_queue),
+                key=lambda item: (
+                    abs(self._context_bucket_tier(item[1].num_prompt_tokens) - running_max_tier),
+                    item[0],
+                ),
+            )
+            self.holdback_queue = deque(req for _, req in reordered)
+
+        # Step 2: Selectively restore based on can_schedule()
+        if not hold_prefills and self.enable_srpt_prefill and len(self.holdback_queue) > 1:
+            self._select_srpt_from_holdback()
+        else:
+            while self.holdback_queue and not hold_prefills:
+                if self.can_schedule(self.holdback_queue[0]):
+                    self.waiting.append(self.holdback_queue.popleft())
+                else:
+                    # Stop to preserve priority order
+                    break
 
         # Step 3: Separate prefill/decode. Upstream can promote ready
         # structured-output grammar requests from skipped_waiting in this step.
         has_ready_structured_output_waiting = self._has_ready_structured_output_waiter()
         has_structured_output_waiting = self._has_structured_output_waiter()
         has_prefill_waiting = bool(self.waiting) or has_ready_structured_output_waiting
+        running_decodes = [
+            req for req in self.running if not self._is_prefill_request(req)
+        ]
+        running_prefills = [
+            req for req in self.running if self._is_prefill_request(req)
+        ]
         can_start_prefill = (
             has_prefill_waiting
             and not hold_prefills  # a held prompt: keep decoding, start no other prefill
@@ -1190,17 +1382,113 @@ class NeuronScheduler(Scheduler):
             and not self.has_prefill_in_running
             and self._kv_in_use() < self._max_kv_concurrent
         )
+
+        # Work-conserving P90 stall-budget interleave controller:
+        # - When running_decodes == 0: work-conserving (run prefill back-to-back
+        #   at full max_num_batched_tokens without consuming credits).
+        # - When running_decodes > 0 and prefill_stall_target_quantile > 0:
+        #   allow a prefill step (3.1 in-flight chunk OR 3.2 new waiter) only
+        #   when _prefill_stall_credits >= 1.0; otherwise pause prefill (even
+        #   mid-chunked-prefill!), run a decode step, and refill credits.
+        stall_budget_active = (
+            self.prefill_stall_target_quantile > 0.0 and len(running_decodes) > 0
+        )
+        stall_paused_prefill = False
+        stall_spent_credit = False
+        if stall_budget_active and (self.has_prefill_in_running or can_start_prefill):
+            if self._prefill_stall_credits >= 1.0 - 1e-9:
+                self._prefill_stall_credits = max(
+                    0.0, self._prefill_stall_credits - 1.0
+                )
+                stall_spent_credit = True
+            else:
+                stall_paused_prefill = True
+
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
+        token_budget_override: int | None = None
         new_prefill_step = False
-        if self.has_prefill_in_running:
+        self._active_ride_along_step = False
+
+        # Opt 8: Stall-free Ride-Along mixed prefill-in-decode step.
+        # Active when running_decodes > 0, ride-along budget C_r >= min_ride_along_tokens,
+        # and either stall-budget paused a prefill OR a ready prompt fits entirely in C_r.
+        ride_along_cr = self._compute_ride_along_budget(len(running_decodes))
+        candidate_ra = (
+            running_prefills[0]
+            if running_prefills
+            else (self.waiting[0] if (can_start_prefill and self.waiting) else None)
+        )
+        ra_remaining = (
+            max(0, candidate_ra.num_prompt_tokens - candidate_ra.num_computed_tokens)
+            if candidate_ra is not None
+            else 0
+        )
+        use_ride_along = (
+            ride_along_cr > 0
+            and candidate_ra is not None
+            and not has_structured_output_waiting
+            and (stall_paused_prefill or (0 < ra_remaining <= ride_along_cr))
+        )
+        if use_ride_along:
+            self._active_ride_along_step = True
+            # Keep running_decodes AND up to 1 ride-along prefill visible;
+            # cap token budget to running_decodes*(1+spec) + ride_along_cr <= ceiling.
+            num_spec = int(getattr(self, "num_spec_tokens", 0) or 0)
+            token_budget_override = len(running_decodes) * (1 + num_spec) + min(
+                ride_along_cr, ra_remaining
+            )
+            if running_prefills:
+                running_holdback = running_prefills[1:]
+                self.running = running_decodes + running_prefills[:1]
+                while self.waiting:
+                    self.holdback_queue.appendleft(self.waiting.pop())
+            else:
+                # Keep exactly 1 waiting prompt visible for ride-along admission
+                first_waiter = self.waiting.popleft()
+                while self.waiting:
+                    self.holdback_queue.appendleft(self.waiting.pop())
+                self.waiting.append(first_waiter)
+                self.running = running_decodes
+                max_num_running_reqs_override = min(
+                    self.max_num_running_reqs, len(running_decodes) + 1
+                )
+            if stall_spent_credit:
+                # Ride-along does not stall decodes -> refund any spent stall credit
+                self._prefill_stall_credits = min(
+                    self.prefill_stall_max_burst, self._prefill_stall_credits + 1.0
+                )
+                stall_spent_credit = False
+            logger.debug(
+                "Ride-along mixed decode+prefill: %d decode(s) + 1 prefill (C_r=%d, rem=%d)",
+                len(running_decodes),
+                ride_along_cr,
+                ra_remaining,
+            )
+        elif stall_paused_prefill:
+            # Pause both in-flight chunked prefills and waiting prefills to run
+            # a decode step for running_decodes, preserving exact capacity &
+            # AsyncScheduler placeholder accounting via running_holdback.
+            running_holdback = running_prefills
+            self.running = running_decodes
+            while self.waiting:
+                self.holdback_queue.appendleft(self.waiting.pop())
+            if (
+                has_ready_structured_output_waiting
+                and len(self.running) < self.max_num_running_reqs
+            ):
+                max_num_running_reqs_override = len(self.running)
+            logger.debug(
+                "Stall-budget interleave: pausing %d in-flight prefill(s) and "
+                "waiting prefills (credits=%.3f < 1.0); running %d decode(s)",
+                len(running_holdback),
+                self._prefill_stall_credits,
+                len(self.running),
+            )
+        elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
-            running_holdback = [
-                req for req in self.running if not self._is_prefill_request(req)
-            ]
-            self.running = [
-                req for req in self.running if self._is_prefill_request(req)
-            ]
+            running_holdback = running_decodes
+            self.running = running_prefills
             if has_structured_output_waiting:
                 max_num_running_reqs_override = len(self.running)
             logger.debug(
@@ -1273,6 +1561,36 @@ class NeuronScheduler(Scheduler):
                 max_num_running_reqs_override,
             )
 
+        # Compute optional prefill chunk token budget override:
+        # 1) Cap to prefill_max_chunk_tokens_under_decode while running_decodes > 0
+        # 2) Apply equal-tail chunk sizing when enabled
+        is_prefill_step = (
+            not self._active_ride_along_step
+            and not stall_paused_prefill
+            and (self.has_prefill_in_running or new_prefill_step)
+        )
+        if is_prefill_step and hasattr(self, "max_num_scheduled_tokens"):
+            effective_cap = self.max_num_scheduled_tokens
+            if (
+                len(running_decodes) > 0
+                and self.prefill_max_chunk_tokens_under_decode is not None
+            ):
+                effective_cap = min(
+                    effective_cap, self.prefill_max_chunk_tokens_under_decode
+                )
+            if self.enable_equal_tail_chunking:
+                target_req = (
+                    self.running[0]
+                    if self.running
+                    else (self.waiting[0] if self.waiting else None)
+                )
+                if target_req is not None:
+                    effective_cap = self._compute_equal_tail_chunk_budget(
+                        target_req, effective_cap
+                    )
+            if effective_cap < self.max_num_scheduled_tokens:
+                token_budget_override = effective_cap
+
         # Step 3.5: Cap the structured-output grammar waiters the base scheduler
         # can see to ensure <= 1 prefill per batch.
         #
@@ -1317,24 +1635,38 @@ class NeuronScheduler(Scheduler):
 
         # Step 4: Delegate to parent scheduler (sync or async)
         original_max_num_running_reqs = self.max_num_running_reqs
+        original_max_num_scheduled_tokens = getattr(
+            self, "max_num_scheduled_tokens", None
+        )
         if max_num_running_reqs_override is not None:
             self.max_num_running_reqs = max_num_running_reqs_override
         else:
-            # Reduce capacity by hidden requests so base scheduler doesn't
-            # over-admit. Without this, the base scheduler sees self.running
-            # == [] and admits up to max_num_running_reqs from waiting; step 5
-            # then restores the hidden decodes and the total exceeds the cap,
-            # tripping `assert len(self.running) <= self.max_num_running_reqs`.
-            # finally: max_num_running_reqs persists on the instance, so a
-            # raise from _call_base_schedule must not leave it permanently
-            # decremented.
             hidden_count = len(running_holdback)
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
+        if token_budget_override is not None:
+            self.max_num_scheduled_tokens = token_budget_override
         try:
             scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
             self.max_num_running_reqs = original_max_num_running_reqs
+            if original_max_num_scheduled_tokens is not None:
+                self.max_num_scheduled_tokens = original_max_num_scheduled_tokens
+
+        # Update stall-budget credits:
+        # - If a prefill step spent 1.0 credit but scheduled 0 tokens (e.g., KV
+        #   overcommit admission failure), refund the credit.
+        # - If we ran a decode step while stall_budget_active (either paused
+        #   prefill or no prefill ready), refill credits up to max_burst.
+        if stall_spent_credit and scheduler_output.total_num_scheduled_tokens == 0:
+            self._prefill_stall_credits = min(
+                self.prefill_stall_max_burst, self._prefill_stall_credits + 1.0
+            )
+        elif stall_budget_active and not stall_spent_credit:
+            self._prefill_stall_credits = min(
+                self.prefill_stall_max_burst,
+                self._prefill_stall_credits + self._stall_credit_refill(),
+            )
 
         # Step 5: Restore holdbacks
         self.running = self.running + running_holdback

@@ -223,3 +223,315 @@ def ergo_moe_cte_kernel(
     nl.fori_loop(num_static_block, cond_reg, _body)
     _ctx.clear()
     return output
+
+
+@nki.jit(mode="trace")
+def ergo_moe_cte_b128_kernel(
+    hidden_states,
+    expert_affinities_masked,
+    up_weight,
+    up_scale,
+    down_weight,
+    down_scale,
+    expert_norm,
+    token_position_to_id,
+    block_to_expert,
+    conditions,
+    block_size: int = 128,
+    eps: float = 1e-12,
+):
+    """Block-128 LNC=2 prefill MoE CTE kernel for Amazon Ergo.
+
+    Solves ``bwmm_shard_on_I``'s ``NUM_B_TILES_SHARDED = (B // 128) // 2 == 0``
+    limitation at ``block_size = 128`` on ``LNC = 2`` while keeping scratchpad
+    allocations compact (``8 MiB`` ``y_scratch`` + ``1 KiB`` ``ss_scratch``):
+
+    * Both physical cores iterate in lockstep over active 128-token blocks.
+    * Core ``s in {0, 1}`` computes ``up -> * up_scale -> ReLU^2 -> down`` on
+      its ``Ih = I // 2`` slice, feeding ``nl.float8_e4m3`` weights directly to
+      the Tensor Engine against ``bf16`` tokens (no SBUF FP8->BF16 weight copy).
+    * Cores exchange partial ``[128, H]`` down outputs via ``y_scratch``, then
+      split ``H`` in half (``Hh = H // 2``) for ``down_scale``, full-``H`` fp32
+      RMSNorm (exchanging ``[2, 128, 1]`` sum-of-squares), ``expert_norm``,
+      ``expert_affinity``, and disjoint read-modify-write accumulation into
+      ``output[:, s*Hh:(s+1)*Hh]``.
+    """
+    T, H = hidden_states.shape
+    E, I, _ = down_weight.shape
+    P = TILE_SIZE  # 128
+    assert block_size == P, f"ergo_moe_cte_b128_kernel requires block_size=128, got {block_size}"
+    s = nl.program_id(axis=0)
+    n_shards = nl.num_programs(axes=0)
+    assert H % n_shards == 0 and I % n_shards == 0
+    Ih = I // n_shards
+    Hh = H // n_shards
+    HT = H // P
+    IT = Ih // P
+    CT_N = 512  # one 2 KB fp32 PSUM bank width
+    assert Ih % CT_N == 0 and H % CT_N == 0
+    NQ = Ih // CT_N
+    HQ = H // CT_N
+
+    f8 = nl.float8_e4m3
+    up_w = up_weight.view(f8)
+    dn_w = down_weight.view(f8)
+
+    output = nl.ndarray((T, H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
+    # Zero-initialize output across the 2 cores (each core zeroes its half of H)
+    zero_tile = nl.ndarray((P, Hh), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    nisa.memset(zero_tile, value=0.0)
+    for t0 in range(0, T, P):
+        tw = min(P, T - t0)
+        nisa.dma_copy(dst=output[t0 : t0 + tw, s * Hh : (s + 1) * Hh], src=zero_tile[0:tw, 0:Hh])
+    nisa.core_barrier(output, (0, 1))
+
+    # Compact shared_hbm scratch: 8 MiB for [2, 128, 8192] fp32 + 1 KiB for [2, 128, 1]
+    y_scratch = nl.ndarray((n_shards, P, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    ss_scratch = nl.ndarray((n_shards, P, 1), dtype=nl.float32, buffer=nl.shared_hbm)
+
+    # Read dynamic active block count from conditions
+    cond_sbuf = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+    conditions_sbuf = nl.ndarray((1, conditions.shape[0]), buffer=nl.sbuf, dtype=nl.int32)
+    nisa.dma_copy(dst=conditions_sbuf, src=conditions.reshape((1, conditions.shape[0])))
+    nisa.tensor_reduce(dst=cond_sbuf, data=conditions_sbuf, op=nl.add, axis=1)
+    cond_reg = nisa.register_alloc()
+    nisa.register_load(cond_reg, cond_sbuf)
+
+    blk_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+    nisa.memset(blk_idx, value=0)
+    blk_exp = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+    tok_ids = nl.ndarray((P, 1), buffer=nl.sbuf, dtype=nl.int32)
+    aff_idx = nl.ndarray((P, 1), buffer=nl.sbuf, dtype=nl.int32)
+    aff_sb = nl.ndarray((P, 1), buffer=nl.sbuf, dtype=nl.float32)
+
+    ident = nl.shared_identity_matrix(P, dtype=hidden_states.dtype)
+    eps_sb = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(eps_sb, value=eps)
+
+    x_blk = nl.ndarray((P, H), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    x_t = nl.ndarray((P, P), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    wu_tile = nl.ndarray((P, Ih), dtype=f8, buffer=nl.sbuf)
+    wd_tile = nl.ndarray((P, H), dtype=f8, buffer=nl.sbuf)
+    usb = nl.ndarray((P, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    hpre = nl.ndarray((P, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    h_blk = nl.ndarray((P, Ih), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    h_t = nl.ndarray((P, P), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    y_blk = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf)
+    y_half = nl.ndarray((P, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    y_other = nl.ndarray((P, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    ds_half = nl.ndarray((P, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    en_half = nl.ndarray((P, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    old_half = nl.ndarray((P, Hh), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    out_half = nl.ndarray((P, Hh), dtype=hidden_states.dtype, buffer=nl.sbuf)
+    col_off = s * Hh
+
+    def _body(i):
+        # Load block_to_expert[blk_idx] and token_position_to_id[blk_idx * 128 : +128]
+        nisa.dma_copy(
+            dst=blk_exp,
+            src=block_to_expert.ap(
+                pattern=[[1, 1], [1, 1]],
+                offset=0,
+                scalar_offset=blk_idx,
+                indirect_dim=0,
+            ),
+        )
+        nisa.dma_copy(
+            dst=tok_ids,
+            src=token_position_to_id.reshape((token_position_to_id.shape[0] // P, P)).ap(
+                pattern=[[1, P], [1, 1]],
+                offset=0,
+                scalar_offset=blk_idx,
+                indirect_dim=0,
+            ),
+        )
+
+        # Gather block tokens (skip -1 padding slots, zero-initialized)
+        nisa.memset(x_blk, value=0.0)
+        nisa.dma_copy(
+            dst=x_blk,
+            src=hidden_states.ap(
+                pattern=[[H, P], [1, H]],
+                offset=0,
+                vector_offset=tok_ids,
+                indirect_dim=0,
+            ),
+            oob_mode=nisa.oob_mode.skip,
+        )
+
+        # Load up_scale[blk_exp, s*Ih:(s+1)*Ih] broadcast to [P, Ih]
+        nisa.dma_copy(
+            dst=usb,
+            src=up_scale.ap(
+                pattern=[[0, P], [1, Ih]],
+                offset=s * Ih,
+                scalar_offset=blk_exp,
+                indirect_dim=0,
+            ),
+        )
+
+        # Up projection: direct bf16 x fp8 matmul on Tensor Engine
+        ps_up = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(NQ)]
+        for j in range(HT):
+            nisa.dma_copy(
+                dst=wu_tile,
+                src=up_w.ap(
+                    pattern=[[I, P], [1, Ih]],
+                    offset=j * P * I + s * Ih,
+                    scalar_offset=blk_exp,
+                    indirect_dim=0,
+                ),
+            )
+            tp = nl.ndarray((P, P), dtype=hidden_states.dtype, buffer=nl.psum)
+            nisa.nc_matmul(
+                dst=tp,
+                stationary=x_blk[0:P, j * P : (j + 1) * P],
+                moving=ident,
+                is_transpose=True,
+            )
+            nisa.tensor_copy(dst=x_t, src=tp)
+            for q in range(NQ):
+                nisa.nc_matmul(
+                    dst=ps_up[q],
+                    stationary=x_t,
+                    moving=wu_tile[0:P, q * CT_N : (q + 1) * CT_N],
+                )
+        for q in range(NQ):
+            cols = slice(q * CT_N, (q + 1) * CT_N)
+            nisa.tensor_tensor(dst=hpre[0:P, cols], data1=ps_up[q], data2=usb[0:P, cols], op=nl.multiply)
+        nisa.activation(dst=hpre, op=nl.relu, data=hpre)
+        nisa.activation(dst=h_blk, op=nl.square, data=hpre)
+
+        # Down projection: stream down_w in 4-bank (2048-col) groups to stay within PSUM banks
+        for k0 in range(0, HQ, 4):
+            nk = min(4, HQ - k0)
+            ps_dn = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(nk)]
+            c_start = k0 * CT_N
+            c_width = nk * CT_N
+            for it in range(IT):
+                nisa.dma_copy(
+                    dst=wd_tile[0:P, 0:c_width],
+                    src=dn_w.ap(
+                        pattern=[[H, P], [1, c_width]],
+                        offset=(s * Ih + it * P) * H + c_start,
+                        scalar_offset=blk_exp,
+                        indirect_dim=0,
+                    ),
+                )
+                tp = nl.ndarray((P, P), dtype=hidden_states.dtype, buffer=nl.psum)
+                nisa.nc_matmul(
+                    dst=tp,
+                    stationary=h_blk[0:P, it * P : (it + 1) * P],
+                    moving=ident,
+                    is_transpose=True,
+                )
+                nisa.tensor_copy(dst=h_t, src=tp)
+                for kk in range(nk):
+                    nisa.nc_matmul(
+                        dst=ps_dn[kk],
+                        stationary=h_t,
+                        moving=wd_tile[0:P, kk * CT_N : (kk + 1) * CT_N],
+                    )
+            for kk in range(nk):
+                c0 = c_start + kk * CT_N
+                nisa.tensor_copy(dst=y_blk[0:P, c0 : c0 + CT_N], src=ps_dn[kk])
+
+        # Cross-core reduction & H-split per-expert RMSNorm + affinity + accumulate
+        if n_shards > 1:
+            nisa.dma_copy(dst=y_scratch[s, 0:P, 0:H], src=y_blk)
+            nisa.core_barrier(y_scratch, (0, 1))
+            nisa.dma_copy(dst=y_half, src=y_scratch[0, 0:P, col_off : col_off + Hh])
+            nisa.dma_copy(dst=y_other, src=y_scratch[1, 0:P, col_off : col_off + Hh])
+            nisa.tensor_tensor(dst=y_half, data1=y_half, data2=y_other, op=nl.add)
+        else:
+            nisa.tensor_copy(dst=y_half, src=y_blk[0:P, 0:Hh])
+
+        nisa.dma_copy(
+            dst=ds_half,
+            src=down_scale.ap(
+                pattern=[[0, P], [1, Hh]],
+                offset=col_off,
+                scalar_offset=blk_exp,
+                indirect_dim=0,
+            ),
+        )
+        nisa.dma_copy(
+            dst=en_half,
+            src=expert_norm.ap(
+                pattern=[[0, P], [1, Hh]],
+                offset=col_off,
+                scalar_offset=blk_exp,
+                indirect_dim=0,
+            ),
+        )
+        nisa.tensor_tensor(dst=y_half, data1=y_half, data2=ds_half, op=nl.multiply)
+
+        sq_half = nl.ndarray((P, Hh), dtype=nl.float32, buffer=nl.sbuf)
+        ss_local = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation_reduce(dst=sq_half, op=nl.square, data=y_half, reduce_op=nl.add, reduce_res=ss_local)
+        if n_shards > 1:
+            nisa.dma_copy(dst=ss_scratch[s, 0:P, 0:1], src=ss_local)
+            nisa.core_barrier(ss_scratch, (0, 1))
+            ss0 = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            ss1 = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=ss0, src=ss_scratch[0, 0:P, 0:1])
+            nisa.dma_copy(dst=ss1, src=ss_scratch[1, 0:P, 0:1])
+            ss_tot = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=ss_tot, data1=ss0, data2=ss1, op=nl.add)
+        else:
+            ss_tot = ss_local
+
+        r = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=r, op=nl.rsqrt, data=ss_tot, scale=1.0 / H, bias=eps_sb)
+
+        # Gather expert_affinities_masked[tok_ids * E + blk_exp] (0 for -1 padding)
+        blk_exp_bcast = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+        stream_shuffle_broadcast(blk_exp, blk_exp_bcast)
+        nisa.tensor_scalar(dst=aff_idx, data=tok_ids, op0=nl.multiply, operand0=E)
+        nisa.tensor_tensor(dst=aff_idx, data1=aff_idx, data2=blk_exp_bcast, op=nl.add)
+        nisa.memset(aff_sb, value=0.0)
+        nisa.dma_copy(
+            dst=aff_sb,
+            src=expert_affinities_masked.ap(
+                pattern=[[1, P], [1, 1]],
+                offset=0,
+                vector_offset=aff_idx,
+                indirect_dim=0,
+            ),
+            oob_mode=nisa.oob_mode.skip,
+        )
+        nisa.tensor_tensor(dst=r, data1=r, data2=aff_sb, op=nl.multiply)
+        nisa.scalar_tensor_tensor(
+            dst=y_half, data=y_half, op0=nl.multiply, operand0=r, op1=nl.multiply, operand1=en_half
+        )
+
+        # Accumulate into output[tok_ids, col_off:col_off+Hh] (disjoint per core)
+        nisa.memset(old_half, value=0.0)
+        nisa.dma_copy(
+            dst=old_half,
+            src=output.ap(
+                pattern=[[H, P], [1, Hh]],
+                offset=col_off,
+                vector_offset=tok_ids,
+                indirect_dim=0,
+            ),
+            oob_mode=nisa.oob_mode.skip,
+        )
+        nisa.tensor_copy(dst=out_half, src=y_half)
+        nisa.tensor_tensor(dst=out_half, data1=out_half, data2=old_half, op=nl.add)
+        nisa.dma_copy(
+            dst=output.ap(
+                pattern=[[H, P], [1, Hh]],
+                offset=col_off,
+                vector_offset=tok_ids,
+                indirect_dim=0,
+            ),
+            src=out_half,
+            oob_mode=nisa.oob_mode.skip,
+        )
+        nisa.core_barrier(output, (0, 1))
+        nisa.tensor_scalar(dst=blk_idx, data=blk_idx, op0=nl.add, operand0=1)
+        nisa.core_barrier(blk_idx, (0, 1))
+
+    nl.fori_loop(0, cond_reg, _body)
+    return output

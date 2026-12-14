@@ -9,6 +9,7 @@ compiled model execution :
 """
 
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,51 @@ def get_default_num_batched_tokens_buckets(
 
     # Always add max_num_batched_tokens as the last bucket
     buckets.append(max_num_batched_tokens)
+    return buckets
+
+
+def get_geometric_num_batched_tokens_buckets(
+    max_num_batched_tokens: int,
+    ratio: float,
+    alignment: int = 128,
+) -> list[int]:
+    """Generate geometric prefill token buckets with ratio ``r`` (e.g. ``1.25``).
+
+    Every generated bucket is guaranteed to be divisible by
+    ``lcm(_ATTENTION_KERNEL_PMAX=128, alignment)`` so it satisfies:
+    - NKI segmented-prefill ``P_MAX = 128`` alignment (prevents ``[NCC_INKI016]``),
+    - TP=64 sequence-parallel prefill alignment (``128 % 64 == 0``), and
+    - DCP shard stride ``dcp_size * block_size`` when ``alignment=dcp_stride``.
+
+    Args:
+        max_num_batched_tokens: Maximum number of batched tokens (always last bucket).
+        ratio: Geometric growth factor ``> 1.0`` (e.g. ``1.25`` cuts average padding
+            waste from ~44% at ``r=2`` down to ~12%).
+        alignment: Required divisibility (typically ``dcp_stride``, default ``128``).
+
+    Returns:
+        Strictly ascending list of aligned bucket sizes ending with
+        ``max_num_batched_tokens``.
+    """
+    if ratio <= 1.0:
+        raise ValueError(
+            f"num_batched_tokens_bucket_ratio must be > 1.0, got {ratio}"
+        )
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+    align = math.lcm(_ATTENTION_KERNEL_PMAX, alignment)
+
+    buckets: list[int] = []
+    cur = align
+    while cur < max_num_batched_tokens:
+        buckets.append(cur)
+        nxt = math.ceil((cur * ratio) / align) * align
+        if nxt <= cur:
+            nxt = cur + align
+        cur = nxt
+
+    if not buckets or buckets[-1] != max_num_batched_tokens:
+        buckets.append(max_num_batched_tokens)
     return buckets
 
 
@@ -347,31 +393,24 @@ def resolve_num_batched_tokens_buckets(
     auto_buckets: list[int] | None = None,
     dcp_stride: int = 1,
     default_step: int | None = None,
+    bucket_ratio: float | None = None,
 ) -> list[int]:
     """Resolve and DCP-align the prefill token buckets in one place.
 
-    Explicit user configuration takes precedence over segmented-prefill
-    defaults, which take precedence over the standard power-of-two defaults.
-    ``use_configured_buckets`` distinguishes an absent setting from an explicit
-    invalid value such as ``None``.
-
-    Args:
-        max_num_batched_tokens: Required value of the largest bucket.
-        configured_buckets: User-provided bucket list, when configured.
-        use_configured_buckets: Whether ``configured_buckets`` was explicitly set.
-        auto_buckets: Optional segmented-prefill bucket list.
-        dcp_stride: DCP size multiplied by cache block size, or 1 without DCP.
-
-    Returns:
-        The selected, validated, and DCP-aligned bucket list.
-
-    Example:
-        ``resolve_num_batched_tokens_buckets(2048, dcp_stride=512)`` returns
-        ``[512, 1024, 2048]``.
+    Explicit user configuration takes precedence over geometric ``bucket_ratio``,
+    which takes precedence over segmented-prefill defaults and standard
+    power-of-two defaults. ``use_configured_buckets`` distinguishes an absent
+    setting from an explicit invalid value such as ``None``.
     """
     if use_configured_buckets:
         buckets = validate_num_batched_tokens_buckets(
             configured_buckets, max_num_batched_tokens
+        )
+    elif bucket_ratio is not None and bucket_ratio > 1.0:
+        buckets = get_geometric_num_batched_tokens_buckets(
+            max_num_batched_tokens,
+            ratio=float(bucket_ratio),
+            alignment=max(1, dcp_stride),
         )
     elif auto_buckets is not None:
         buckets = auto_buckets

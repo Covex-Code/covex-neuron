@@ -92,8 +92,17 @@ def correct_spec_decode_positions_and_slot_mapping(
             "full_block_table_tensor", meta["block_table_tensor"]
         )
         block_size = meta["block_size"]
+        cp_world_size = int(meta.get("cp_world_size", 1) or 1)
+        cp_rank = meta.get("cp_rank", None)
+        cp_interleave = int(meta.get("cp_kv_cache_interleave_size", block_size) or block_size)
         slot_mapping = _compute_slot_mapping_per_token(
-            positions, block_table_tensor, req_indices_per_token, block_size
+            positions,
+            block_table_tensor,
+            req_indices_per_token,
+            block_size,
+            cp_world_size=cp_world_size,
+            cp_rank=cp_rank,
+            cp_kv_cache_interleave_size=cp_interleave,
         )
         new_meta = dict(meta)
         new_meta["slot_mapping"] = slot_mapping
@@ -101,39 +110,73 @@ def correct_spec_decode_positions_and_slot_mapping(
     return positions, new_attn_metadata
 
 
+_NULL_BLOCK_ID = 0
+
+
 def _compute_slot_mapping_per_token(
     positions: torch.Tensor,
     block_table_tensor: torch.Tensor,
     req_indices_per_token: torch.Tensor,
     block_size: int,
+    cp_world_size: int = 1,
+    cp_rank: torch.Tensor | int | None = None,
+    cp_kv_cache_interleave_size: int | None = None,
 ) -> torch.Tensor:
     """Compute slot_mapping on-device for per-token (batch-verify) layout.
 
-    Each scheduled token maps to a KV cache slot via:
-        slot = block_id * block_size + (position % block_size)
-    where ``block_id = block_table[req_idx, position // block_size]``.
-
-    This generalizes the single-position-per-request pattern used by the
-    draft recurrent loop to the multi-position-per-request layout of the
-    target verify NEFF (1 + num_spec tokens per request).
-
-    Args:
-        positions: Token positions ``[total_scheduled]`` int32/int64.
-        block_table_tensor: ``[bs, max_blocks_per_seq]`` int32.
-        req_indices_per_token: Request index per token ``[total_scheduled]``
-            int64.
-        block_size: Number of slots per block.
-
-    Returns:
-        Slot indices ``[total_scheduled]`` int64. ``-1`` where the looked-up
-        block is the inactive-block sentinel (``-1``), so the attention
-        kernel DMA-skips that position.
+    Handles both replicated layers (``cp_world_size == 1``, e.g. SWA layers)
+    and DCP-sharded layers (``cp_world_size > 1``, e.g. Ergo's 16 global
+    layers), mirroring ``compute_slot_mapping_cpu`` on device in SPMD-safe
+    tensor ops (``cp_rank`` passed as an on-device tensor
+    ``dcp_group.rank_in_group_tensor``). Remote-owned DCP positions route to
+    ``_NULL_BLOCK_ID = 0``; inactive ``-1`` blocks route to ``-1``.
     """
-    block_numbers = positions.to(torch.int64) // block_size  # [total_scheduled]
+    pos64 = positions.to(torch.int64).clamp(min=0)
     max_blocks = block_table_tensor.shape[1]
+
+    if cp_world_size > 1:
+        interleave = (
+            block_size
+            if cp_kv_cache_interleave_size is None
+            else cp_kv_cache_interleave_size
+        )
+        virtual_block_size = block_size * cp_world_size
+        block_numbers = torch.div(pos64, virtual_block_size, rounding_mode="floor")
+        block_numbers = block_numbers.clamp(max=max_blocks - 1)
+        flat_idx = req_indices_per_token * max_blocks + block_numbers
+        block_ids = block_table_tensor.view(-1)[flat_idx]
+
+        virtual_block_offsets = pos64 % virtual_block_size
+        if isinstance(cp_rank, torch.Tensor):
+            rank_t = cp_rank.to(dtype=torch.int64, device=pos64.device).reshape(1)
+        else:
+            rank_t = torch.tensor(
+                [0 if cp_rank is None else int(cp_rank)],
+                dtype=torch.int64,
+                device=pos64.device,
+            )
+        is_local = (
+            torch.div(virtual_block_offsets, interleave, rounding_mode="floor")
+            % cp_world_size
+            == rank_t
+        )
+        block_offsets = (
+            torch.div(
+                virtual_block_offsets,
+                cp_world_size * interleave,
+                rounding_mode="floor",
+            )
+            * interleave
+            + (virtual_block_offsets % interleave)
+        )
+        slot = block_ids.to(torch.int64) * block_size + block_offsets
+        slot = torch.where(is_local, slot, torch.full_like(slot, _NULL_BLOCK_ID))
+        return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)
+
+    block_numbers = torch.div(pos64, block_size, rounding_mode="floor").clamp(
+        max=max_blocks - 1
+    )
     flat_idx = req_indices_per_token * max_blocks + block_numbers
     block_ids = block_table_tensor.view(-1)[flat_idx]  # [total_scheduled]
-    slot = block_ids.to(torch.int64) * block_size + (
-        positions.to(torch.int64) % block_size
-    )
+    slot = block_ids.to(torch.int64) * block_size + (pos64 % block_size)
     return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)

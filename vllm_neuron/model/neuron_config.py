@@ -197,6 +197,26 @@ class NeuronConfig:
     gpt_oss_tail_hops: tuple[int, ...] = (8, 16)
     # Decode SP: all-reduce -> reduce-scatter + all-gather on token shards; Qwen3-32B MXFP8, tokens % TP == 0 only.
     enable_decode_sequence_parallel: bool = False
+    # P90 stall-budget decode-interleave controller (0.0 = legacy greedy prefill).
+    prefill_stall_target_quantile: float = 0.0
+    prefill_max_chunk_tokens_under_decode: int | None = None
+    prefill_stall_max_burst: float = 1.0
+    # Opt-in SRPT waiting-queue ordering and anti-starvation deferral cap.
+    enable_srpt_prefill: bool = False
+    srpt_max_deferrals: int = 16
+    # Opt-in equal-tail chunk sizing for multi-chunk prefill.
+    enable_equal_tail_chunking: bool = False
+    # Optional geometric prefill bucket ratio (e.g., 1.25). None = powers of 2.
+    num_batched_tokens_bucket_ratio: float | None = None
+    # Optional auxiliary hidden state layers to extract (e.g. for EAGLE3/DFlash).
+    aux_hidden_state_layers: list[int] | None = None
+    # Wave 2 scheduling & parallelism knobs (Opts 8, 9, 10, 12)
+    enable_prefill_ride_along: bool = False
+    ride_along_token_ceiling: int = 128
+    min_ride_along_tokens: int = 16
+    enable_length_aware_batching: bool = False
+    draft_tp_size: int | None = None
+    apply_prefill_dcp: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -283,6 +303,36 @@ class NeuronConfig:
             enable_decode_sequence_parallel=config_dict.get(
                 "enable_decode_sequence_parallel", False
             ),
+            prefill_stall_target_quantile=float(
+                config_dict.get("prefill_stall_target_quantile", 0.0)
+            ),
+            prefill_max_chunk_tokens_under_decode=config_dict.get(
+                "prefill_max_chunk_tokens_under_decode"
+            ),
+            prefill_stall_max_burst=float(
+                config_dict.get("prefill_stall_max_burst", 1.0)
+            ),
+            enable_srpt_prefill=bool(config_dict.get("enable_srpt_prefill", False)),
+            srpt_max_deferrals=int(config_dict.get("srpt_max_deferrals", 16)),
+            enable_equal_tail_chunking=bool(
+                config_dict.get("enable_equal_tail_chunking", False)
+            ),
+            num_batched_tokens_bucket_ratio=config_dict.get(
+                "num_batched_tokens_bucket_ratio"
+            ),
+            aux_hidden_state_layers=config_dict.get("aux_hidden_state_layers"),
+            enable_prefill_ride_along=bool(
+                config_dict.get("enable_prefill_ride_along", False)
+            ),
+            ride_along_token_ceiling=int(
+                config_dict.get("ride_along_token_ceiling", 128)
+            ),
+            min_ride_along_tokens=int(config_dict.get("min_ride_along_tokens", 16)),
+            enable_length_aware_batching=bool(
+                config_dict.get("enable_length_aware_batching", False)
+            ),
+            draft_tp_size=config_dict.get("draft_tp_size"),
+            apply_prefill_dcp=bool(config_dict.get("apply_prefill_dcp", False)),
         )
 
     def __post_init__(self):
@@ -342,6 +392,37 @@ class NeuronConfig:
                 "gpt_oss_tail_hops must be a non-empty sequence of positive integers, "
                 f"got {self.gpt_oss_tail_hops}. Give the hop sizes of the all-to-all, "
                 "for example (8, 16). The sizes must multiply to the lm_head TP group size."
+            )
+        if not (0.0 <= self.prefill_stall_target_quantile <= 1.0):
+            raise ValueError(
+                "prefill_stall_target_quantile must be in [0.0, 1.0], "
+                f"got {self.prefill_stall_target_quantile}"
+            )
+        if self.prefill_max_chunk_tokens_under_decode is not None and (
+            not isinstance(self.prefill_max_chunk_tokens_under_decode, int)
+            or self.prefill_max_chunk_tokens_under_decode <= 0
+        ):
+            raise ValueError(
+                "prefill_max_chunk_tokens_under_decode must be a positive integer or None, "
+                f"got {self.prefill_max_chunk_tokens_under_decode}"
+            )
+        if self.prefill_stall_max_burst < 1.0:
+            raise ValueError(
+                "prefill_stall_max_burst must be >= 1.0, "
+                f"got {self.prefill_stall_max_burst}"
+            )
+        if not isinstance(self.srpt_max_deferrals, int) or self.srpt_max_deferrals < 0:
+            raise ValueError(
+                "srpt_max_deferrals must be a non-negative integer, "
+                f"got {self.srpt_max_deferrals}"
+            )
+        if self.num_batched_tokens_bucket_ratio is not None and (
+            not isinstance(self.num_batched_tokens_bucket_ratio, (int, float))
+            or self.num_batched_tokens_bucket_ratio <= 1.0
+        ):
+            raise ValueError(
+                "num_batched_tokens_bucket_ratio must be > 1.0 or None, "
+                f"got {self.num_batched_tokens_bucket_ratio}"
             )
 
 
