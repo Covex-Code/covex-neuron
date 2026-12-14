@@ -3227,6 +3227,75 @@ class NeuronOffloadingConnector(OffloadingConnector):
             return config.alignment_tokens
         return max(group.tokens_per_chunk for group in config.kv_group_configs)
 
+    def _aligned_lookup(self, request, num_computed_tokens: int, run) -> tuple:
+        """Run ``run(max_new)`` until its hit ends on ``hit_alignment``.
+
+        ``run`` is the upstream lookup (``get_num_new_matched_tokens``) or the
+        side-effect-free one of ``peek_host_hit``. Returns ``(hit, load_async)``.
+        """
+        scheduler = self.scheduler
+        align = self.hit_alignment
+        sliding = bool(scheduler._sliding_window_groups)
+        # Upstream's bound by the groups this connector does not offload.
+        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
+        bound = (request.num_tokens - 1) // align * align
+        hit: int | None = 0
+        load_async = False
+        for _ in range(_MAX_HIT_LOOKUPS):
+            room = bound - num_computed_tokens
+            # Nothing past the last aligned boundary can be reused. The lookup still
+            # runs (with no room): it sets up the request's offload state.
+            max_new = room + (1 if sliding else 0) if room >= align else 0
+            if group_cap is not None:
+                max_new = min(max_new, group_cap)
+            hit, load_async = run(max_new)
+            if not hit:
+                break
+            end = num_computed_tokens + hit
+            if end % align == 0 and end <= bound:
+                break
+            bound = min(bound, end) // align * align
+        else:
+            # No settled boundary: compute the tokens, and leave the request's
+            # offload state as for a miss.
+            hit, load_async = run(0)
+        return hit, load_async
+
+    def peek_host_hit(self, request, num_computed_tokens: int) -> int:
+        """Host-tier tokens past ``num_computed_tokens`` that a load would give now.
+
+        For the scheduler's waiting order: the same aligned hit as
+        ``get_num_new_matched_tokens``, with no effect on a later real lookup. It
+        does not reset the request's block ids, count a lookup event or latency
+        sample, take or clear the failed-load flag, or note a deferred lookup, and
+        it leaves ``num_locally_computed_tokens`` as it found it. The manager's
+        ``lookup`` reads the host index only. A pending or deferred lookup, a
+        request with transfers of its own, a request that skips the prefix cache
+        and a request the connector does not know give 0. Partial-tail hits are not
+        counted (a lower bound; the feature is off under DCP).
+        """
+        scheduler = self.scheduler
+        status = scheduler._req_status.get(request.request_id)
+        if (
+            status is None
+            or status.transfer_jobs
+            or request.skip_reading_prefix_cache
+            or request.request_id in self._failed_load_requests()
+        ):
+            return 0
+        saved = status.num_locally_computed_tokens
+        try:
+            status.update_offload_keys()
+            status.num_locally_computed_tokens = num_computed_tokens
+
+            def run(max_new: int) -> tuple[int | None, bool]:
+                return scheduler._lookup_complete_chunks(status, max_new), False
+
+            hit, _ = self._aligned_lookup(request, num_computed_tokens, run)
+        finally:
+            status.num_locally_computed_tokens = saved
+        return int(hit or 0)
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -3244,35 +3313,13 @@ class NeuronOffloadingConnector(OffloadingConnector):
         in ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
         """
         scheduler = self.scheduler
-        align = self.hit_alignment
-        sliding = bool(scheduler._sliding_window_groups)
-        # Upstream's bound by the groups this connector does not offload.
-        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
-        bound = (request.num_tokens - 1) // align * align
-        hit: int | None = 0
-        load_async = False
-        for _ in range(_MAX_HIT_LOOKUPS):
-            room = bound - num_computed_tokens
-            # Nothing past the last aligned boundary can be reused. The lookup still
-            # runs (with no room): it sets up the request's offload state.
-            max_new = room + (1 if sliding else 0) if room >= align else 0
-            if group_cap is not None:
-                max_new = min(max_new, group_cap)
-            hit, load_async = scheduler.get_num_new_matched_tokens(
+
+        def run(max_new: int) -> tuple[int | None, bool]:
+            return scheduler.get_num_new_matched_tokens(
                 request, num_computed_tokens, max_num_new_tokens=max_new
             )
-            if not hit:
-                break
-            end = num_computed_tokens + hit
-            if end % align == 0 and end <= bound:
-                break
-            bound = min(bound, end) // align * align
-        else:
-            # No settled boundary: compute the tokens, and leave the request's
-            # offload state as for a miss.
-            hit, load_async = scheduler.get_num_new_matched_tokens(
-                request, num_computed_tokens, max_num_new_tokens=0
-            )
+
+        hit, load_async = self._aligned_lookup(request, num_computed_tokens, run)
         self._note_lookup(request.request_id, hit)
         if hit is not None and request.request_id in self._failed_load_requests():
             # A retry after a failed load computes the tokens (see _failed_load_requests).
