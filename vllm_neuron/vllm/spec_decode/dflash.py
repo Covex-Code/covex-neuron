@@ -412,7 +412,12 @@ class DFlashProposer:
             **self._build_synthetic_inputs(num_tokens, num_reqs),
         )
 
-        if self.vllm_config.scheduler_config.async_scheduling:
+        # CPU compile traces on the meta device: the outputs hold no data, so the
+        # read-back that waits for the device would raise. Nothing to wait for.
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            and not envs.VLLM_NEURON_CPU_COMPILE
+        ):
             for out in draft_output:
                 if torch.is_tensor(out):
                     out.cpu()
