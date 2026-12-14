@@ -65,32 +65,44 @@ def build_scale(dst, src, nparts: int, n: int):
                        operand1=128.0)
 
 
-def decode(dst8, src, tmp, n: int, rows: int = 1, nparts: int = 128):
+def decode(dst8, src, n: int, rows: int = 1, nparts: int = 128):
     """Code bytes -> FP8 e4m3 bytes (``code * 2**-6``), three Vector Engine instructions.
 
     Args:
         dst8: FP8 tile; row r of ``n`` bytes at byte ``r * n`` of each partition.
         src: code tile (any dtype); row r of ``n / 2`` bytes at byte ``r * n / 2``.
-        tmp: uint32 scratch with at least ``rows * n / 8`` words per partition.
         n: weights per row (a multiple of 16).
+
+    The hi half is built in place: ``t`` goes to its destination first, then the
+    third instruction reads it back (same element) and ORs in the kept bits.
     """
     assert n % 16 == 0, n
     nw = n // 8  # code words per row = output words per half row
     s = _words(src, nparts, rows, nw, nw, 0)
     lo = _words(dst8, nparts, rows, 2 * nw, nw, 0)
     hi = _words(dst8, nparts, rows, 2 * nw, nw, nw)
-    t = _words(tmp, nparts, rows, nw, nw, 0)
     nisa.tensor_scalar(dst=lo, data=s, op0=nl.left_shift, operand0=2, op1=nl.bitwise_and, operand1=LO_MASK)
-    nisa.tensor_scalar(dst=t, data=s, op0=nl.right_shift, operand0=4, op1=nl.bitwise_and, operand1=HI_M)
-    nisa.scalar_tensor_tensor(dst=hi, data=s, op0=nl.bitwise_and, operand0=HI_KEEP, op1=nl.bitwise_or, operand1=t)
+    nisa.tensor_scalar(dst=hi, data=s, op0=nl.right_shift, operand0=4, op1=nl.bitwise_and, operand1=HI_M)
+    nisa.scalar_tensor_tensor(dst=hi, data=s, op0=nl.bitwise_and, operand0=HI_KEEP, op1=nl.bitwise_or, operand1=hi)
 
 
-def apply_scale(dst, src8, scale, n: int, rows: int = 1, nparts: int = 128, engine=nisa.engine.vector):
+def apply_scale(dst, src8, scale, n: int, rows: int = 1, nparts: int = 128, engine=nisa.engine.vector,
+                vector_cols: int | None = None):
     """``dst`` BF16 = ``src8`` FP8 x ``scale`` BF16 ``[nparts, n]``, one instruction per row: the
-    ``rows`` rows (tiles of one super-tile) share the scale row."""
+    ``rows`` rows (tiles of one super-tile) share the scale row.
+
+    ``vector_cols``: split each row, the first ``vector_cols`` columns on the Vector Engine and
+    the rest on GpSimd (``engine`` is then ignored)."""
     for r in range(rows):
-        nisa.tensor_tensor(dst=_row(dst, nparts, r * n, n), data1=_row(src8, nparts, r * n, n),
-                           data2=scale[0:nparts, 0:n], op=nl.multiply, engine=engine)
+        if vector_cols is None:
+            parts = [(0, n, engine)]
+        else:
+            parts = [(0, vector_cols, nisa.engine.vector), (vector_cols, n - vector_cols, nisa.engine.gpsimd)]
+        for c0, w, eng in parts:
+            if w <= 0:
+                continue
+            nisa.tensor_tensor(dst=_row(dst, nparts, r * n + c0, w), data1=_row(src8, nparts, r * n + c0, w),
+                               data2=scale[0:nparts, c0:c0 + w], op=nl.multiply, engine=eng)
 
 
 def _row(t, nparts, offset, n):

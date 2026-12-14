@@ -98,13 +98,13 @@ def tiling(k: int) -> tuple[int, int, int, int]:
 
 def row_of(k: int, b: int, j: int, p: int) -> int:
     """The weight row (input index) that partition ``p`` of tile ``j`` of super-tile ``b`` holds."""
-    Gs, R, J, _ = tiling(k)
+    Gs, _, J, _ = tiling(k)
     return MX_BLOCK * (Gs * b + p % Gs) + J * (p // Gs) + j
 
 
 def tile_rows(k: int) -> torch.Tensor:
     """``[NS * J * 128]`` weight rows in kernel order (super-tile, tile, partition)."""
-    Gs, R, J, NS = tiling(k)
+    _, _, J, NS = tiling(k)
     return torch.tensor([row_of(k, b, j, p) for b in range(NS) for j in range(J) for p in range(P)])
 
 

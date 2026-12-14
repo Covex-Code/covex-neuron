@@ -11,15 +11,14 @@ import os
 import numpy as np
 import pytest
 import torch
-
 from ergo_neuron import mx4
 from ergo_neuron.mxfp4 import mxfp4_dequant_reference, mxfp4_to_fp8_rows
 
 
-def random_mxfp4(n, k, seed=0, outliers=True):
+def random_mxfp4(n, k, seed=0, outliers=True, extremes=True):
     """Codes ``[n, k]`` (0..15) and E8M0 scales ``[n, k / 32]`` like the checkpoint's: scales
     near 120, all 16 codes, some all-zero blocks and (``outliers``) blocks 14 to 30 binades
-    below their row's largest, plus the extreme exponents the kernel accepts."""
+    below their row's largest, plus (``extremes``) the extreme exponents the kernel accepts."""
     g = torch.Generator().manual_seed(seed)
     codes = torch.randint(0, 16, (n, k), generator=g, dtype=torch.uint8)
     nb = k // mx4.MX_BLOCK
@@ -31,7 +30,8 @@ def random_mxfp4(n, k, seed=0, outliers=True):
         far = torch.rand(n, nb, generator=g) < 0.02
         drop = torch.randint(14, 31, (n, nb), generator=g)
         scales = torch.where(far, (scales.int() - drop).clamp(min=mx4.SCALE_MIN), scales.int()).to(torch.uint8)
-        scales[0, 0], scales[1, 0] = mx4.SCALE_MIN, mx4.SCALE_MAX
+        if extremes:
+            scales[0, 0], scales[1, 0] = mx4.SCALE_MIN, mx4.SCALE_MAX
     return codes, scales
 
 
@@ -71,7 +71,7 @@ def test_far_blocks_are_what_per_row_fp8_drops():
 def test_tile_rows_is_a_permutation_with_one_block_per_partition(k):
     rows = mx4.tile_rows(k)
     assert sorted(rows.tolist()) == list(range(k))
-    Gs, R, J, NS = mx4.tiling(k)
+    _, _, J, NS = mx4.tiling(k)
     blocks = (rows // mx4.MX_BLOCK).view(NS, J, mx4.P)
     # all tiles of a super-tile see the same block on a partition, so they share one scale row
     assert torch.equal(blocks, blocks[:, :1].expand_as(blocks))
@@ -92,11 +92,10 @@ def test_check_scales_refuses_out_of_range_exponents():
 nki = pytest.importorskip("nki")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")  # two programs = the two physical cores
 
-import nki.isa as nisa  # noqa: E402
-import nki.language as nl  # noqa: E402
-
-from ergo_neuron.kernels import mx4_convert as cv  # noqa: E402
-from ergo_neuron.kernels.moe_tkg import _transpose_tiles  # noqa: E402
+import nki.isa as nisa
+import nki.language as nl
+from ergo_neuron.kernels import mx4_convert as cv
+from ergo_neuron.kernels.moe_tkg import _transpose_tiles
 
 CT, CT_N = 32, 512
 
@@ -150,8 +149,7 @@ def mx4_matmul_kernel(x, codes, scales_t, engine: str = "vector", grp: int = 4):
                     src=codes.ap(pattern=[[32 * F // 2, Gs], [F // 2, grp], [1, Fh // 2]],
                                  offset=(32 * Gs * b + J * r + g * grp) * (F // 2) + s * (Fh // 2)))
             f8 = nl.ndarray((128, grp, Fh), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-            tmp = nl.ndarray((128, grp, Fh // 8), dtype=nl.uint32, buffer=nl.sbuf)
-            cv.decode(f8, cb, tmp, Fh, rows=grp)
+            cv.decode(f8, cb, Fh, rows=grp)
             wb = nl.ndarray((128, grp, Fh), dtype=bf, buffer=nl.sbuf)
             cv.apply_scale(wb, f8, sc, Fh, rows=grp, engine=eng)
             for jj in range(grp):
@@ -199,3 +197,158 @@ def test_kernel_scale_on_gpsimd():
     w, y, w_ref, y_ref = run_mx4(2, 4096, 2048, engine="gpsimd", seed=3)
     assert np.array_equal(w, w_ref.numpy())
     assert float(np.abs(y - y_ref.numpy()).max() / np.abs(y_ref.numpy()).max()) < 1e-5
+
+
+# ---------------------------------------------------------------------------- decode kernel
+
+import ml_dtypes
+from ergo_neuron.kernels.moe_tkg import ergo_moe_tkg_ctl_kernel
+from ergo_neuron.kernels.moe_tkg_mx import (
+    SBUF_BUDGET,
+    ergo_moe_tkg_mx_kernel,
+    pack_experts,
+    sbuf_bytes,
+)
+
+
+def mx_experts(E, H, I, seed=0, outliers=True):
+    """Checkpoint-oriented experts: up codes ``[E, I, H]`` + scales ``[E, I, H / 32]``, down
+    codes ``[E, H, I]`` + scales ``[E, H, I / 32]`` (with blocks far below their row's others
+    when ``outliers``)."""
+    up = [random_mxfp4(I, H, seed=seed + 2 * e, outliers=False) for e in range(E)]
+    dn = [random_mxfp4(H, I, seed=seed + 2 * e + 1, outliers=outliers, extremes=False) for e in range(E)]
+    cu, su = (torch.stack(t) for t in zip(*up))
+    cd, sd = (torch.stack(t) for t in zip(*dn))
+    su = su.clamp(118, 121)  # keeps the up sums exact (``tokens``); down keeps its far blocks
+    return cu, su, cd, sd
+
+
+def to_blocks(codes):
+    """Codes ``[..., n, k]`` -> checkpoint ``blocks`` ``[..., n, k / 2]`` (even input in the low nibble)."""
+    return (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+
+
+def bf16(t):
+    return t.float().numpy().astype(ml_dtypes.bfloat16)
+
+
+def tkg_ids(E, busy):
+    order = list(busy) + [e for e in range(E) if e not in busy]
+    return np.array(order, dtype=np.int32).reshape(1, E, 1), np.array([[len(busy)]], dtype=np.int32)
+
+
+def run_tkg_mx(x, busy, cu, su, cd, sd, **kw):
+    ids, cnt = tkg_ids(cu.shape[0], busy)
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    return np.asarray(nki.simulate(ergo_moe_tkg_mx_kernel)(bf16(x), ids, cnt, *args, **kw))
+
+
+def tkg_reference(x, e, cu, su, cd, sd):
+    """``[2, T, H]`` float64: per core s, ``relu(x Wu_s)^2`` (fp32 square, rounded to BF16, as the
+    kernel) ``@ Wd_s``. With ``tokens`` and ``mx_experts`` the up sums are exact in fp32, so the
+    kernel's h must equal this h bit for bit, whatever the order of its sums."""
+    wu = mx4.dequant_kn(cu[e], su[e]).double()  # [H, I]
+    wd = mx4.dequant_kn(cd[e], sd[e]).double()  # [I, H]
+    Ih = wu.shape[1] // 2
+    out = []
+    for s in range(2):
+        c = slice(s * Ih, (s + 1) * Ih)
+        h = torch.relu((x.double() @ wu[:, c]).float()).square().bfloat16().double()
+        out.append(h @ wd[c])
+    return torch.stack(out).numpy()
+
+
+def tokens(T, H, seed=9):
+    """Values in {0, +-1, +-2} * 2**-4: every product with an up weight (scale exponent 118..121)
+    is a multiple of 2**-14 and a sum of 8192 stays below 2**7, so fp32 sums are exact."""
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randint(-2, 3, (T, H), generator=g).float() / 16).bfloat16()
+
+
+TKG = [  # T, H, I, E, busy experts
+    (1, 2048, 2048, 2, [1]),
+    (4, 2048, 2048, 4, [3, 1]),
+    (32, 2048, 2048, 2, [0, 1]),
+    (8, 8192, 4096, 2, [1]),  # Ergo's sizes
+]
+
+
+@pytest.mark.parametrize("T,H,I,E,busy", TKG)
+def test_tkg_mx_matches_reference(T, H, I, E, busy):
+    cu, su, cd, sd = mx_experts(E, H, I)
+    x = tokens(T, H)
+    out = run_tkg_mx(x, busy, cu, su, cd, sd)
+    assert out.shape == (2, E, T, H)
+    for e in busy:  # idle experts are not written
+        ref = tkg_reference(x, e, cu, su, cd, sd)
+        err = float(np.abs(out[:, e] - ref).max() / np.abs(ref).max())
+        assert err < 1e-5, (e, err)
+
+
+def test_tkg_mx_keeps_blocks_fp8_rows_would_zero():
+    """One-hot tokens and one weight per token in Wu make h one-hot, so ``y[t] = h_t Wd[i_t, :]``
+    exactly; in Wd those rows sit in blocks 25 binades below the rest of their output row."""
+    T, H, I, E = 4, 2048, 2048, 2
+    Ih = I // 2
+    cu, su, cd, sd = mx_experts(E, H, I, outliers=False)
+    cu.zero_()
+    ks, i_s = [5, 700, 1300, 2047], [3, 200, 517, 1023]
+    x = torch.zeros(T, H)
+    for t in range(T):
+        x[t, ks[t]] = 1.0
+        for s in range(2):
+            i = s * Ih + i_s[t]
+            cu[1, i, ks[t]] = 3  # +1.5
+            su[1, i, :] = 120
+            su[1, i, ks[t] // 32] = 100 + t  # Wu = 1.5 * 2**(t - 27), 20 binades below its row
+            sd[1, :, i // 32] -= 25
+    assert mxfp4_to_fp8_rows(to_blocks(cu[1]), su[1])[2] == 8  # FP8 rows would zero the Wu weights
+    assert mxfp4_to_fp8_rows(to_blocks(cd[1]), sd[1])[2] == 8 * H  # ... and these 8 blocks per Wd row
+    out = run_tkg_mx(x.bfloat16(), [1], cu, su, cd, sd)
+    wd = mx4.dequant_kn(cd[1], sd[1]).double()  # [I, H]
+    for t in range(T):
+        hv = (1.5 * 2.0 ** (t - 27)) ** 2
+        for s in range(2):
+            want = (hv * wd[s * Ih + i_s[t]]).float().numpy()
+            assert np.abs(want).max() > 0
+            assert np.array_equal(out[s, 1, t], want), (t, s)
+
+
+def test_tkg_mx_matches_fp8_kernel_when_no_block_is_zeroed():
+    """Where per-row FP8 is exact, the MXFP4 kernel gives what the FP8 kernel gives (up to the
+    order of the fp32 sums): same expert math, core split and output layout."""
+    T, H, I, E, busy = 4, 2048, 2048, 2, [0, 1]
+    cu, su, cd, sd = mx_experts(E, H, I, outliers=False)
+    wu8, us, nu = mxfp4_to_fp8_rows(to_blocks(cu), su)  # [E, I, H], [E, I]
+    wd8, ds, nd = mxfp4_to_fp8_rows(to_blocks(cd), sd)  # [E, H, I], [E, H]
+    assert nu == nd == 0
+    x = tokens(T, H)
+    ids, cnt = tkg_ids(E, busy)
+    b8 = lambda w: w.transpose(1, 2).contiguous().view(torch.uint8).numpy()
+    fp8 = np.asarray(nki.simulate(ergo_moe_tkg_ctl_kernel)(bf16(x), ids, cnt, b8(wu8), us.numpy(), b8(wd8)))
+    out = run_tkg_mx(x, busy, cu, su, cd, sd)
+    for e in busy:
+        ref = fp8[:, e] * ds[e].numpy()[None, None, :]  # the caller's down scale
+        err = float(np.abs(out[:, e] - ref).max() / np.abs(ref).max())
+        assert err < 1e-5, (e, err)
+
+
+@pytest.mark.parametrize("kw", [{"scale_engine": "gpsimd"}, {"scale_engine": "split", "vector_frac": 0.3},
+                                {"dge": "hw2", "nbuf": 2, "nconv": 1}])
+def test_tkg_mx_options_give_the_same_output(kw):
+    T, H, I, E, busy = 4, 2048, 2048, 2, [1]
+    cu, su, cd, sd = mx_experts(E, H, I)
+    x = tokens(T, H)
+    ref = run_tkg_mx(x, busy, cu, su, cd, sd)
+    out = run_tkg_mx(x, busy, cu, su, cd, sd, **kw)
+    assert np.array_equal(out[:, 1], ref[:, 1])
+
+
+def test_tkg_mx_no_busy_expert_runs():
+    cu, su, cd, sd = mx_experts(2, 2048, 2048)
+    assert run_tkg_mx(tokens(2, 2048), [], cu, su, cd, sd).shape == (2, 2, 2, 2048)
+
+
+def test_tkg_mx_sbuf_budget():
+    assert sbuf_bytes(32, 8192, 2048, 4, nbuf=4, nconv=2) <= SBUF_BUDGET  # Ergo, T = 32, defaults
+    assert sbuf_bytes(32, 8192, 2048, 4, nbuf=4, nconv=3) > SBUF_BUDGET
