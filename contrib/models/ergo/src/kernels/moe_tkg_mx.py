@@ -10,8 +10,9 @@ weight keeps its exact checkpoint value, so there is no per-column scale to appl
 the matmuls (the up scale of the FP8 kernel, the down scale its caller applies).
 
 The contraction rows of a tile follow ``mx4.row_of`` (one block per partition), so the
-PE transposes that put tokens (up) and activations (down) on partitions read the same
-rows, as strided column slices.
+tokens (up) and activations (down) are put in the same row order before their PE
+transposes: copies into a scratch tile, then plain transposes (a matmul operand cannot be
+read with two strided free dimensions on Trn2).
 """
 
 from __future__ import annotations
@@ -22,12 +23,12 @@ import nki.language as nl
 
 from .. import mx4
 from . import mx4_convert as cv
-from .moe_tkg import CT, CT_N, P
+from .moe_tkg import CT, CT_N, P, _transpose_tiles
 
 UP_G = 4  # up tiles per code DMA (consecutive rows of one partition)
-# SBUF bytes per partition this kernel may allocate (Trn2: 192 KiB; the FP8 kernel at
-# T = 32, nbuf = 6 uses ~169 KiB and compiles).
-SBUF_BUDGET = 180 * 1024
+# SBUF bytes per partition this kernel may allocate (Trn2: 192 KiB). At T = 32 with the
+# defaults it uses ~181 KiB, which compiled on Trn2 (14 Dec).
+SBUF_BUDGET = 184 * 1024
 
 
 def sbuf_bytes(T: int, H: int, Ih: int, E: int, nbuf: int, nconv: int) -> int:
@@ -35,28 +36,27 @@ def sbuf_bytes(T: int, H: int, Ih: int, E: int, nbuf: int, nconv: int) -> int:
     _, _, JU, NSU = mx4.tiling(H)
     _, _, JD, _ = mx4.tiling(Ih)
     W = max(UP_G * Ih, H)
-    return (2 * H + 2 * NSU * JU * T                 # x, xT
+    return (2 * H + 2 * NSU * JU * T + 2 * H         # x, xT, transpose scratch
             + nbuf * W // 2 + nconv * 3 * W          # codes; FP8 + BF16 tiles
             + NSU * 3 * Ih + 3 * H                   # up / down scale tiles (E8M0 + BF16)
             + 6 * Ih + 2 * JD * T + 4 * H            # hpre, h, hT, y
             + 4 * E + 64)
 
 
-def transpose_perm(dst, src, ident, K: int, T: int):
-    """``dst[p, b J + j, t] = src[t, mx4.row_of(K, b, j, p)]``: PE transposes of strided column
-    slices, batched so one PSUM bank collects many (as ``moe_tkg._transpose_tiles``)."""
+def transpose_perm(dst, src, ident, K: int, T: int, perm):
+    """``dst[p, b J + j, t] = src[t, mx4.row_of(K, b, j, p)]``.
+
+    Copies put the rows in tile order in ``perm`` (``[T, >= K]``), then plain PE transposes
+    (``moe_tkg._transpose_tiles``). Transposing strided column slices directly fails on Trn2:
+    "RHS AP can only have one free dimension"."""
     Gs, R, J, NS = mx4.tiling(K)
-    n = NS * J
-    TS = T + (T * 2) % 4 // 2  # bf16 slot width rounded up to 4 bytes
-    per_bank = min(n, 1024 // TS)
-    for j0 in range(0, n, per_bank):
-        nb = min(per_bank, n - j0)
-        tp = nl.ndarray((P, nb, TS), dtype=src.dtype, buffer=nl.psum)
-        for jj in range(nb):
-            b, j = divmod(j0 + jj, J)
-            cols = src.ap(pattern=[[K, T], [J, R], [mx4.MX_BLOCK, Gs]], offset=mx4.MX_BLOCK * Gs * b + j)
-            nisa.nc_matmul(dst=tp[0:P, jj, 0:T], stationary=cols, moving=ident, is_transpose=True)
-        nisa.tensor_copy(dst=dst[0:P, j0:j0 + nb, 0:T], src=tp[0:P, 0:nb, 0:T])
+    pp = perm.shape[1]
+    for b in range(NS):
+        for r in range(R):
+            nisa.tensor_copy(dst=perm.ap(pattern=[[pp, T], [P, J], [1, Gs]], offset=b * J * P + r * Gs),
+                             src=src.ap(pattern=[[K, T], [1, J], [mx4.MX_BLOCK, Gs]],
+                                        offset=mx4.MX_BLOCK * Gs * b + J * r))
+    _transpose_tiles(dst, perm, ident, NS * J, T)
 
 
 @nki.jit
@@ -107,7 +107,8 @@ def ergo_moe_tkg_mx_kernel(x, ids, count, up_codes, up_sc, dn_codes, dn_sc, dge:
     nisa.dma_copy(dst=x_sb, src=x)
     ident = nl.shared_identity_matrix(T, dtype=bf)
     xT = nl.ndarray((P, NSU * JU, T), dtype=bf, buffer=nl.sbuf)
-    transpose_perm(xT, x_sb, ident, H, T)
+    perm = nl.ndarray((T, H), dtype=bf, buffer=nl.sbuf)  # transpose scratch (tokens, then h)
+    transpose_perm(xT, x_sb, ident, H, T, perm)
 
     ids_sb = nl.ndarray((1, E, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=ids_sb, src=ids)
@@ -164,7 +165,7 @@ def ergo_moe_tkg_mx_kernel(x, ids, count, up_codes, up_sc, dn_codes, dn_sc, dge:
             nisa.tensor_copy(dst=hpre[0:T, q * CT_N:(q + 1) * CT_N], src=ps_up[q * CT:q * CT + T, 0:CT_N])
         nisa.activation(dst=hpre, op=nl.relu, data=hpre)
         nisa.activation(dst=h, op=nl.square, data=hpre)
-        transpose_perm(hT, h, ident, Ih, T)
+        transpose_perm(hT, h, ident, Ih, T, perm)
 
         # ---- down: h [T, Ih] @ Wd[core rows, :] -> [T, H]
         for r in range(RD):
