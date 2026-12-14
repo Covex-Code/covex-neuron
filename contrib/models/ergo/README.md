@@ -17,7 +17,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 | Part | On Trn2 |
 |---|---|
 | Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
-| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
+| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it, and each token's experts are summed in FP32 ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
@@ -93,6 +93,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+| `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `1` | The prefill MoE kernel sums each token's experts in an FP32 output; `0` sums them in BF16 as before, rounding at every add |
 
 ## Compatibility Matrix
 
