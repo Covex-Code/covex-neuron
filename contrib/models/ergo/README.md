@@ -148,7 +148,9 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   plain decode step. At long contexts this can cancel the gain from accepted drafts. The DCP decode kernel (nkilib
   `attention_block_tkg`, Neuron SDK 2.34) takes at most 64 such rows per call (one batch tile per core; its DCP
   softmax-statistics export does not cover batch tiling), so a verify step of 32 sequences x 8 tokens runs 4 calls
-  per global layer. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
+  per global layer. `VLLM_NEURON_ERGO_VERIFY_ATTN=block` (default `rows`, not yet run on a device) keeps the block as
+  requests of `K + 1` tokens (at most 8, DCP 4 or more): each request's KV is read and merged once per call; the calls per
+  layer stay the same, because the per-call batch limit counts query tokens. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
   speculation off for a batch once its longest sequence reaches that length (it then decodes one token per step, as near
   `--max-model-len`), to compare both on the same server.
 
@@ -157,6 +159,7 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
+| `VLLM_NEURON_ERGO_VERIFY_ATTN` | `rows` | `block`: a DSpark verify block runs on the DCP global layers as requests of `K + 1` query tokens (one KV read and merge per request) instead of `K + 1` one-token rows; needs DCP >= 4 and `K + 1` <= 8, else rows. Changes the decode graph (recompile). Not yet run on a device |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
