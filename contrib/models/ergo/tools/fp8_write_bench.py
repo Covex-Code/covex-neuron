@@ -32,8 +32,22 @@ The output gets a second table with every core's median and the max over cores:
     python contrib/models/ergo/tools/fp8_write_bench.py --preset served --cores 8 --json out.json
 
 Per-rank served shapes: ``--preset served`` is one KV head per rank, block 32 for the FP8 caches
-and 16 for the BF16 cache, 1024 and 7200 blocks per core. The preset is printed in the header and
-written to the JSON. ``--preset default`` (block 32 for both) is what the bench always ran.
+and 16 for the BF16 cache, 10,295 and 17,492 blocks per core (the block-id counts of the shared-pool
+FP8 build and of the split pool at MEM 0.82). The preset is printed in the header and written to
+the JSON. ``--preset default`` (block 32 for both, 1024 and 7200 blocks) is what the bench always ran.
+
+K and V timed apart: ``--parts both k v`` (default ``both``) runs every variant as the full write,
+as the K write alone (``name@k``: the V cache is replaced by a stand-in whose ``index_put_`` does
+nothing) and as the V write alone (``name@v``: the K write functions are no-ops). The two parts
+show which of the two scatters costs the time (the packed K write is the suspect). ``--cache u8`` supports
+``both`` only.
+
+Correctness, on every run: for every variant that writes, a step on fresh caches whose block 0 is
+filled with a poison pattern and whose slot mapping has dead rows (slot 0, the padding and
+non-owned rows) is compared with a plain-torch CPU reference built from the same rows and slots.
+The row records ``cpu_reference`` (``ok``, mismatching bytes of K and of V in blocks above 0) and
+``block0`` (``unchanged``, ``lane0_zeroed`` for the lane scatter, or ``VIOLATION`` when anything else
+in block 0 moved). A ``@k`` row also checks that the V cache is untouched, an ``@v`` row the K cache.
 
 Compare with an earlier run and with the full model (for the day record):
 
@@ -91,8 +105,11 @@ PRESETS = {
         "desc": "block 32 for FP8 and BF16 (what the bench always ran)",
     },
     "served": {
-        "blocks": [1024, 7200], "batch": [1, 8, 32], "block_fp8": 32, "block_bf16": 16,
-        "desc": "per-rank served shapes: 1 KV head per rank, block 32 FP8 / 16 BF16, 1024 and 7200 blocks per core",
+        # 10,295 = block ids of the shared-pool FP8 build at MEM 0.76; 17,492 = the global ids of the split pool at
+        # MEM 0.82 (notes/2026-12-13-fp8-kv-capacity-design.md). These are the counts the full model serves, so the
+        # write sees the real scatter target size (the 1,024 / 7,200 of the default preset are bench sizes).
+        "blocks": [10295, 17492], "batch": [1, 8, 32], "block_fp8": 32, "block_bf16": 16,
+        "desc": "per-rank served shapes: 1 KV head per rank, block 32 FP8 / 16 BF16, 10,295 and 17,492 blocks per core",
     },
 }
 G2_TOLERANCE = 0.30  # DEVICE_WORKFLOW 3b: a bench/G2 gap above about 30% means the bench misses something
@@ -167,9 +184,55 @@ def make_layer(M, kind, num_blocks, device, cache, bs=BS):
     return a
 
 
+class _NullCache:
+    """Stand-in for a cache whose write is left out of a K-only or V-only timing: the dtype and shape of the real
+    cache, and an ``index_put_`` that does nothing. The real tensor stays on the layer as ``_k_real`` / ``_v_real``."""
+
+    def __init__(self, real):
+        self.dtype, self.shape = real.dtype, real.shape
+
+    def index_put_(self, *args, **kwargs):
+        return None
+
+
+# module-level K writers of ergo_neuron.model; replaced by no-ops for a V-only timing of an FP8 cache
+_K_WRITERS = (
+    "_write_packed_k",
+    "_write_packed_k_words",
+    "_write_packed_k_bytes",
+    "_write_packed_k_bytes_one_pass",
+    "_write_packed_k_bytes_one_pass_hoisted",
+    "_write_packed_k_bytes_lane_scatter",
+)
+
+
+def _no_write(*args, **kwargs):
+    return None
+
+
+def split_variant(name):
+    """``"fp8_current@k"`` -> ``("fp8_current", "k")``; a name without ``@`` is the full write (``"both"``)."""
+    base, _, part = name.partition("@")
+    return base, (part or "both")
+
+
+def apply_part(layers, kind, part, cache):
+    """Leave one of the two writes out of a layer set: ``k`` swaps the V cache for a stand-in, ``v`` swaps the K
+    cache of a BF16 layer (an FP8 layer's K writers are patched out by ``flags``, which the packed K cache needs)."""
+    if part == "both" or kind == "noop":
+        return
+    if cache == "u8" and kind == "fp8":
+        raise NotImplementedError("--parts k and v need --cache plain_fp8 (the uint8 carrier writes both in one function)")
+    for a in layers:
+        if part == "k":
+            a._v_real, a.v_cache = a.v_cache, _NullCache(a.v_cache)
+        elif kind == "bf16":
+            a._k_real, a.k_cache = a.k_cache, _NullCache(a.k_cache)
+
+
 def cache_bytes(a):
-    k = a._k_store if getattr(a, "_kv_view", None) is not None else a.k_cache
-    v = a._v_store if getattr(a, "_kv_view", None) is not None else a.v_cache
+    k = a._k_store if getattr(a, "_kv_view", None) is not None else getattr(a, "_k_real", a.k_cache)
+    v = a._v_store if getattr(a, "_kv_view", None) is not None else getattr(a, "_v_real", a.v_cache)
     to_u8 = lambda t: t.view(torch.uint8) if t.dtype != torch.bfloat16 else t.view(torch.int16)
     return to_u8(k).clone(), to_u8(v).clone()
 
@@ -202,8 +265,8 @@ def _sync(device, out):
 class flags:
     """Set the module-level switches of ergo_neuron.model for one variant, restore on exit."""
 
-    def __init__(self, M, spec):
-        self.M, self.spec, self.saved = M, spec, {}
+    def __init__(self, M, spec, part="both"):
+        self.M, self.spec, self.part, self.saved = M, spec, part, {}
 
     def __enter__(self):
         for key, name in FP8_FLAG_NAMES.items():
@@ -212,6 +275,11 @@ class flags:
                 setattr(self.M, name, self.spec["flags"][key])
             else:
                 setattr(self.M, name, False if key in ("narrow", "hoist", "lane") else self.saved[name])
+        if self.part == "v" and self.spec["kind"] == "fp8":  # V write alone: the K writers do nothing
+            for name in _K_WRITERS:
+                if hasattr(self.M, name):
+                    self.saved[name] = getattr(self.M, name)
+                    setattr(self.M, name, _no_write)
         return self
 
     def __exit__(self, *exc):
@@ -219,21 +287,128 @@ class flags:
             setattr(self.M, name, val)
 
 
+POISON_U8, POISON_BF16 = 0x55, 3.0  # finite in e4m3fn and bf16, and not what the rows below write
+
+
+def _real_caches(a):
+    if getattr(a, "_kv_view", None) is not None:
+        return a._k_store, a._v_store
+    return getattr(a, "_k_real", a.k_cache), getattr(a, "_v_real", a.v_cache)
+
+
+def _poison_block0(a):
+    """Fill block 0 of a layer's real caches with the poison pattern (every other block is zero)."""
+    for t in _real_caches(a):
+        if t.dtype == torch.bfloat16:
+            t[0].fill_(POISON_BF16)
+        else:
+            t.view(torch.uint8)[0].fill_(POISON_U8)
+
+
+def _ref_caches(kind, n_blocks, bs):
+    """CPU reference caches of one layer, in the layout ``make_layer`` builds (plain FP8 or BF16)."""
+    if kind == "bf16":
+        k = torch.zeros(n_blocks, 1, bs, D, dtype=torch.bfloat16)
+        v = torch.zeros(n_blocks, 1, bs, D, dtype=torch.bfloat16)
+        k[0].fill_(POISON_BF16)
+        v[0].fill_(POISON_BF16)
+        return k, v
+    k = torch.zeros(n_blocks, 1, bs // 2, D, 2, dtype=torch.uint8)
+    v = torch.zeros(n_blocks, 1, bs, D, dtype=torch.uint8)
+    k[0].fill_(POISON_U8)
+    v[0].fill_(POISON_U8)
+    return k.view(FP8), v.view(FP8)
+
+
+def _ref_apply(kind, part, kc, vc, slots, k_rows, v_rows, bs, clamp_max):
+    """One decode step on the reference caches, written the plain way: row i goes to block slot // bs, position
+    slot % bs; rows of block 0 (padding and not-owned rows) are skipped. FP8 rows are clamped to the largest
+    finite FP8 value and cast; packed K puts position p in slot p // 2, lane p % 2."""
+    for i, s in enumerate(slots.tolist()):
+        blk, pos = divmod(s, bs)
+        if blk == 0:
+            continue
+        if kind == "bf16":
+            if part != "v":
+                kc[blk, 0, pos] = k_rows[i]
+            if part != "k":
+                vc[blk, 0, pos] = v_rows[i]
+            continue
+        if part != "v":
+            kc[blk, 0, pos // 2, :, pos % 2] = k_rows[i].float().clamp(-clamp_max, clamp_max).to(FP8)
+        if part != "k":
+            vc[blk, 0, pos] = v_rows[i].float().clamp(-clamp_max, clamp_max).to(FP8)
+
+
+def _u8(t):
+    return t.view(torch.int16) if t.dtype == torch.bfloat16 else t.view(torch.uint8)
+
+
+def _block0_state(got, init, slot_dim=1):
+    """``unchanged``, ``slot0_only`` (only slot 0 of block 0 moved: the null slot padding rows write to), or
+    ``VIOLATION`` (anything else in block 0 moved)."""
+    g, i = got[0], init[0]
+    if torch.equal(g, i):
+        return "unchanged"
+    # block 0 of every layout here is [1, slots, ...]: dim 1 is the slot (packed K: slot = position // 2)
+    if torch.equal(g.narrow(slot_dim, 1, g.shape[slot_dim] - 1), i.narrow(slot_dim, 1, i.shape[slot_dim] - 1)):
+        return "slot0_only"
+    return "VIOLATION"
+
+
+def check_against_cpu(M, kind, part, n_blocks, batch, args, device, fn, bs, k, v, pool):
+    """Two steps on fresh caches with a poisoned block 0, the first with dead rows (slot 0) among the live ones,
+    against a plain-torch CPU reference. Returns the fields stored on the result row. ``fn`` is called inside the
+    caller's ``flags`` block, so the variant's switches are on."""
+    fp8_kv = kind == "fp8"
+    chk = [make_layer(M, kind, n_blocks, device, args.cache, bs) for _ in range(2)]
+    apply_part(chk, kind, part, args.cache)
+    for a in chk:
+        _poison_block0(a)
+    init = [_u8(t).clone().cpu() for t in _real_caches(chk[0])]
+    s1 = pool[0].clone()
+    s1[::2] = 0  # dead rows: padding and not-owned rows point at the null block (a batch of 1 is all dead)
+    steps = [s1, pool[1 % len(pool)]]
+    for s in steps:
+        _sync(device, fn(chk, k, v, s, fp8_kv, False, bs))
+    got = [_u8(t).clone().cpu() for t in _real_caches(chk[0])]
+    kc, vc = _ref_caches(kind, n_blocks, bs)
+    kr, vr = k.reshape(-1, D).cpu(), v.reshape(-1, D).cpu()
+    for s in steps:
+        _ref_apply(kind, part, kc, vc, s.cpu(), kr, vr, bs, M.FP8_CLAMP_MAX)
+    exp = [_u8(kc), _u8(vc)]
+    k_bad = int((got[0][1:] != exp[0][1:]).sum())
+    v_bad = int((got[1][1:] != exp[1][1:]).sum())
+    kinds = {}
+    for name, g, i in (("k", got[0], init[0]), ("v", got[1], init[1])):
+        kinds[name] = _block0_state(g, i)
+    slot0 = got[1][0, 0]  # V slot 0 of block 0, the null slot padding rows write to: must stay finite
+    slot0 = slot0.view(torch.bfloat16) if kind == "bf16" else slot0.view(FP8)
+    return {
+        "cpu_reference": {"ok": k_bad == 0 and v_bad == 0, "k_mismatch_bytes": k_bad, "v_mismatch_bytes": v_bad},
+        "block0": {**kinds, "null_slot_finite": bool(torch.isfinite(slot0.float()).all())},
+    }
+
+
 def run_variant(M, name, spec, n_blocks, batch, args, device, backend, ref_bytes=None, barrier=None):
     """Time one variant at one shape. ``barrier``: all cores of a concurrent run wait on it after their
-    warm-up (the compile included), so the timed loops start together."""
+    warm-up (the compile included), so the timed loops start together. ``name`` may end in ``@k`` or ``@v``
+    (the K write alone, the V write alone)."""
     kind = spec["kind"]
+    part = split_variant(name)[1]
     preset = getattr(args, "preset", "default")
     bs = block_size_for(preset, kind)
     torch.manual_seed(0)
     layers = [make_layer(M, kind, n_blocks, device, args.cache, bs) for _ in range(args.layers)]
+    apply_part(layers, kind, part, args.cache)
     fp8_kv = kind == "fp8"
     noop = kind == "noop"
     pool = [s.to(device) for s in make_slot_pool(n_blocks, batch, args.pool, seed=n_blocks * 131 + batch, bs=bs)]
     k = (torch.randn(1, batch, D) * 100).to(torch.bfloat16).to(device)  # some rows above 240 and 448
     v = (torch.randn(1, batch, D) * 100).to(torch.bfloat16).to(device)
     result = {"variant": name, "blocks": n_blocks, "batch": batch, "layers": args.layers, "block_size": bs}
-    with flags(M, spec):
+    result["part"] = part
+    with flags(M, spec, part):
         if backend is None:
             fn = step_fn
         else:
@@ -243,11 +418,13 @@ def run_variant(M, name, spec, n_blocks, batch, args, device, backend, ref_bytes
         out = fn(layers, k, v, pool[0], fp8_kv, noop, bs)  # first call: compile (device) and one step
         _sync(device, out)
         result["compile_s"] = round(time.perf_counter() - t0, 3)
-        if fp8_kv and ref_bytes is not None:  # bytes of one step on fresh caches, blocks above 0
+        if fp8_kv and ref_bytes is not None and part == "both":  # bytes of one step on fresh caches, blocks above 0
             chk = [make_layer(M, kind, n_blocks, device, args.cache, bs) for _ in range(2)]
             _sync(device, fn(chk, k, v, pool[0], fp8_kv, noop, bs))
             got = [t[1:] for t in cache_bytes(chk[0])]
             result["bytes_equal_to_fp8_current"] = all(torch.equal(a.cpu(), b.cpu()) for a, b in zip(got, ref_bytes))
+        if not noop and getattr(args, "check", True):  # CPU reference and the block-0 poison test
+            result.update(check_against_cpu(M, kind, part, n_blocks, batch, args, device, fn, bs, k, v, pool))
         for i in range(args.warmup):
             _sync(device, fn(layers, k, v, pool[i % len(pool)], fp8_kv, noop, bs))
         if barrier is not None:
@@ -305,13 +482,14 @@ def measure(args, barrier=None, tag=""):
         backend = envs.get_compile_backend_name()
         measured_on = "one NeuronCore (neuron:0), backend " + backend
     names = [n for n in args.variants if n != "noop"]
-    names = (["noop"] if "noop" in args.variants else []) + names
+    parts = getattr(args, "parts", None) or ["both"]
+    names = (["noop"] if "noop" in args.variants else []) + [n if p == "both" else f"{n}@{p}" for n in names for p in parts]
     results = []
     for n_blocks in args.blocks:
         for batch in args.batch:
             ref = fp8_reference_bytes(M, n_blocks, batch, args, device)
             for name in names:
-                r = run_variant(M, name, VARIANTS[name], n_blocks, batch, args, device, backend, ref, barrier)
+                r = run_variant(M, name, VARIANTS[split_variant(name)[0]], n_blocks, batch, args, device, backend, ref, barrier)
                 results.append(r)
                 print(f"{tag}done {name} N={n_blocks} B={batch}: median {r['median_ms']:.3f} ms", file=sys.stderr, flush=True)
     return results, measured_on
@@ -430,20 +608,25 @@ def print_table(results, measured_on, preset="default", cores=1):
         print(f"concurrent: {cores} worker processes, one per logical core (NEURON_RT_VISIBLE_CORES=0..{cores - 1}, "
               "NEURON_LOGICAL_NC_CONFIG=2), same variant at the same time behind a start barrier")
     print("median ms per step (L layers in one graph); 'minus noop' is the write alone; 'vs current' compares fp8 rows\n")
-    hdr = f"{'variant':<18}{'blocks':>7}{'batch':>6}{'median':>10}{'p10':>9}{'p90':>9}{'minus noop':>12}{'per layer us':>14}{'vs current':>12}{'bytes ok':>10}{'compile s':>11}"
+    hdr = f"{'variant':<18}{'blocks':>7}{'batch':>6}{'median':>10}{'p10':>9}{'p90':>9}{'minus noop':>12}{'per layer us':>14}{'vs current':>12}{'bytes ok':>10}{'cpu ref':>9}{'block 0':>12}{'compile s':>11}"
     if cores > 1:
         print("single core (the other cores idle):")
     print(hdr)
     print("-" * len(hdr))
     base = {(r["blocks"], r["batch"]): r["median_ms"] for r in results if r["variant"] == "noop"}
-    cur = {(r["blocks"], r["batch"]): r["median_ms"] for r in results if r["variant"] == "fp8_current"}
+    cur = {(r["variant"], r["blocks"], r["batch"]): r["median_ms"] for r in results if split_variant(r["variant"])[0] == "fp8_current"}
     for r in results:
         key = (r["blocks"], r["batch"])
         net = r["median_ms"] - base[key] if key in base else float("nan")
-        vs = f"{(r['median_ms'] - cur[key]) / cur[key] * 100:+.1f}%" if key in cur and r["variant"].startswith("fp8") else "-"
+        ckey = ("fp8_current" + ("@" + split_variant(r["variant"])[1] if "@" in r["variant"] else ""),) + key
+        vs = f"{(r['median_ms'] - cur[ckey]) / cur[ckey] * 100:+.1f}%" if ckey in cur and r["variant"].startswith("fp8") else "-"
         ok = {True: "yes", False: "NO"}.get(r.get("bytes_equal_to_fp8_current"), "-")
+        cref = {True: "ok", False: "MISMATCH"}.get((r.get("cpu_reference") or {}).get("ok"), "-")
+        b0 = r.get("block0")
+        b0s = "-" if b0 is None else ("VIOLATION" if "VIOLATION" in (b0["k"], b0["v"]) or not b0["null_slot_finite"]
+                                      else ("slot0" if "slot0_only" in (b0["k"], b0["v"]) else "unchanged"))
         print(f"{r['variant']:<18}{r['blocks']:>7}{r['batch']:>6}{r['median_ms']:>10.3f}{r['p10_ms']:>9.3f}{r['p90_ms']:>9.3f}"
-              f"{net:>12.3f}{r['per_layer_us']:>14.1f}{vs:>12}{ok:>10}{r['compile_s']:>11.1f}")
+              f"{net:>12.3f}{r['per_layer_us']:>14.1f}{vs:>12}{ok:>10}{cref:>9}{b0s:>12}{r['compile_s']:>11.1f}")
     if cores > 1:
         print_concurrent(results, cores)
 
@@ -597,6 +780,10 @@ def main(argv=None):
     p.add_argument("--pool", type=int, default=8, help="distinct slot mappings cycled through")
     p.add_argument("--cache", choices=["plain_fp8", "u8"], default="plain_fp8")
     p.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
+    p.add_argument("--parts", nargs="+", default=["both"], choices=["both", "k", "v"],
+                   help="time the full write (both), the K write alone (k) and/or the V write alone (v) of every variant")
+    p.add_argument("--no-check", dest="check", action="store_false",
+                   help="skip the CPU-reference and block-0 poison check of every variant (saves one compile per variant on a device)")
     p.add_argument("--cores", type=int, default=1,
                    help="N > 1: also run N worker processes, one per logical core, all at once behind a start barrier")
     p.add_argument("--barrier-timeout", type=float, default=3600, help="seconds a core waits for the others (compiles included)")

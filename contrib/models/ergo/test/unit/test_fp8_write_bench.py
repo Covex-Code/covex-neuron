@@ -8,6 +8,8 @@ import sys
 
 os.environ.setdefault("VLLM_NEURON_CPU_MODE", "1")
 
+import torch
+
 import ergo_neuron.model as M
 
 TOOL = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "fp8_write_bench.py")
@@ -135,7 +137,7 @@ def test_served_preset_uses_block_16_for_bf16_and_32_for_fp8_and_prints_it(tmp_p
     assert "preset: served" in text and "block size FP8 32, BF16 16" in text
     meta = json.loads(out.read_text())["meta"]
     assert meta["preset"] == "served" and meta["args"]["preset"] == "served"
-    assert bench.PRESETS["served"]["blocks"] == [1024, 7200] and bench.PRESETS["served"]["batch"] == [1, 8, 32]
+    assert bench.PRESETS["served"]["blocks"] == [10295, 17492] and bench.PRESETS["served"]["batch"] == [1, 8, 32]
 
 
 def test_default_preset_is_unchanged_and_explicit_shapes_override_the_preset(capsys):
@@ -236,3 +238,68 @@ def test_g2_option_prints_ratio_and_note_and_stores_it_in_the_json(tmp_path, cap
     row = g2["per_shape"][0]
     assert row["off"] is True  # a CPU eager difference is nowhere near 1000 ms
     assert "Bench vs full-model G2" in text and "NOTE:" in text and "ratio bench/G2" in text
+
+
+def test_every_writing_variant_matches_the_cpu_reference_and_leaves_block_0_alone(capsys):
+    bench = _load()
+    results = bench.main(SMALL + ["--batch", "1", "4"])
+    for r in results:
+        if r["variant"] == "noop":
+            assert "cpu_reference" not in r
+            continue
+        assert r["cpu_reference"] == {"ok": True, "k_mismatch_bytes": 0, "v_mismatch_bytes": 0}, r["variant"]
+        b0 = r["block0"]
+        assert b0["k"] in ("unchanged", "slot0_only") and b0["v"] in ("unchanged", "slot0_only"), r
+        assert b0["null_slot_finite"] is True
+    table = capsys.readouterr().out
+    assert "cpu ref" in table and "block 0" in table and "MISMATCH" not in table and "VIOLATION" not in table
+
+
+def test_k_and_v_writes_are_timed_apart_and_each_part_leaves_the_other_cache_alone(capsys):
+    bench = _load()
+    saved = {n: getattr(M, n) for n in bench._K_WRITERS if hasattr(M, n)}
+    results = bench.main(SMALL + ["--variants", "noop", "bf16", "fp8_current", "fp8_all_three", "--parts", "both", "k", "v"])
+    assert {r["variant"] for r in results} == {
+        "noop", "bf16", "bf16@k", "bf16@v", "fp8_current", "fp8_current@k", "fp8_current@v",
+        "fp8_all_three", "fp8_all_three@k", "fp8_all_three@v",
+    }
+    assert {n: getattr(M, n) for n in saved} == saved  # the K writers are restored after a V-only run
+    for r in results:
+        if r["variant"] != "noop":
+            assert r["cpu_reference"]["ok"] is True, r["variant"]  # the untouched cache equals the untouched reference
+            assert r["part"] == bench.split_variant(r["variant"])[1]
+    assert "fp8_current@k" in capsys.readouterr().out
+
+
+def test_the_reference_check_catches_a_wrong_write(monkeypatch):
+    bench = _load()
+    real = M.ErgoAttention._decode_write
+
+    def broken(self, k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv):
+        real(self, k_rows * 0, v_rows, md, slot_mapping, block_size, S, fp8_kv)  # K rows lost
+
+    monkeypatch.setattr(M.ErgoAttention, "_decode_write", broken)
+    r = bench.main(SMALL + ["--variants", "fp8_current"])[0]
+    assert r["cpu_reference"]["ok"] is False and r["cpu_reference"]["k_mismatch_bytes"] > 0
+
+
+def test_the_poison_check_flags_a_write_that_moves_block_0(monkeypatch):
+    bench = _load()
+    real = M.ErgoAttention._decode_write
+
+    def scribbling(self, k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv):
+        real(self, k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
+        self.v_cache.view(torch.uint8)[0, 0, 5] = 0  # a stray write into block 0, slot 5
+    monkeypatch.setattr(M.ErgoAttention, "_decode_write", scribbling)
+    r = bench.main(SMALL + ["--variants", "fp8_current"])[0]
+    assert r["block0"]["v"] == "VIOLATION"
+
+
+def test_no_check_skips_the_reference_and_u8_refuses_parts(capsys):
+    bench = _load()
+    r = bench.main(SMALL + ["--variants", "fp8_current", "--no-check"])[0]
+    assert "cpu_reference" not in r and "block0" not in r
+    import pytest
+
+    with pytest.raises(NotImplementedError):
+        bench.main(SMALL + ["--variants", "fp8_current", "--cache", "u8", "--parts", "k"])
