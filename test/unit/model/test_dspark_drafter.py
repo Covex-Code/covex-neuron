@@ -328,9 +328,19 @@ def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
     world = 4
     save_file(_checkpoint(21), str(tmp_path / "model.safetensors"))
     worker = os.path.join(os.path.dirname(__file__), "dspark_tp_worker.py")
+    # The worker runs as a script, so only its own directory is on its sys.path. Hand it the package root of the
+    # vllm_neuron under test (a source checkout is not installed) and the parent's own path entries.
+    import vllm_neuron
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(vllm_neuron.__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [pkg_root] + [p for p in sys.path if p] + [p for p in [env.get("PYTHONPATH")] if p]
+    )
     procs = [
         subprocess.Popen(
             [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods))],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
