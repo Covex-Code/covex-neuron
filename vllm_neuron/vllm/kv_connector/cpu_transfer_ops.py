@@ -42,6 +42,11 @@ from dataclasses import dataclass, field
 
 import torch
 
+# The stand-ins live in their own namespace, so the real ``torch.ops.neuron`` ops
+# (registered by libtorch-neuronx-lite once libnrt is installed) never shadow them
+# and CPU-mode runs always use the stand-ins.
+NAMESPACE = "neuron_cpu_standin"
+
 OPS = (
     "async_tensor_transfer_offload",
     "async_tensor_transfer_prefetch",
@@ -289,19 +294,22 @@ def _stats() -> list[int]:
         return [len(_TRANSFERS)]
 
 
-def register() -> bool:
-    """Define the stand-in ops unless ``torch.ops.neuron`` already has them.
+def ops():
+    """The stand-in op namespace (``torch.ops.neuron_cpu_standin``); call ``register`` first."""
+    return getattr(torch.ops, NAMESPACE)
 
-    Returns True when this call (or an earlier one) registered the stand-ins. The
-    real ops win: if all four exist, nothing is defined.
+
+def register() -> bool:
+    """Define the stand-in ops in their own namespace; True once they are defined.
+
+    They never touch ``torch.ops.neuron``: real ops there are neither replaced nor
+    preferred, the caller picks the namespace.
     """
     global _registered
     with _LOCK:
         if _registered:
             return True
-        if all(hasattr(torch.ops.neuron, name) for name in OPS):
-            return False
-        library = torch.library.Library("neuron", "FRAGMENT")
+        library = torch.library.Library(NAMESPACE, "FRAGMENT")
         impls = {
             "async_tensor_transfer_offload": _offload,
             "async_tensor_transfer_prefetch": _prefetch,
@@ -312,9 +320,8 @@ def register() -> bool:
             "async_tensor_transfer_stats": _stats,
         }
         for name, schema in _SCHEMAS.items():
-            if not hasattr(torch.ops.neuron, name):
-                library.define(schema)
-                library.impl(name, impls[name], "CompositeExplicitAutograd")
+            library.define(schema)
+            library.impl(name, impls[name], "CompositeExplicitAutograd")
         globals()["_library"] = library  # keep the registration alive
         _registered = True
         return True

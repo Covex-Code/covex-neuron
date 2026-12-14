@@ -358,23 +358,11 @@ def _xfer_mode(extra_config: dict | None = None) -> str:
     return "sync" if mode == "auto" else mode
 
 
-def _missing_nrta_ops() -> list[str]:
-    """The ``torch.ops.neuron`` transfer ops of the async mode that are not registered."""
-    try:
-        import libtorch_neuronx_lite  # noqa: F401  (registers torch.ops.neuron)
-    except ImportError:
-        pass
-    _register_cpu_transfer_ops()
-    ops = torch.ops.neuron
-    return [name for name in _NRTA_OPS if not hasattr(ops, name)]
+def _transfer_ops():
+    """The op namespace the copy modes call: ``torch.ops.neuron`` on a device.
 
-
-def _register_cpu_transfer_ops() -> None:
-    """In CPU mode, define CPU stand-ins for transfer ops the library lacks.
-
-    The real ops need ``libnrt``. ``VLLM_NEURON_CPU_MODE=1`` runs without it, so the
-    async and batched copy modes would be untestable there. The stand-ins
-    (``cpu_transfer_ops``) have the library's schemas and never replace real ops.
+    In CPU mode it is the CPU stand-ins (``cpu_transfer_ops``), always: the real ops
+    need ``libnrt``, and a CPU run must not depend on whether it is installed.
     """
     from vllm_neuron import envs
 
@@ -382,6 +370,18 @@ def _register_cpu_transfer_ops() -> None:
         from vllm_neuron.vllm.kv_connector import cpu_transfer_ops
 
         cpu_transfer_ops.register()
+        return cpu_transfer_ops.ops()
+    return torch.ops.neuron
+
+
+def _missing_nrta_ops() -> list[str]:
+    """The transfer ops of the async mode that the op namespace in use lacks."""
+    try:
+        import libtorch_neuronx_lite  # noqa: F401  (registers torch.ops.neuron)
+    except ImportError:
+        pass
+    ops = _transfer_ops()
+    return [name for name in _NRTA_OPS if not hasattr(ops, name)]
 
 
 def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
@@ -1393,8 +1393,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
 
         Shared by the async mode and the batched sync mode.
         """
-        _register_cpu_transfer_ops()
-        ops = torch.ops.neuron
+        ops = _transfer_ops()
         missing = [name for name in _NRTA_OPS if not hasattr(ops, name)]
         if missing:
             raise RuntimeError(
