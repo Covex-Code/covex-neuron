@@ -46,7 +46,7 @@ def stand_in():
     neuron_offloading_connector.READBACK_GATE = original
 
 
-def async_ranks(geometry, num_blocks: int = 128, *, count: int | None = None, extra=None):
+def async_ranks(geometry, num_blocks: int = 256, *, count: int | None = None, extra=None):
     """Workers in async mode, one fake device each (``count`` defaults to the DCP size)."""
     config = make_kv_cache_config(geometry, num_blocks)
     ranks = make_ranks(geometry, config, count=count, extra={**ASYNC_EXTRA, **(extra or {})}, backend="mp")
