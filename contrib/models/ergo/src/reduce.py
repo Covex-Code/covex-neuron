@@ -7,7 +7,7 @@ accumulation-dtype argument (the lowering passes the tensor's own dtype), so the
 state FP32 accumulation in the graph is an FP32 tensor: upcast the BF16 partial before the
 collective, downcast the sum after it. The values entering the collective are the same
 BF16-rounded partials as before, so the input stays "BF16 input"; only the adds change.
-The wire carries FP32, twice the bytes (see notes/2026-12-14-fp32-reductions.md).
+The wire carries FP32, twice the bytes.
 
 Switch ``VLLM_NEURON_ERGO_FP32_REDUCE``:
 
