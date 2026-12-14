@@ -821,8 +821,14 @@ sends six other prompts, and sends it a fourth time.
 
 ### Async offload branch (`offload-async`, 2026-12-14)
 
-See "Batched copies and async mode under DCP". Test counts are in the note of that
-branch. What a device must still show: the real ops' ordering, DMA merging and
+See "Batched copies and async mode under DCP". CPU results (stand-in ops, memory
+copies): `test/unit/vllm -k offloading` 319 passed, 1 skipped (199 on O1
+preparation); `test/unit/core` plus `test/unit/vllm` 528 passed, 1 skipped; the
+three new test files repeat with 113 passed, 1 skipped. Tiny end-to-end, 3 passed per
+mode: sync, batched and async arms all give 448 cached tokens on the fourth send and
+the same tokens. Sync and batched give bitwise equal logits; the async arm returned no
+logprobs and compares tokens, with `verify` on. The 8-block load of that test is
+`calls=32 dmas=32` in sync, `calls=1 dmas=32` batched and async. What a device must still show: the real ops' ordering, DMA merging and
 error reporting; the cost of a job with scattered blocks against many `copy_` calls;
 async mode under DCP with every rank reading its own outputs back (the readback gate
 is per process); `note_graph_submit` coverage of the DCP segmented-prefill graphs;
