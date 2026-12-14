@@ -140,8 +140,8 @@ class _Case:
                 sink=np.full((W, 1), -1e4, BF16), update_cache=False, kv_cache_update_idx=None,
                 W_out=self.wo[r], bias_out=None, quantization_type_out=QuantizationType.NONE,
                 weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=False,
-                softmax_scale=D**-0.5, CP=W, CP_replica_group=ncc.ReplicaGroup([list(range(W))]),
-                CP_collective_mode=CPCollectiveMode.REDUCE_SCATTER,
+                softmax_scale=D**-0.5, CP=W, CP_replica_group=ncc.ReplicaGroup([list(range(W))]) if W > 1 else None,
+                CP_collective_mode=getattr(self, "mode", CPCollectiveMode.ALL_TO_ALL),
             )
             inputs.append(((), kw))
         outs = nki.multi_rank_simulate(attention_block_tkg, world_size=W, per_rank_inputs=inputs)
@@ -149,10 +149,13 @@ class _Case:
 
 
 CASES = [
-    (2, [30, 61], 4),  # K = 3, blocks cross a rank boundary
-    (2, [0, 5], 4),  # a prior of 0 and a rank without a prior token
-    (2, [45, 77], 8),  # K = 7, not multiples of the stride (64)
-    (2, [64, 100], 8),  # one prior on the stride
+    # (DCP ranks, prior tokens per request, S = K + 1); the stride is ranks x 32 tokens
+    (4, [30, 61], 4),  # K = 3, blocks cross a rank boundary
+    (4, [0, 5], 4),  # a prior of 0 and ranks without a prior token
+    (4, [45, 77, 120], 8),  # K = 7, not multiples of the stride (128)
+    (4, [128, 100], 8),  # one prior exactly on the stride
+    (4, [127, 129, 255], 4),  # one token either side of the stride
+    (8, [30, 200], 8),  # the served group size (DCP 8)
 ]
 
 
@@ -167,7 +170,7 @@ def test_kernel_matches_reference(W, priors, S, layout):
     assert err < ATOL, f"{layout}: max |kernel - reference| {err:.4f}"
 
 
-@pytest.mark.parametrize("W,priors,S", CASES[:2])
+@pytest.mark.parametrize("W,priors,S", CASES[:3])
 def test_block_equals_rows(W, priors, S):
     case = _Case(W, priors, S)
     assert np.abs(case.run("block") - case.run("rows")).max() < ATOL
@@ -175,21 +178,40 @@ def test_block_equals_rows(W, priors, S):
 
 def test_checker_rejects_a_wrong_reference():
     """Self-check: a reference that lets a query read one more token than it should is rejected."""
-    case = _Case(2, [30, 61], 4)
+    case = _Case(4, [0, 5], 4)
     out = case.run("block")
-    good = case.reference()
-    case.priors = [n + 1 for n in case.priors]  # shift the causal boundary by one token
-    # keep the kernel inputs, recompute the reference with the shifted boundary
-    wrong = np.zeros_like(good)
-    S, B = case.S, len(case.priors)
+    # wrong reference: a query ignores the earlier tokens of its own block (reads the prior and itself only)
+    wrong = np.zeros_like(out)
+    S = case.S
     for r in range(case.W):
         for b, n in enumerate(case.priors):
-            keys = case.k[b].astype(np.float32)[: n + S]
-            vals = case.v[b].astype(np.float32)[: n + S]
             for j in range(S):
+                idx = list(range(n)) + [n + j]
                 q = case.x[b, j].astype(np.float32) @ case.wq[r].astype(np.float32)
-                sc = keys[: n + j + 1] @ q * D**-0.5
+                sc = case.k[b].astype(np.float32)[idx] @ q * D**-0.5
                 p = np.exp(sc - sc.max())
                 p /= p.sum()
-                wrong[r, b * S + j] = (p @ vals[: n + j + 1]) @ case.wo[r].astype(np.float32)
+                wrong[r, b * S + j] = (p @ case.v[b].astype(np.float32)[idx]) @ case.wo[r].astype(np.float32)
     assert np.abs(out - wrong).max() > 3 * ATOL
+
+
+@pytest.fixture(autouse=True)
+def _simulator_runs_at_lnc_1(monkeypatch):
+    """The simulator launches the kernel without a grid (LNC 1). The mask layout (block length, QK swap) depends on
+    the LNC degree, so the masks built here must use the same degree the kernel sees (the server uses 2 for both)."""
+    import vllm_neuron.functional.attention.attention_decode_mask as M
+
+    monkeypatch.setattr(M, "get_logical_nc_config", lambda: 1)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="nkilib 2.34 attention_block_tkg, CP with CPCollectiveMode.REDUCE_SCATTER and S_tkg > 1: the combined output is "
+    "wrong (max error 0.8 against outputs of 0.5; S_tkg = 1 and the ALL_TO_ALL mode are right). attention_decode "
+    "resolves to REDUCE_SCATTER below 4 DCP ranks, so ErgoAttention keeps rows there.",
+)
+@pytest.mark.parametrize("S", [2, 4])
+def test_reduce_scatter_combine_with_several_query_tokens(S):
+    case = _Case(2, [30, 61], S)
+    case.mode = CPCollectiveMode.REDUCE_SCATTER
+    assert np.abs(case.run("block") - case.reference()).max() < ATOL

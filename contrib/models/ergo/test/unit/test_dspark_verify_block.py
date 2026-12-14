@@ -44,7 +44,10 @@ CASES = [
 
 @pytest.fixture
 def block_mode(monkeypatch):
+    """Block mode on the two-rank harness. The model keeps rows below 4 DCP ranks (the kernel's reduce-scatter combine
+    is wrong for S > 1); the torch fallback of attention_decode merges on its own, so the guard is lowered here."""
     monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
+    monkeypatch.setattr(ergo_model, "_BLOCK_VERIFY_MIN_DCP", 2)
 
 
 @pytest.mark.parametrize("priors,S", CASES)
@@ -97,6 +100,40 @@ def test_block_mode_falls_back_to_rows_above_eight_tokens(per_thread_groups, blo
     assert any(c[:2] == (18, 1) for c in calls)  # 2 requests x 9 tokens as 18 one-token rows
     for ref_out, out, _, _ in results:
         torch.testing.assert_close(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("priors,S", [([30, 61, 100], 8), ([0, 5], 4)])
+def test_block_verify_on_four_ranks_with_the_real_guard(per_thread_groups, monkeypatch, priors, S):
+    """DCP 4, the smallest group the model runs block mode on without lowering the guard."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
+    calls = []
+    real = ergo_model.NF.attention_decode
+
+    def spy(*a, **kw):
+        calls.append(tuple(kw["X"].shape))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy)
+    case = _case(priors, S, world=4)
+    results = _run_ranks(case)
+    assert any(c[1] == S for c in calls)
+    for ref_out, out, ref, blk in results:
+        torch.testing.assert_close(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+        assert torch.equal(blk.k_cache[1:], ref.k_cache[1:])
+
+
+def test_block_mode_stays_rows_below_four_dcp_ranks(per_thread_groups, monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
+    calls = []
+    real = ergo_model.NF.attention_decode
+
+    def spy(*a, **kw):
+        calls.append(tuple(kw["X"].shape))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy)
+    _run_ranks(_case([30, 61], 4))
+    assert any(c[:2] == (8, 1) for c in calls) and not any(c[1] == 4 for c in calls)
 
 
 def test_unknown_mode_is_rejected(monkeypatch):

@@ -82,6 +82,10 @@ def verify_attn_mode() -> str:
 
 # nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
 _BLOCK_VERIFY_MAX_S = 8
+# With fewer than 4 DCP ranks attention_decode resolves the CP output collective to REDUCE_SCATTER, and nkilib 2.34's
+# reduce-scatter combine is wrong for more than one query token per request (CPU simulator, K01 note); the all-to-all
+# combine, used from 4 ranks, is right. Ergo serves DCP 8. Below 4 ranks the block stays rows.
+_BLOCK_VERIFY_MIN_DCP = 4
 
 
 def dcp_rows_per_kernel_call(q_heads: int, s_prior: int, lnc: int = 2, s_active: int = 1) -> int:
@@ -581,7 +585,12 @@ class ErgoAttention(nn.Module):
         # reads each request's KV once and merges once, instead of S times. The block's K/V are still written
         # first, so a later token reads the earlier ones from the cache exactly as a row does.
         verify = self.dcp_size > 1 and S > 1
-        block = verify and verify_attn_mode() == "block" and S <= _BLOCK_VERIFY_MAX_S
+        block = (
+            verify
+            and verify_attn_mode() == "block"
+            and S <= _BLOCK_VERIFY_MAX_S
+            and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
+        )
         rows = verify and not block
         if verify:
             self._write_block_kv(hidden_states, slot_mapping, block_size)
