@@ -410,39 +410,116 @@ def render_all_ergo_readme_svgs(
     cand_points: dict[str, dict],
     series_label: str = "Covex Trn2 (unofficial, C1–C32)",
     base_points: dict[str, dict[str, float]] | None = None,
+    base_label: str = "Dec 5–6, 2026 baseline",
 ) -> dict[str, str]:
     """Return a map of repo-relative SVG asset path -> deterministic SVG text."""
+    frontier_base_label = (
+        f"{base_label} (C1–C32)" if "(C1–C32)" not in base_label else base_label
+    )
     return {
         "docs/assets/ergo-agentx-curve-light.svg": render_curve_svg(
-            cand_points, "light", series_label=series_label, base_points=base_points
+            cand_points,
+            "light",
+            series_label=series_label,
+            base_points=base_points,
+            base_label=base_label,
         ),
         "docs/assets/ergo-agentx-curve-dark.svg": render_curve_svg(
-            cand_points, "dark", series_label=series_label, base_points=base_points
+            cand_points,
+            "dark",
+            series_label=series_label,
+            base_points=base_points,
+            base_label=base_label,
         ),
         "docs/assets/ergo-agentx-frontier-light.svg": render_frontier_svg(
-            cand_points, "light", series_label=series_label, base_points=base_points
+            cand_points,
+            "light",
+            series_label=series_label,
+            base_points=base_points,
+            base_label=frontier_base_label,
         ),
         "docs/assets/ergo-agentx-frontier-dark.svg": render_frontier_svg(
-            cand_points, "dark", series_label=series_label, base_points=base_points
+            cand_points,
+            "dark",
+            series_label=series_label,
+            base_points=base_points,
+            base_label=frontier_base_label,
         ),
     }
 
 
+def _resolve_export_dir(repo_root: Path, summary_json: Path, rec_rel: str) -> Path:
+    for cand in (
+        repo_root / rec_rel,
+        repo_root / "benchmarks/results" / rec_rel,
+        summary_json.parent / rec_rel,
+    ):
+        if cand.exists():
+            return cand.resolve().parent if cand.is_file() else cand.resolve()
+    raise SystemExit(f"Export path not found for {rec_rel!r} under {repo_root}")
+
+
+def rescore_summary_for_charts(
+    summary_json: Path,
+    repo_root: Path,
+) -> tuple[dict[str, dict], dict[str, dict] | None, str, str]:
+    """Re-score candidate and baseline exports from `summary_json` identically to CI."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import score as score_mod  # noqa: E402
+    from prices import DEFAULT_PRICES  # noqa: E402
+
+    data = json.loads(summary_json.read_text())
+    chips = int(data.get("chips_used") or 16)
+    records = {str(k).lower(): v for k, v in (data.get("sanitized_records") or {}).items()}
+    cand_pts: dict[str, dict] = {}
+    for ck, _ in CONCS:
+        if ck not in records:
+            raise SystemExit(f"{summary_json}: missing sanitized_records['{ck}']")
+        edir = _resolve_export_dir(repo_root, summary_json, records[ck])
+        cand_pts[ck] = score_mod.score(edir, chips, dict(DEFAULT_PRICES), ck, strict_finalized=True)
+
+    base_info = data.get("baseline") if isinstance(data.get("baseline"), dict) else None
+    base_pts: dict[str, dict] | None = None
+    base_label = "Dec 5–6, 2026 baseline"
+    if base_info and isinstance(base_info.get("sanitized_records"), dict):
+        b_recs = {str(k).lower(): v for k, v in base_info["sanitized_records"].items()}
+        base_pts = {}
+        for ck, _ in CONCS:
+            if ck not in b_recs:
+                raise SystemExit(f"{summary_json}: missing baseline.sanitized_records['{ck}']")
+            bdir = _resolve_export_dir(repo_root, summary_json, b_recs[ck])
+            base_pts[ck] = score_mod.score(bdir, chips, dict(DEFAULT_PRICES), ck, strict_finalized=True)
+        b_sha = str(base_info.get("commit_sha") or "").strip()
+        base_label = str(base_info.get("series_label") or (f"main @ {b_sha[:7]} baseline" if b_sha else base_label))
+
+    series_label = str(data.get("series_label") or "Covex Trn2 (unofficial, C1–C32)")
+    return cand_pts, base_pts, series_label, base_label
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Render Ergo README SVGs from a 6-point summary JSON.")
+    ap = argparse.ArgumentParser(description="Render Ergo README SVGs from re-scored exports.")
     ap.add_argument("summary_json", type=Path)
     ap.add_argument("--repo-root", type=Path, default=Path("."))
     ap.add_argument("--series-label", default=None)
     ap.add_argument("--write", action="store_true", help="write the 4 SVG files under docs/assets/")
     args = ap.parse_args(argv)
 
-    data = json.loads(args.summary_json.read_text())
-    pts = {str(k).lower(): v for k, v in (data.get("points") or {}).items()}
-    label = args.series_label or data.get("series_label") or "Covex Trn2 (unofficial, C1–C32)"
-    svgs = render_all_ergo_readme_svgs(pts, series_label=label)
+    repo_root = args.repo_root.resolve()
+    summary_p = args.summary_json if args.summary_json.is_absolute() else (repo_root / args.summary_json)
+    if not summary_p.exists():
+        summary_p = args.summary_json.resolve()
+    cand_pts, base_pts, series_label, base_label = rescore_summary_for_charts(summary_p, repo_root)
+    if args.series_label:
+        series_label = args.series_label
+    svgs = render_all_ergo_readme_svgs(
+        cand_pts,
+        series_label=series_label,
+        base_points=base_pts,
+        base_label=base_label,
+    )
     if args.write:
         for rel, content in svgs.items():
-            out_p = args.repo_root / rel
+            out_p = repo_root / rel
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(content)
             print(f"Wrote {out_p}")

@@ -171,18 +171,20 @@ def _parse_pair_or_single(cell: str) -> tuple[float | None, float | None]:
     return None, None
 
 
-def _extract_cand_token(cell: str) -> str | None:
-    """Extract the exact displayed candidate numeric literal (preserving trailing zeros)."""
+def _extract_side_token(cell: str, side: int) -> str | None:
+    """Extract displayed numeric literal from `side=0` (base) or `side=-1` (cand)."""
     cleaned = re.sub(r"\([^)]*\)", " ", cell).replace("*", "").replace(",", "")
     parts = re.split(r"->|→", cleaned)
-    cand_part = parts[-1]
-    m = re.search(r"[-+]?\d+(?:\.\d+)?", cand_part)
+    if side == 0 and len(parts) < 2:
+        return None
+    target = parts[0] if side == 0 else parts[-1]
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", target)
     return m.group(0) if m else None
 
 
-def _matches_displayed_precision(cell: str, actual_val: float) -> tuple[bool, str]:
-    """Compare displayed candidate value with `actual_val` rounded to the displayed precision."""
-    tok = _extract_cand_token(cell)
+def _matches_displayed_precision(cell: str, actual_val: float, *, side: int = -1) -> tuple[bool, str]:
+    """Compare displayed base (`side=0`) or cand (`side=-1`) value with `actual_val` at displayed precision."""
+    tok = _extract_side_token(cell, side)
     if tok is None:
         return False, "no numeric value found"
     decimals = len(tok.split(".", 1)[1]) if "." in tok else 0
@@ -250,6 +252,11 @@ def _inspect_export_identity_and_run_config(
             except ValueError as exc:
                 cfg_errs.append(f"{cfg_p.name}: invalid JSON ({exc})")
                 continue
+            if "valid_submission" in cfg_obj and cfg_obj["valid_submission"] is not None:
+                if cfg_obj["valid_submission"] is not True:
+                    cfg_errs.append(
+                        f"{cfg_p.name}: valid_submission={cfg_obj['valid_submission']!r} (must be true)"
+                    )
             for cand_c in (
                 cfg_obj.get("concurrency"),
                 (cfg_obj.get("input_config") or {}).get("concurrency"),
@@ -462,6 +469,24 @@ def validate_gate(
         return True, [], warnings
 
     # --- Full Ergo Headline / SemiAnalysis Promotion Gate ---
+    sha_m = re.search(
+        r"Baseline SHA\s*->\s*This PR SHA[^\n]*:\s*`?([0-9a-f]{7,40})`?\s*(?:->|→)\s*`?([0-9a-f]{7,40})`?",
+        bench_section,
+        re.I,
+    )
+    if not sha_m:
+        errors.append(
+            "Public Ergo curve promotion requires non-blank git commit SHAs on "
+            "'- Baseline SHA -> This PR SHA (same instance, same settings): <base_sha> -> <pr_sha>'."
+        )
+        return False, errors, warnings
+    declared_base_sha, declared_cand_sha = sha_m.group(1).lower(), sha_m.group(2).lower()
+    if declared_base_sha.startswith(declared_cand_sha) or declared_cand_sha.startswith(declared_base_sha):
+        errors.append(
+            f"Declared Baseline SHA ({declared_base_sha}) and PR SHA ({declared_cand_sha}) must be distinct."
+        )
+        return False, errors, warnings
+
     missing_table = [c.upper() for c in REQUIRED_CONCS if c not in ergo_measured_rows]
     if missing_table:
         errors.append(
@@ -471,7 +496,7 @@ def validate_gate(
         )
         return False, errors, warnings
 
-    # Enforce paired base -> PR values and the 2% no-regression rule on public promotion
+    # Require paired base -> PR values in all 5 performance columns (unrounded 2% check runs after re-scoring)
     missing_pairs: list[str] = []
     for c_key in REQUIRED_CONCS:
         r_cells = ergo_measured_rows[c_key]
@@ -483,19 +508,6 @@ def validate_gate(
         errors.append(
             "Public Ergo curve promotion requires paired 'base -> PR' comparisons across all "
             f"C1-C32 performance columns; missing base -> PR pair in: {', '.join(missing_pairs[:6])}."
-        )
-        return False, errors, warnings
-    if regressions_over_2pct:
-        errors.append(
-            "Public Ergo curve promotion enforces the <= 2% no-regression rule across C1-C32 "
-            f"(regressions found: {'; '.join(regressions_over_2pct)}). Internal experiments "
-            "with tradeoffs may merge behind a flag without updating README.md or docs/assets/ergo-*."
-        )
-        return False, errors, warnings
-    if not has_qualifying_gain:
-        errors.append(
-            "Public Ergo curve promotion requires at least +3% throughput/decode speed or "
-            "-5% TTFT/E2E improvement over baseline."
         )
         return False, errors, warnings
 
@@ -598,6 +610,10 @@ def validate_gate(
                 f"{jf.name}: missing declared build provenance ('engine', 'commit_sha', or 'candidate')"
             )
 
+        if "valid_submission" in data and data["valid_submission"] is not None:
+            if data["valid_submission"] is not True:
+                j_errs.append(f"{jf.name}: top-level valid_submission={data['valid_submission']!r} (must be true)")
+
         chips = data.get("chips_used")
         if not _is_int(chips) or chips != 16:
             j_errs.append(
@@ -606,186 +622,274 @@ def validate_gate(
             last_json_errors.extend(j_errs)
             continue
 
-        raw_points = data.get("points") or {}
-        points = {str(k).lower(): v for k, v in raw_points.items()}
-        raw_records = data.get("sanitized_records") or {}
-        records = {str(k).lower(): v for k, v in raw_records.items()}
+        base_info = data.get("baseline")
+        if not isinstance(base_info, dict):
+            j_errs.append(
+                f"{jf.name}: missing 'baseline' object binding a named same-instance main run "
+                "(requires commit_sha, same_instance=true, and sanitized_records)"
+            )
+            last_json_errors.extend(j_errs)
+            continue
+        json_base_sha = str(base_info.get("commit_sha") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{7,40}", json_base_sha) or not (
+            json_base_sha.startswith(declared_base_sha) or declared_base_sha.startswith(json_base_sha)
+        ):
+            j_errs.append(
+                f"{jf.name}: baseline.commit_sha={base_info.get('commit_sha')!r} does not match "
+                f"PR body Baseline SHA ({declared_base_sha})"
+            )
+        if base_info.get("same_instance") is not True:
+            j_errs.append(
+                f"{jf.name}: baseline.same_instance={base_info.get('same_instance')!r} (must be true)"
+            )
+        if "valid_submission" in base_info and base_info["valid_submission"] is not None:
+            if base_info["valid_submission"] is not True:
+                j_errs.append(f"{jf.name}: baseline.valid_submission={base_info['valid_submission']!r} (must be true)")
+
         resolved_exports: set[Path] = set()
         seen_raw_shas: dict[str, str] = {}
         seen_canon_shas: dict[str, str] = {}
-        rescored_by_conc: dict[str, dict] = {}
 
-        for c in REQUIRED_CONCS:
-            expected_c = int(c.lstrip("c"))
-            if c not in points:
-                j_errs.append(f"{jf.name}: missing point '{c}'")
-                continue
-            pt = points[c]
-            pt_conc = pt.get("concurrency")
-            if not _is_int(pt_conc) or pt_conc != expected_c:
-                j_errs.append(
-                    f"{jf.name} [{c}]: point concurrency={pt_conc!r} (must equal {expected_c})"
-                )
-            rec_rel = records.get(c)
-            if not rec_rel:
-                j_errs.append(f"{jf.name} [{c}]: missing sanitized_records['{c}'] path")
-                continue
-
-            cand_paths = [repo_root / rec_rel, repo_root / "benchmarks/results" / rec_rel]
-            export_path = next((cp.resolve() for cp in cand_paths if cp.exists()), None)
-            if export_path is None:
-                j_errs.append(f"{jf.name} [{c}]: sanitized export not found at {rec_rel}")
-                continue
-            if export_path.name != "profile_export.jsonl":
-                j_errs.append(
-                    f"{jf.name} [{c}]: export must be named 'profile_export.jsonl' (got {export_path.name})"
-                )
-                continue
-            if export_path in resolved_exports:
-                j_errs.append(
-                    f"{jf.name} [{c}]: duplicate profile_export.jsonl path shared with another concurrency"
-                )
-                continue
-            resolved_exports.add(export_path)
-
-            raw_sha, canon_sha, run_concs, cfg_errs = _inspect_export_identity_and_run_config(
-                export_path
+        def _rescore_arm(
+            arm_tag: str,
+            raw_records_map: dict,
+            raw_points_map: dict | None,
+        ) -> dict[str, dict]:
+            arm_rescored: dict[str, dict] = {}
+            rec_map = {str(k).lower(): v for k, v in (raw_records_map or {}).items()}
+            pt_map = (
+                {str(k).lower(): v for k, v in raw_points_map.items()}
+                if isinstance(raw_points_map, dict)
+                else None
             )
-            if cfg_errs:
-                j_errs.extend(f"{jf.name} [{c}]: {ce}" for ce in cfg_errs)
-                continue
-            if raw_sha in seen_raw_shas or canon_sha in seen_canon_shas:
-                prev_c = seen_raw_shas.get(raw_sha) or seen_canon_shas.get(canon_sha)
-                j_errs.append(
-                    f"{jf.name} [{c}]: export content duplicates '{prev_c}' "
-                    "(each concurrency must come from its own distinct AgentX run)"
-                )
-                continue
-            seen_raw_shas[raw_sha] = c
-            seen_canon_shas[canon_sha] = c
-
-            if not run_concs:
-                j_errs.append(
-                    f"{jf.name} [{c}]: missing run configuration concurrency (record "
-                    "concurrency in sibling run_config.json or record metadata.concurrency)"
-                )
-                continue
-            if set(run_concs) != {expected_c}:
-                j_errs.append(
-                    f"{jf.name} [{c}]: run configuration concurrency {sorted(set(run_concs))} "
-                    f"does not match point {expected_c}"
-                )
-                continue
-
-            try:
-                actual = score_mod.score(
-                    export_path.parent,
-                    16,
-                    dict(DEFAULT_PRICES),
-                    c,
-                    strict_finalized=True,
-                )
-            except (SystemExit, ValueError, ZeroDivisionError, KeyError, TypeError) as exc:
-                j_errs.append(f"{jf.name} [{c}]: score.py rejected {export_path}: {exc}")
-                continue
-
-            if actual["unknown_phases"]:
-                j_errs.append(
-                    f"{jf.name} [{c}]: export contains unknown/missing benchmark_phase records "
-                    f"{actual['unknown_phases']} (all records must be 'profiling' or 'warmup')"
-                )
-                continue
-
-            peak_req = actual.get("peak_concurrent_requests", 0)
-            max_plausible_peak = max(8, expected_c * 4)
-            if peak_req < expected_c or peak_req > max_plausible_peak:
-                j_errs.append(
-                    f"{jf.name} [{c}]: export peak_concurrent_requests={peak_req} is inconsistent "
-                    f"with concurrency {expected_c} (expected [{expected_c}, {max_plausible_peak}])"
-                )
-                continue
-
-            rescored_by_conc[c] = actual
-
-            if actual["duration_s"] < 3500.0:
-                j_errs.append(
-                    f"{jf.name} [{c}]: re-scored duration_s={actual['duration_s']} (< 3500s 1h requirement)"
-                )
-            if actual["profiling_requests_error"] != 0:
-                j_errs.append(
-                    f"{jf.name} [{c}]: re-scored profiling_requests_error="
-                    f"{actual['profiling_requests_error']} (must be 0)"
-                )
-            if actual["profiling_requests_ok"] <= 0:
-                j_errs.append(f"{jf.name} [{c}]: re-scored profiling_requests_ok <= 0")
-
-            # Verify summary JSON matches re-scored export counts and metrics
-            for exact_key in (
-                "profiling_requests_ok",
-                "profiling_requests_error",
-                "warmup_requests_ok",
-                "warmup_requests_error",
-            ):
-                s_val = pt.get(exact_key)
-                if not _is_int(s_val) or s_val != actual[exact_key]:
+            for c in REQUIRED_CONCS:
+                expected_c = int(c.lstrip("c"))
+                tag_c = f"{arm_tag}.{c}" if arm_tag != "candidate" else c
+                pt = pt_map.get(c) if pt_map is not None else None
+                if pt_map is not None:
+                    if pt is None:
+                        j_errs.append(f"{jf.name}: missing point '{tag_c}'")
+                        continue
+                    if "valid_submission" in pt and pt["valid_submission"] is not None:
+                        if pt["valid_submission"] is not True:
+                            j_errs.append(
+                                f"{jf.name} [{tag_c}]: valid_submission={pt['valid_submission']!r} "
+                                "(explicit false/invalid submission cannot be promoted)"
+                            )
+                    pt_conc = pt.get("concurrency")
+                    if not _is_int(pt_conc) or pt_conc != expected_c:
+                        j_errs.append(
+                            f"{jf.name} [{tag_c}]: point concurrency={pt_conc!r} (must equal {expected_c})"
+                        )
+                rec_rel = rec_map.get(c)
+                if not rec_rel:
+                    j_errs.append(f"{jf.name} [{tag_c}]: missing sanitized_records['{c}'] path")
+                    continue
+                cand_paths = [repo_root / rec_rel, repo_root / "benchmarks/results" / rec_rel, jf.parent / rec_rel]
+                export_path = next((cp.resolve() for cp in cand_paths if cp.exists()), None)
+                if export_path is None:
+                    j_errs.append(f"{jf.name} [{tag_c}]: sanitized export not found at {rec_rel}")
+                    continue
+                if export_path.name != "profile_export.jsonl":
                     j_errs.append(
-                        f"{jf.name} [{c}]: summary {exact_key}={s_val!r} does not match "
-                        f"re-scored export ({actual[exact_key]})"
+                        f"{jf.name} [{tag_c}]: export must be named 'profile_export.jsonl' (got {export_path.name})"
+                    )
+                    continue
+                if export_path in resolved_exports:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: duplicate profile_export.jsonl path shared with another point"
+                    )
+                    continue
+                resolved_exports.add(export_path)
+
+                raw_sha, canon_sha, run_concs, cfg_errs = _inspect_export_identity_and_run_config(export_path)
+                if cfg_errs:
+                    j_errs.extend(f"{jf.name} [{tag_c}]: {ce}" for ce in cfg_errs)
+                    continue
+                if raw_sha in seen_raw_shas or canon_sha in seen_canon_shas:
+                    prev_c = seen_raw_shas.get(raw_sha) or seen_canon_shas.get(canon_sha)
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: export content duplicates '{prev_c}' "
+                        "(each baseline and candidate point must come from its own distinct AgentX run)"
+                    )
+                    continue
+                seen_raw_shas[raw_sha] = tag_c
+                seen_canon_shas[canon_sha] = tag_c
+
+                if not run_concs:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: missing run configuration concurrency (record "
+                        "concurrency in sibling run_config.json or record metadata.concurrency)"
+                    )
+                    continue
+                if set(run_concs) != {expected_c}:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: run configuration concurrency {sorted(set(run_concs))} "
+                        f"does not match point {expected_c}"
+                    )
+                    continue
+
+                try:
+                    actual = score_mod.score(
+                        export_path.parent,
+                        16,
+                        dict(DEFAULT_PRICES),
+                        c,
+                        strict_finalized=True,
+                        include_unrounded=True,
+                    )
+                except (SystemExit, ValueError, ZeroDivisionError, KeyError, TypeError) as exc:
+                    j_errs.append(f"{jf.name} [{tag_c}]: score.py rejected {export_path}: {exc}")
+                    continue
+
+                if actual["unknown_phases"]:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: export contains unknown/missing benchmark_phase records "
+                        f"{actual['unknown_phases']} (all records must be 'profiling' or 'warmup')"
+                    )
+                    continue
+
+                peak_req = actual.get("peak_concurrent_requests", 0)
+                max_plausible_peak = max(8, expected_c * 4)
+                if peak_req < expected_c or peak_req > max_plausible_peak:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: export peak_concurrent_requests={peak_req} is inconsistent "
+                        f"with concurrency {expected_c} (expected [{expected_c}, {max_plausible_peak}])"
+                    )
+                    continue
+
+                if actual["duration_s"] < 3500.0:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: re-scored duration_s={actual['duration_s']} (< 3500s 1h requirement)"
+                    )
+                if actual["profiling_requests_error"] != 0:
+                    j_errs.append(
+                        f"{jf.name} [{tag_c}]: re-scored profiling_requests_error="
+                        f"{actual['profiling_requests_error']} (must be 0)"
+                    )
+                if actual["profiling_requests_ok"] <= 0:
+                    j_errs.append(f"{jf.name} [{tag_c}]: re-scored profiling_requests_ok <= 0")
+
+                if pt is not None:
+                    for exact_key in (
+                        "profiling_requests_ok",
+                        "profiling_requests_error",
+                        "warmup_requests_ok",
+                        "warmup_requests_error",
+                    ):
+                        s_val = pt.get(exact_key)
+                        if not _is_int(s_val) or s_val != actual[exact_key]:
+                            j_errs.append(
+                                f"{jf.name} [{tag_c}]: summary {exact_key}={s_val!r} does not match "
+                                f"re-scored export ({actual[exact_key]})"
+                            )
+                    for m_key, tol in (
+                        ("duration_s", 0.5),
+                        ("p90_interactivity_tok_s_per_user", 0.02),
+                        ("total_tok_s_per_chip", 0.5),
+                        ("output_tok_s_per_chip", 0.02),
+                        ("ttft_p90_s", 0.1),
+                        ("e2e_p90_s", 0.1),
+                    ):
+                        s_val = pt.get(m_key)
+                        a_val = actual[m_key]
+                        if not _is_num(s_val) or abs(float(s_val) - float(a_val)) > tol:
+                            j_errs.append(
+                                f"{jf.name} [{tag_c}]: summary {m_key}={s_val!r} does not match "
+                                f"re-scored export ({a_val})"
+                            )
+                arm_rescored[c] = actual
+            return arm_rescored
+
+        rescored_by_conc = _rescore_arm("candidate", data.get("sanitized_records") or {}, data.get("points") or {})
+        rescored_base_by_conc = _rescore_arm(
+            "baseline",
+            base_info.get("sanitized_records") or {},
+            base_info.get("points") if isinstance(base_info.get("points"), dict) else None,
+        )
+
+        # Verify PR table base -> PR values against re-scored baseline & candidate, and compute unrounded 2% rule
+        table_checks = (
+            (1, "p90_interactivity_tok_s_per_user", "P90 decode tok/s/user", "higher"),
+            (2, "total_tok_s_per_chip", "Total tok/s/chip", "higher"),
+            (3, "output_tok_s_per_chip", "Output tok/s/chip", "higher"),
+            (4, "ttft_p90_s", "P90 TTFT s", "lower"),
+            (5, "e2e_p90_s", "P90 E2E s", "lower"),
+        )
+        if len(rescored_by_conc) == 6 and len(rescored_base_by_conc) == 6:
+            unrounded_regs: list[str] = []
+            unrounded_gain = False
+            for c in REQUIRED_CONCS:
+                actual = rescored_by_conc[c]
+                base_actual = rescored_base_by_conc[c]
+                row_cells = ergo_measured_rows[c]
+                for col_idx, m_key, col_label, direction in table_checks:
+                    ok_b, reason_b = _matches_displayed_precision(
+                        row_cells[col_idx], float(base_actual[m_key]), side=0
+                    )
+                    if not ok_b:
+                        j_errs.append(
+                            f"PR table [{c.upper()}] baseline {col_label} ({row_cells[col_idx]!r}) "
+                            f"does not match re-scored baseline export: {reason_b}"
+                        )
+                    ok_c, reason_c = _matches_displayed_precision(
+                        row_cells[col_idx], float(actual[m_key]), side=-1
+                    )
+                    if not ok_c:
+                        j_errs.append(
+                            f"PR table [{c.upper()}] candidate {col_label} ({row_cells[col_idx]!r}) "
+                            f"does not match re-scored candidate export: {reason_c}"
+                        )
+                    raw_b = base_actual["_unrounded"][m_key]
+                    raw_c = actual["_unrounded"][m_key]
+                    pct = (raw_c - raw_b) / raw_b
+                    if direction == "higher":
+                        if pct >= 0.03:
+                            unrounded_gain = True
+                        if pct < -0.02:
+                            unrounded_regs.append(
+                                f"{c.upper()} {col_label}: {raw_b:.4f} -> {raw_c:.4f} ({pct * 100:.2f}%)"
+                            )
+                    else:
+                        if pct <= -0.05:
+                            unrounded_gain = True
+                        if pct > 0.02:
+                            unrounded_regs.append(
+                                f"{c.upper()} {col_label}: {raw_b:.4f} -> {raw_c:.4f} (+{pct * 100:.2f}%)"
+                            )
+
+                win_ok_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", row_cells[6].replace(",", ""))]
+                if (
+                    len(win_ok_nums) < 2
+                    or abs(win_ok_nums[0] - float(actual["duration_s"])) > 2.0
+                    or int(round(win_ok_nums[1])) != actual["profiling_requests_ok"]
+                ):
+                    j_errs.append(
+                        f"PR table [{c.upper()}] Window s / Profiled OK ({row_cells[6]!r}) "
+                        f"does not match re-scored export ({actual['duration_s']}s / "
+                        f"{actual['profiling_requests_ok']})"
+                    )
+                err_nums = [int(x) for x in re.findall(r"\d+", row_cells[7])]
+                if (
+                    len(err_nums) < 2
+                    or err_nums[0] != actual["profiling_requests_error"]
+                    or err_nums[1] != actual["warmup_requests_error"]
+                ):
+                    j_errs.append(
+                        f"PR table [{c.upper()}] Profiling / Warmup Err ({row_cells[7]!r}) "
+                        f"does not match re-scored export ({actual['profiling_requests_error']} / "
+                        f"{actual['warmup_requests_error']})"
                     )
 
-            float_checks = (
-                ("duration_s", 0.5),
-                ("p90_interactivity_tok_s_per_user", 0.02),
-                ("total_tok_s_per_chip", 0.5),
-                ("output_tok_s_per_chip", 0.02),
-                ("ttft_p90_s", 0.1),
-                ("e2e_p90_s", 0.1),
-            )
-            for m_key, tol in float_checks:
-                s_val = pt.get(m_key)
-                a_val = actual[m_key]
-                if not _is_num(s_val) or abs(float(s_val) - float(a_val)) > tol:
-                    j_errs.append(
-                        f"{jf.name} [{c}]: summary {m_key}={s_val!r} does not match "
-                        f"re-scored export ({a_val})"
-                    )
-
-            # Verify PR markdown table row matches re-scored export rounded to displayed precision
-            row_cells = ergo_measured_rows[c]
-            table_checks = (
-                (1, "p90_interactivity_tok_s_per_user", "P90 decode tok/s/user"),
-                (2, "total_tok_s_per_chip", "Total tok/s/chip"),
-                (3, "output_tok_s_per_chip", "Output tok/s/chip"),
-                (4, "ttft_p90_s", "P90 TTFT s"),
-                (5, "e2e_p90_s", "P90 E2E s"),
-            )
-            for col_idx, m_key, col_label in table_checks:
-                a_val = float(actual[m_key])
-                ok_prec, reason = _matches_displayed_precision(row_cells[col_idx], a_val)
-                if not ok_prec:
-                    j_errs.append(
-                        f"PR table [{c.upper()}] {col_label} ({row_cells[col_idx]!r}) "
-                        f"does not match re-scored export: {reason}"
-                    )
-
-            win_ok_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", row_cells[6].replace(",", ""))]
-            if (
-                len(win_ok_nums) < 2
-                or abs(win_ok_nums[0] - float(actual["duration_s"])) > 2.0
-                or int(round(win_ok_nums[1])) != actual["profiling_requests_ok"]
-            ):
+            if unrounded_regs:
                 j_errs.append(
-                    f"PR table [{c.upper()}] Window s / Profiled OK ({row_cells[6]!r}) "
-                    f"does not match re-scored export ({actual['duration_s']}s / "
-                    f"{actual['profiling_requests_ok']})"
+                    "Public Ergo curve promotion enforces the <= 2% no-regression rule on unrounded "
+                    f"re-scored baseline vs candidate ({'; '.join(unrounded_regs)})"
                 )
-
-            err_nums = [int(x) for x in re.findall(r"\d+", row_cells[7])]
-            if len(err_nums) < 2 or err_nums[0] != actual["profiling_requests_error"] or err_nums[1] != actual["warmup_requests_error"]:
+            if not unrounded_gain:
                 j_errs.append(
-                    f"PR table [{c.upper()}] Profiling / Warmup Err ({row_cells[7]!r}) "
-                    f"does not match re-scored export ({actual['profiling_requests_error']} / "
-                    f"{actual['warmup_requests_error']})"
+                    "Public Ergo curve promotion requires at least +3% throughput/decode speed or "
+                    "-5% TTFT/E2E improvement on unrounded re-scored baseline vs candidate"
                 )
 
         # If README.md's Ergo table added/edited a C1-C32 row, compare rounded to displayed precision
@@ -825,10 +929,16 @@ def validate_gate(
                             )
 
         # Verify committed / changed Ergo SVGs match deterministic output generated from validated scores
-        if len(rescored_by_conc) == 6:
+        if len(rescored_by_conc) == 6 and len(rescored_base_by_conc) == 6:
             series_label = str(data.get("series_label") or "Covex Trn2 (unofficial, C1–C32)")
+            base_label = str(
+                base_info.get("series_label") or f"main @ {json_base_sha[:7]} baseline"
+            )
             expected_svgs = charts_mod.render_all_ergo_readme_svgs(
-                rescored_by_conc, series_label=series_label
+                rescored_by_conc,
+                series_label=series_label,
+                base_points=rescored_base_by_conc,
+                base_label=base_label,
             )
             changed_ergo_assets = [f for f in changed_files if f.startswith("docs/assets/ergo-")]
             for asset_rel in changed_ergo_assets:
@@ -850,7 +960,7 @@ def validate_gate(
                     j_errs.append(
                         f"{svg_rel}: committed SVG does not match chart generated from "
                         f"validated exports (run: python3 -I benchmarks/agentx/render_ergo_readme_charts.py "
-                        f"benchmarks/results/{jf.name} --write)"
+                        f"benchmarks/results/{jf.name} --repo-root . --write)"
                     )
 
         if not j_errs:

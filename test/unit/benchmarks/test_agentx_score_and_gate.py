@@ -97,25 +97,39 @@ def _make_valid_export_lines(
     return "\n".join(json.dumps(r) for r in rows) + "\n"
 
 
-def _build_checked_promotion_body(template: str, scored_points: dict[str, dict]) -> str:
-    """Populate all 6 C1-C32 rows (non-regressing vs baseline) and all 6 named attestations."""
-    body = template
+def _build_checked_promotion_body(
+    template: str,
+    scored_points: dict[str, dict],
+    base_points: dict[str, dict] | None = None,
+    base_sha: str = "d218c77",
+    cand_sha: str = "e853218",
+) -> str:
+    """Populate all 6 C1-C32 rows from scored baseline & candidate and all 6 named attestations."""
+    body = template.replace(
+        "- Baseline SHA -> This PR SHA (same instance, same settings):",
+        f"- Baseline SHA -> This PR SHA (same instance, same settings): {base_sha} -> {cand_sha}",
+    )
     for c_low in gate_mod.REQUIRED_CONCS:
         c_up = c_low.upper()
         sc = scored_points[c_low]
+        bc = base_points[c_low] if base_points else None
         dec_v = sc["p90_interactivity_tok_s_per_user"]
         tot_v = sc["total_tok_s_per_chip"]
         out_v = sc["output_tok_s_per_chip"]
         ttft_v = sc["ttft_p90_s"]
         e2e_v = sc["e2e_p90_s"]
-        # Construct baseline values that are ~10% slower (0 regressions, >= +3% gain)
+        b_dec = bc["p90_interactivity_tok_s_per_user"] if bc else round(dec_v * 0.9, 3)
+        b_tot = bc["total_tok_s_per_chip"] if bc else round(tot_v * 0.9, 1)
+        b_out = bc["output_tok_s_per_chip"] if bc else round(out_v * 0.9, 3)
+        b_ttft = bc["ttft_p90_s"] if bc else round(ttft_v * 1.1, 2)
+        b_e2e = bc["e2e_p90_s"] if bc else round(e2e_v * 1.1, 2)
         row = (
             f"| {c_up} "
-            f"| {round(dec_v * 0.9, 3)} -> {dec_v} "
-            f"| {round(tot_v * 0.9, 1)} -> {tot_v} "
-            f"| {round(out_v * 0.9, 3)} -> {out_v} "
-            f"| {round(ttft_v * 1.1, 2)} -> {ttft_v} "
-            f"| {round(e2e_v * 1.1, 2)} -> {e2e_v} "
+            f"| {b_dec} -> {dec_v} "
+            f"| {b_tot} -> {tot_v} "
+            f"| {b_out} -> {out_v} "
+            f"| {b_ttft} -> {ttft_v} "
+            f"| {b_e2e} -> {e2e_v} "
             f"| {sc['duration_s']}s / {sc['profiling_requests_ok']} "
             f"| {sc['profiling_requests_error']} / {sc['warmup_requests_error']} |"
         )
@@ -159,16 +173,23 @@ def _stage_valid_six_point_workspace(
     template: str,
     *,
     c32_itl_ms: float = 90.0,
+    c1_base_isl_mult: float = 1.0,
 ) -> tuple[dict[str, dict], Path, str, str]:
-    """Build a complete, genuinely passing 6-point promotion workspace in `root`."""
+    """Build a complete, genuinely passing 6-point promotion workspace with same-instance baseline."""
     res_dir = root / "benchmarks/results/2026-12-20-ergo-full"
     san_recs: dict[str, str] = {}
+    base_san_recs: dict[str, str] = {}
     pts: dict[str, dict] = {}
+    base_pts: dict[str, dict] = {}
     for idx, c in enumerate(gate_mod.REQUIRED_CONCS):
         c_num = int(c.lstrip("c"))
-        cdir = res_dir / c
+        cdir = res_dir / "cand" / c
+        bdir = res_dir / "base" / c
         cdir.mkdir(parents=True, exist_ok=True)
+        bdir.mkdir(parents=True, exist_ok=True)
         itl_val = c32_itl_ms if c == "c32" else (40.0 + idx * 10.0)
+        cand_isl = 120000 + idx * 5000
+        cand_osl = 600 + idx * 20
         (cdir / "profile_export.jsonl").write_text(
             _make_valid_export_lines(
                 concurrency=c_num,
@@ -176,35 +197,56 @@ def _stage_valid_six_point_workspace(
                 itl_ms=itl_val,
                 ttft_ms=1500.0 + idx * 500.0,
                 e2e_ms=30000.0 + idx * 5000.0,
-                isl=120000 + idx * 5000,
-                osl=600 + idx * 20,
+                isl=cand_isl,
+                osl=cand_osl,
             )
         )
         (cdir / "run_config.json").write_text(json.dumps({"concurrency": c_num}))
         sc = score_mod.score(cdir, 16, dict(DEFAULT_PRICES), c, strict_finalized=True)
         sc["concurrency"] = c_num
-        san_recs[c] = f"2026-12-20-ergo-full/{c}/profile_export.jsonl"
+        san_recs[c] = f"2026-12-20-ergo-full/cand/{c}/profile_export.jsonl"
         pts[c] = sc
+
+        # Same-instance main baseline (~10% slower across metrics unless overridden for regression tests)
+        b_isl = int(round(cand_isl * 0.90 * (c1_base_isl_mult if c == "c1" else 1.0)))
+        b_osl = int(round(cand_osl * 0.90))
+        (bdir / "profile_export.jsonl").write_text(
+            _make_valid_export_lines(
+                concurrency=c_num,
+                n_prof=max(40, c_num + 12),
+                itl_ms=round(itl_val * 1.12, 3),
+                ttft_ms=round((1500.0 + idx * 500.0) * 1.12, 2),
+                e2e_ms=round((30000.0 + idx * 5000.0) * 1.12, 2),
+                isl=b_isl,
+                osl=b_osl,
+            )
+        )
+        (bdir / "run_config.json").write_text(json.dumps({"concurrency": c_num}))
+        bsc = score_mod.score(bdir, 16, dict(DEFAULT_PRICES), c, strict_finalized=True)
+        bsc["concurrency"] = c_num
+        base_san_recs[c] = f"2026-12-20-ergo-full/base/{c}/profile_export.jsonl"
+        base_pts[c] = bsc
 
     jf = root / "benchmarks/results/2026-12-20-ergo-full.json"
     summary_payload = {
         "model": "Amazon-FMR/Ergo",
         "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
-        "engine": "Covex-Code/covex-neuron@be40199",
+        "engine": "Covex-Code/covex-neuron@e853218",
         "chips_used": 16,
         "series_label": "Covex Trn2 (unofficial, C1–C32)",
+        "baseline": {
+            "commit_sha": "d218c77f5f2aa8fd710e4abf3a5ef2ceda39b215",
+            "same_instance": True,
+            "series_label": "main @ d218c77 baseline",
+            "points": base_pts,
+            "sanitized_records": base_san_recs,
+        },
         "points": pts,
         "sanitized_records": san_recs,
     }
     jf.write_text(json.dumps(summary_payload))
 
-    svgs = charts_mod.render_all_ergo_readme_svgs(
-        pts, series_label=summary_payload["series_label"]
-    )
-    for rel_svg, svg_text in svgs.items():
-        sp = root / rel_svg
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(svg_text)
+    charts_mod.main([str(jf), "--repo-root", str(root), "--write"])
 
     def _fmt_readme_cell(val: float) -> str:
         if val < 1.0:
@@ -224,7 +266,7 @@ def _stage_valid_six_point_workspace(
     target_line = "| [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) *(preliminary)* | **19.9** (+42%) | **12.8** (+11%) | — | — | — | — |"
     head_readme = base_readme.replace(target_line, target_line + "\n" + new_readme_row)
     (root / "README.md").write_text(head_readme)
-    body = _build_checked_promotion_body(template, pts)
+    body = _build_checked_promotion_body(template, pts, base_points=base_pts)
     return pts, jf, head_readme, body
 
 
@@ -436,8 +478,13 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
                     {
                         "model": "Amazon-FMR/Ergo",
                         "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
-                        "engine": "Covex-Code/covex-neuron@be40199",
+                        "engine": "Covex-Code/covex-neuron@e853218",
                         "chips_used": 16,
+                        "baseline": {
+                            "commit_sha": "d218c77",
+                            "same_instance": True,
+                            "sanitized_records": san_recs,
+                        },
                         "points": pts,
                         "sanitized_records": san_recs,
                     }
@@ -497,25 +544,22 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
             self.assertTrue(any("supporting evidence" in e for e in errs), errs)
 
     def test_14_public_promotion_enforces_2pct_no_regression_rule(self) -> None:
-        # Case 1: C1 total throughput falling (e.g. 300.0 -> cand) MUST fail public promotion
+        # Case 1: Genuine re-scored C1 total throughput regression (> 2%) MUST fail public promotion
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pts, _, head_readme, body = _stage_valid_six_point_workspace(
-                root, self.base_readme, self.template
+            # Baseline C1 has 2.5x more input tokens than candidate -> candidate total_tok_s_per_chip regresses > 2%
+            _, _, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template, c1_base_isl_mult=2.5
             )
-            c1_tot = pts["c1"]["total_tok_s_per_chip"]
-            old_pair = f"| {round(c1_tot * 0.9, 1)} -> {c1_tot} "
-            reg_pair = f"| {round(c1_tot * 3.0, 1)} -> {c1_tot} "
-            reg_body = body.replace(old_pair, reg_pair, 1)
             ok, errs, _ = gate_mod.validate_gate(
                 root,
                 ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
-                reg_body,
+                body,
                 base_readme_text=self.base_readme,
                 head_readme_text=head_readme,
             )
             self.assertFalse(ok)
-            self.assertTrue(any("<= 2% no-regression rule" in e for e in errs), errs)
+            self.assertTrue(any("<= 2% no-regression rule on unrounded" in e for e in errs), errs)
 
     def test_15_public_promotion_rejects_chips_used_8_divisor(self) -> None:
         # Case 2: Scoring a full-instance curve with chips_used=8 MUST fail public promotion
@@ -545,13 +589,13 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
                 root, self.base_readme, self.template
             )
             # 16a. Copy C1 export content into C4's folder (even stamping concurrency=4 in metadata)
-            c1_lines = (root / "benchmarks/results/2026-12-20-ergo-full/c1/profile_export.jsonl").read_text().splitlines()
+            c1_lines = (root / "benchmarks/results/2026-12-20-ergo-full/cand/c1/profile_export.jsonl").read_text().splitlines()
             retagged = []
             for ln in c1_lines:
                 obj = json.loads(ln)
                 obj["metadata"]["concurrency"] = 4
                 retagged.append(json.dumps(obj))
-            c4_exp = root / "benchmarks/results/2026-12-20-ergo-full/c4/profile_export.jsonl"
+            c4_exp = root / "benchmarks/results/2026-12-20-ergo-full/cand/c4/profile_export.jsonl"
             orig_c4_text = c4_exp.read_text()
             c4_exp.write_text("\n".join(retagged) + "\n")
             ok, errs, _ = gate_mod.validate_gate(
@@ -566,7 +610,7 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
 
             # 16b. Restore C4 export, mismatch C32's run_config.json concurrency to 16 -> FAIL
             c4_exp.write_text(orig_c4_text)
-            c32_cfg = root / "benchmarks/results/2026-12-20-ergo-full/c32/run_config.json"
+            c32_cfg = root / "benchmarks/results/2026-12-20-ergo-full/cand/c32/run_config.json"
             c32_cfg.write_text(json.dumps({"concurrency": 16}))
             ok, errs, _ = gate_mod.validate_gate(
                 root,
@@ -636,6 +680,81 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
                 any("ergo-agentx-curve-light.svg: committed SVG does not match" in e for e in errs),
                 errs,
             )
+
+    def test_19_public_promotion_requires_named_same_instance_baseline_sha_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, jf, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template
+            )
+            # 19a. Blank Baseline SHA -> This PR SHA line in PR body MUST fail
+            blank_sha_body = body.replace("d218c77 -> e853218", "")
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                blank_sha_body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("non-blank git commit SHAs" in e for e in errs), errs)
+
+            # 19b. Missing baseline object or same_instance=False in summary JSON MUST fail
+            payload = json.loads(jf.read_text())
+            payload["baseline"]["same_instance"] = False
+            jf.write_text(json.dumps(payload))
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("same_instance" in e for e in errs), errs)
+
+    def test_20_public_promotion_rejects_explicit_valid_submission_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, jf, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template
+            )
+            payload = json.loads(jf.read_text())
+            payload["points"]["c32"]["valid_submission"] = False
+            jf.write_text(json.dumps(payload))
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("valid_submission=False" in e for e in errs), errs)
+
+    def test_21_documented_chart_cli_matches_ci_with_allowed_summary_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, jf, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template
+            )
+            # Introduce an allowed +0.1 tok/s/chip rounding difference in summary.json
+            payload = json.loads(jf.read_text())
+            payload["points"]["c8"]["total_tok_s_per_chip"] = round(
+                payload["points"]["c8"]["total_tok_s_per_chip"] + 0.1, 1
+            )
+            jf.write_text(json.dumps(payload))
+            # Run the exact documented chart CLI command and verify CI accepts its output
+            rc = charts_mod.main([str(jf), "--repo-root", str(root), "--write"])
+            self.assertEqual(rc, 0)
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertTrue(ok, errs)
 
 
 if __name__ == "__main__":

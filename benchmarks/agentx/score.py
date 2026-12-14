@@ -156,6 +156,7 @@ def score(
     label: str | None = None,
     *,
     strict_finalized: bool = False,
+    include_unrounded: bool = False,
 ) -> dict:
     recs, acc = load(artifact_dir, strict_finalized=strict_finalized)
     if not recs:
@@ -192,7 +193,7 @@ def score(
     itl = stats(_seconds(recs, "inter_token_latency"))
     intv = {k: 1.0 / v for k, v in itl.items() if v > 0}
     tps_chip = (isl + osl) / dur / chips
-    return {
+    out = {
         "label": label or artifact_dir.name,
         "chips": chips,
         "profiled": len(recs),
@@ -217,6 +218,15 @@ def score(
         "price_usd_per_chip_hour": prices,
         "total_tokens_per_usd_millions": tokens_per_usd_millions(tps_chip, prices),
     }
+    if include_unrounded:
+        out["_unrounded"] = {
+            "p90_interactivity_tok_s_per_user": float(intv.get("p90", 0.0)),
+            "total_tok_s_per_chip": float(tps_chip),
+            "output_tok_s_per_chip": float(osl / dur / chips),
+            "ttft_p90_s": float(ttft.get("p90", 0.0)),
+            "e2e_p90_s": float(e2e.get("p90", 0.0)),
+        }
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
