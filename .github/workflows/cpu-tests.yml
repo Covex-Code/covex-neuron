@@ -5,7 +5,7 @@ name: cpu-tests
 #
 # What runs here (ubuntu-latest, no Neuron device, public packages only):
 #   lint   ruff (undefined names, syntax errors, unused imports) on the python files the pull request changes.
-#   tests  the CPU groups of scripts/cpu-tests.sh: ergo, fp8, sched, dspark, diag ("all"). A group whose test files do
+#   tests  the CPU groups of scripts/cpu-tests.sh: ergo, fp8, sched, dspark, diag, offload ("all"). A group whose test files do
 #          not exist in the checked-out tree is reported as SKIP in its summary line and does not fail the job.
 #   e2e    the tiny end-to-end FP8 test (marker "slow", minutes, NKI CPU simulator). Not on pull requests; start it by
 #          hand from the Actions tab (workflow_dispatch).

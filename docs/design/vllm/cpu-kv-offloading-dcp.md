@@ -554,6 +554,20 @@ sends six other prompts, and sends it a fourth time.
 - What this does not show: the device copy path (DMA, drain ordering), the FP8
   carrier, async mode.
 
+### With DSpark, the split pool and the FP8 carrier (device batch branch, 2026-12-15)
+
+- DSpark with DCP is allowed on its own (`_dcp_spec_allowed`, a target that verifies as one-token rows). Together
+  with the offloading connector it is refused at start-up (`_validate_dcp_offloading_config`): the connector's tests
+  cover plain decode only, and neither the K/V rows a rejection leaves behind nor the per-request draft ring are known
+  to a copy job. Offloading is for the BF16 path without speculation.
+- The split KV pool refuses every connector (its two block pools overlap in id space, a connector addresses one).
+- Transfer totals at info level, per worker and direction: jobs, blocks, device calls, MiB, copy time, the time a
+  load waited for the KV writers (async: the gate wait), and the cost per block, per MiB and per call. One line per
+  direction every 30 s while jobs run (the interval since the last line) and the totals at shutdown. They answer what
+  a page costs on a device (the replay assumes 0.3 / 1 / 3 ms per page) without a debug log.
+- Not done: the scheduler counts HBM prefix hits only when it orders the waiting queue, so a host hit does not move a
+  request forward in `waiting_order`, `ttft_guard` or `prefix_refresh_s`.
+
 ### Not tested
 
 - The device copy path: DMA ordering, the drain before a copy, copy rates.

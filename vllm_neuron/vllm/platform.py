@@ -2870,6 +2870,17 @@ class NeuronPlatform(Platform):
 
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         extra = kv_config.kv_connector_extra_config or {}
+        if vllm_config.speculative_config is not None:
+            # Decision of the device batch of 2026-12-15 (offload plan section 5, item 2): the connector copies
+            # blocks of the target's groups only; a speculative verify step writes K/V of draft rows that a
+            # rejection leaves behind, and the DSpark draft ring is per-request state no connector job knows.
+            # Neither is covered by a test, so offloading stays BF16 and without speculation.
+            raise ValueError(
+                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) does not support "
+                "speculative decoding in this build: DCP does not support speculative decoding together with a KV "
+                "connector (the connector's tests cover plain decode only). Drop the speculative config or the "
+                "offloading connector."
+            )
         if _requested_xfer_mode(extra) == "async":
             raise ValueError(
                 f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "

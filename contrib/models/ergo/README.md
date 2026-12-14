@@ -388,7 +388,7 @@ kernels, limits c16–c32.
 ## Testing
 
 CPU tests (no Neuron devices, no weights), from the repository root. `scripts/cpu-tests.sh` is the one entry point: it sets the
-environment, runs the named groups (`ergo`, `fp8`, `sched`, `dspark`, `diag`; `all` is the default) and prints one summary line per
+environment, runs the named groups (`ergo`, `fp8`, `sched`, `dspark`, `diag`, `offload`; `all` is the default) and prints one summary line per
 group. `scripts/cpu-tests.sh --help` lists the groups and options.
 
 ```bash

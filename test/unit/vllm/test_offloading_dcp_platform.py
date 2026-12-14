@@ -125,6 +125,11 @@ def test_nixl_and_no_connector_are_unchanged():
             "DCP does not support speculative decoding",
             id="speculative",
         ),
+        pytest.param(
+            make_config(speculative=SimpleNamespace(method="dspark")),
+            "offloading with DCP .*does not support speculative decoding in this build",
+            id="dspark-with-offloading",
+        ),
     ],
 )
 def test_uncovered_configurations_are_refused_with_their_own_message(config, message):
@@ -164,3 +169,24 @@ def test_the_platform_writes_the_resolved_mode_into_the_extra_config():
     config = make_config(extra={"cpu_bytes_to_use": 1 << 30})
     NeuronPlatform._resolve_neuron_offload_xfer_mode(config)
     assert config.kv_transfer_config.kv_connector_extra_config["xfer_mode"] == "sync"
+
+
+def test_dspark_with_dcp_is_still_accepted_without_a_connector_and_with_nixl(monkeypatch):
+    """Only the offloading connector refuses speculation: DSpark with DCP stays as the DSpark branch left it
+    (``_dcp_spec_allowed``), so the offload decision does not touch the DSpark legs."""
+    spec = SimpleNamespace(method="dspark")
+
+    def config(connector):
+        cfg = make_config(connector, speculative=spec)
+        cfg.scheduler_config.async_scheduling = False
+        return cfg
+
+    # without a connector the generic DCP spec rule decides (refused unless the model verifies as rows)
+    with pytest.raises(ValueError, match="DCP does not support speculative decoding"):
+        validate(config(None))
+    # with a model that verifies as rows, the same config passes
+    monkeypatch.setattr(NeuronPlatform, "_dcp_spec_allowed", classmethod(lambda cls, cfg: True))
+    validate(config(None))
+    validate(config("NeuronNixlConnector"))
+    with pytest.raises(ValueError, match="offloading with DCP .*speculative decoding"):
+        validate(config("NeuronOffloadingConnector"))

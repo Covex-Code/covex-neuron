@@ -1054,6 +1054,64 @@ def _reserve_host_memory(num_bytes: int, fraction: float):
             os.unlink(own)
 
 
+_STATS_LOG_INTERVAL_S = 30.0
+
+
+class _TransferStats:
+    """Per-direction totals of the copy jobs of one worker, logged at info level.
+
+    Counts jobs, blocks, device calls, bytes, copy seconds and the seconds a job waited before it could copy
+    (``stall``: a sync load waits for the KV writers, an async job waits for its gate). One line per direction
+    every ``_STATS_LOG_INTERVAL_S`` while jobs run, and one with the totals at shutdown. It exists so a device
+    run answers what a page costs (ms per MiB, us per block) without a debug log.
+    """
+
+    FIELDS = ("jobs", "blocks", "calls", "bytes", "seconds", "stall_seconds", "max_job_s")
+
+    def __init__(self, interval_s: float = _STATS_LOG_INTERVAL_S) -> None:
+        self.interval_s = interval_s
+        self.total = {d: dict.fromkeys(self.FIELDS, 0.0) for d in ("store", "load")}
+        self._logged = {d: dict.fromkeys(self.FIELDS, 0.0) for d in ("store", "load")}
+        self._last_log = time.monotonic()
+
+    def note(self, to_host: bool, blocks: int, calls: int, num_bytes: int, seconds: float, stall_s: float = 0.0):
+        t = self.total["store" if to_host else "load"]
+        t["jobs"] += 1
+        t["blocks"] += blocks
+        t["calls"] += calls
+        t["bytes"] += num_bytes
+        t["seconds"] += seconds
+        t["stall_seconds"] += stall_s
+        t["max_job_s"] = max(t["max_job_s"], seconds)
+
+    @staticmethod
+    def line(direction: str, t: dict, since: dict | None = None) -> str | None:
+        d = {k: t[k] - (since[k] if since and k != "max_job_s" else 0.0) for k in t}
+        if d["jobs"] <= 0:
+            return None
+        mib = d["bytes"] / (1 << 20)
+        return (
+            f"{direction}: jobs={int(d['jobs'])} blocks={int(d['blocks'])} calls={int(d['calls'])} "
+            f"{mib:.1f} MiB copy={d['seconds'] * 1e3:.1f} ms stall={d['stall_seconds'] * 1e3:.1f} ms "
+            f"max_job={t['max_job_s'] * 1e3:.1f} ms | "
+            f"{d['seconds'] * 1e6 / max(d['blocks'], 1):.1f} us/block "
+            f"{d['seconds'] * 1e3 / max(mib, 1e-9):.2f} ms/MiB {d['seconds'] * 1e6 / max(d['calls'], 1):.1f} us/call"
+        )
+
+    def maybe_log(self, device: str, force: bool = False, final: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_log < self.interval_s:
+            return
+        self._last_log = now
+        for direction in ("store", "load"):
+            line = self.line(direction, self.total[direction], None if final else self._logged[direction])
+            if line:
+                logger.info(
+                    "CPU offload %s (device=%s) %s", "totals" if final else "last interval", device, line
+                )
+            self._logged[direction] = dict(self.total[direction])
+
+
 class NeuronCPUOffloadingWorker(OffloadingWorker):
     """Host<->device block copies via ``Tensor.copy_``.
 
@@ -1166,6 +1224,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         # (job id, to_host, groups as in _NrtaJob, result).
         self._landed: list[tuple[int, bool, list, TransferResult]] = []
 
+        self.stats = _TransferStats()
         self.verify_host_hash = verify_host_hash
         # The CRC-32 of each (region, host block) row that a completed store
         # wrote. The transfer thread and a flush wait() both complete jobs, so a
@@ -1545,8 +1604,11 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         # A store needs no fence: the device->host copy_ waits on the KV
         # storage's pending execution by itself. A load's host->device copy_
         # does not, so wait for whatever may still write these blocks first.
+        stall = 0.0
         if not to_host:
+            fence = time.monotonic()
             self._await_kv_writers()
+            stall = time.monotonic() - fence
         num_bytes = 0
         device_calls = 0
         group_offset = 0
@@ -1594,14 +1656,17 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 self._host_hash_job(job_id, to_host, groups)
 
         logger.debug(
-            "offload %s job=%d blocks=%d device_calls=%d %.2f MiB in %.1f ms",
+            "offload %s job=%d blocks=%d device_calls=%d %.2f MiB in %.1f ms (writer wait %.1f ms)",
             "store" if to_host else "load",
             job_id,
             len(device_block_ids),
             device_calls,
             num_bytes / (1 << 20),
             elapsed * 1e3,
+            stall * 1e3,
         )
+        self.stats.note(to_host, len(device_block_ids), device_calls, num_bytes, elapsed, stall)
+        self.stats.maybe_log(self._verify_device)
         self._finished.append(
             TransferResult(
                 job_id=job_id,
@@ -2097,6 +2162,12 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             transfer_size=job.num_bytes,
             transfer_time=reaped - job.submit_start,
         )
+        if not job.failed:
+            self.stats.note(
+                job.to_host, job.num_blocks, job.dma_ops, job.num_bytes, reaped - job.submit_start,
+                job.submit_start - job.enqueued,
+            )
+            self.stats.maybe_log(self._verify_device)
         if self.verify_host_hash and result.success:
             # A store's staged rows are scattered (_nrta_retire) before this.
             self._host_hash_job(job.job_id, job.to_host, job.groups)
@@ -2215,6 +2286,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             time.sleep(_NRTA_POLL_S)
 
     def shutdown(self) -> None:
+        self.stats.maybe_log(self._verify_device, force=True, final=True)
         if self.xfer_mode != "async":
             return
         self._gate.remove_listener(self._nrta_kick)

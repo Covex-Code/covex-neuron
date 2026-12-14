@@ -10,7 +10,8 @@
 #   sched   scheduler tests: prefill/decode interleave, interleave + speculative decode, TTFT guard
 #   dspark  DSpark drafter and DSpark V1 policy tests
 #   diag    scheduler diagnostics: diag trace, eviction log, step trace
-#   all     ergo fp8 sched dspark diag (the T0 set of the device scripts)
+#   offload CPU KV offloading with DCP: worker, registration, scheduler, platform, CPU-mode sync, transfer totals
+#   all     ergo fp8 sched dspark diag offload (the T0 set of the device scripts)
 #   e2e     tiny end-to-end FP8 test through the real engine (marker "slow"; minutes; not part of "all")
 #   lint    ruff check on the python files changed against a base ref (not part of "all": the box has no ruff)
 #
@@ -46,12 +47,13 @@ cd "$ROOT" || exit 2
 
 declare -A FILES
 FILES[ergo]="contrib/models/ergo/test/unit test/unit/vllm/test_dcp_sliding_window.py"
-FILES[fp8]="test/unit/vllm/test_kv_cache_dtype_skip_layers.py test/unit/vllm/core/test_dcp_bucket_stride.py"
-FILES[sched]="test/unit/core/test_scheduler_prefill_decode_interleave.py test/unit/core/test_scheduler_interleave_spec_decode.py test/unit/core/test_scheduler_ttft_guard.py"
-FILES[dspark]="test/unit/model/test_dspark_drafter.py test/unit/vllm/test_dspark_v1_policy.py"
+FILES[fp8]="test/unit/vllm/test_kv_cache_dtype_skip_layers.py test/unit/vllm/core/test_dcp_bucket_stride.py test/unit/vllm/test_split_kv_pool.py test/unit/test_segmented_cp_heads.py"
+FILES[sched]="test/unit/core/test_scheduler_prefill_decode_interleave.py test/unit/core/test_scheduler_interleave_spec_decode.py test/unit/core/test_scheduler_ttft_guard.py test/unit/core/test_scheduler_dcp_prefix_align_spec.py"
+FILES[dspark]="test/unit/model/test_dspark_drafter.py test/unit/vllm/test_dspark_v1_policy.py test/unit/vllm/test_dcp_prefill_alignment.py test/unit/vllm/test_dcp_spec_headroom.py"
+FILES[offload]="test/unit/vllm/test_offloading_dcp_worker.py test/unit/vllm/test_offloading_dcp_registration.py test/unit/vllm/test_offloading_dcp_scheduler.py test/unit/vllm/test_offloading_dcp_platform.py test/unit/vllm/test_offloading_cpu_mode_sync.py test/unit/vllm/test_offloading_transfer_stats.py"
 FILES[diag]="test/unit/core/test_scheduler_diag_trace.py test/unit/core/test_scheduler_eviction_log.py test/unit/core/test_scheduler_step_trace.py"
 FILES[e2e]="contrib/models/ergo/test/unit/test_tiny_e2e_fp8.py"
-ALL_GROUPS="ergo fp8 sched dspark diag"
+ALL_GROUPS="ergo fp8 sched dspark diag offload"
 KNOWN_GROUPS="$ALL_GROUPS e2e lint"
 
 STRICT=${CPU_TESTS_STRICT:-0}
