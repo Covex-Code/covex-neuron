@@ -198,6 +198,7 @@ def test_tolerance_rejects_a_wrong_window():
 
 class _One:
     world_size, rank_in_group, device_group = 1, 0, None
+    rank_in_group_tensor = torch.tensor([0], dtype=torch.int32)
 
     def all_reduce(self, x):
         return x
@@ -333,6 +334,65 @@ def test_drafter_dispatch_through_the_torch_wrapper_on_cpu(monkeypatch):
     err = (got - ref).abs().max().item()
     print(f"through wrap_nki on CPU: max abs err {err:.2e}, output scale {ref.abs().max():.2f}")
     assert err < 0.05 * ref.abs().max().item()
+
+
+def _materialize(m, seed=11):
+    """Give every parameter of a backbone built on meta tensors a value (norm weights 1, others small)."""
+    g = torch.Generator().manual_seed(seed)
+    for name, p in list(m.named_parameters()):
+        mod = m
+        *path, leaf = name.split(".")
+        for part in path:
+            mod = getattr(mod, part)
+        if "norm" in leaf or "norm" in path[-1:] + [""]:
+            val = torch.ones(p.shape, dtype=p.dtype)
+        else:
+            val = (torch.randn(p.shape, generator=g) * (p.shape[-1] ** -0.5)).to(p.dtype)
+        setattr(mod, leaf, torch.nn.Parameter(val, requires_grad=False))
+    m._build_fused_kv_buffers()
+
+
+def test_backbone_forward_torch_path_equals_kernel_path(monkeypatch):
+    """Three layers of the drafter's block forward, as ``forward`` runs them (the layers share the mask and the tile
+    counts the first one builds): hidden states of the kernel path against the torch path, on a ring that holds a
+    short request, a wrapped one and the scratch slot of a padded row."""
+    from vllm_neuron import envs
+
+    monkeypatch.setenv("NKI_SIMULATOR", "1")
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    window, slots, N = 1024, 3, 7
+    m = _tiny_backbone(window, slots, nh=2, nkv=1, layers=3)
+    _materialize(m)
+    R = m.ring_len
+    g = torch.Generator().manual_seed(6)
+    for layer in range(3):
+        m.k_ring[layer].copy_(torch.randn(m.k_ring[layer].shape, generator=g).to(torch.bfloat16))
+        m.v_ring[layer].copy_(torch.randn(m.v_ring[layer].shape, generator=g).to(torch.bfloat16))
+    m.ring_pos.fill_(EMPTY)
+    hist = {1: 150, 0: 3000}
+    for slot, H in hist.items():
+        for p in range(max(0, H - R), H):
+            m.ring_pos[slot, p % R] = p
+    ring_slots = torch.tensor([1, 0, slots], dtype=torch.int32)  # the last row is padding: scratch slot
+    positions = torch.tensor(
+        [150 + i for i in range(N)] + [3000 + i for i in range(N)] + [i for i in range(N)], dtype=torch.int32
+    )
+    ids = torch.randint(0, 64, (3 * N,), generator=g, dtype=torch.int32)
+    ring0 = [t.clone() for t in m.k_ring] + [m.ring_pos.clone()]
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 0, raising=False)
+    ref = m.forward(ids, positions, ring_slots).float()
+    for t, t0 in zip(m.k_ring + [m.ring_pos], ring0):
+        t.copy_(t0)
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 1, raising=False)
+    got = m.forward(ids, positions, ring_slots).float()
+    real = slice(0, 2 * N)  # the padded row's output is discarded by the drafter
+    err = ((got - ref).abs()[real].max() / ref.abs()[real].max()).item()
+    print(f"3-layer block forward, kernel vs torch: relative max err {err:.2e}")
+    assert not torch.isnan(got[real]).any()
+    assert err < 0.03
+    m.window = window // 2
+    other = m.forward(ids, positions, ring_slots).float()
+    assert ((other - got).abs()[real].max() / ref.abs()[real].max()).item() > 3 * err
 
 
 def test_kernel_flag_without_a_runnable_kernel_falls_back_to_torch(monkeypatch, caplog):

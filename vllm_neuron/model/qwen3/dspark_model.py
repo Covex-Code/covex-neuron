@@ -252,7 +252,10 @@ class DSparkQwen3Model(DFlashQwen3Model):
             return False
         attn = self.layers[0].self_attn
         rows = attn.num_attention_heads_per_rank // attn.num_key_value_heads_per_rank
-        ok = ring_attention_supported(self.ring_len, rows * self.config.block_size, attn.head_dim)
+        # The kernel keeps the ring in BF16 (the checkpoint's dtype); another dtype reads through torch.
+        ok = self.config.torch_dtype == torch.bfloat16 and ring_attention_supported(
+            self.ring_len, rows * self.config.block_size, attn.head_dim
+        )
         if ok and not can_run_kernel(self.ring_pos, is_lnc1_kernel=True):
             ok = False
         if not ok and not self._ring_kernel_refused:
