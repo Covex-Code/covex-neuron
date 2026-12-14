@@ -16,7 +16,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 
 | Part | On Trn2 |
 |---|---|
-| Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
+| Routed experts | MXFP4 converted at load to FP8 (e5m2) with one power-of-two scale per output row: every MXFP4 value is kept (a block more than 28 binades below its row's largest is refused, none is zeroed; the released checkpoint's widest row spans 18). `VLLM_NEURON_ERGO_EXPERT_FP8=e4m3` selects the earlier e4m3 format, which sets 13,571 of 33.8 billion blocks in three experts to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
 | Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
@@ -92,7 +92,8 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 
 | Environment variable | Default | Meaning |
 |---|---|---|
-| `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
+| `VLLM_NEURON_ERGO_EXPERT_FP8` | `e5m2` | FP8 format the routed experts are stored in: `e5m2` keeps every MXFP4 value; `e4m3` is the earlier format and sets 13,571 blocks to zero. The kernels and the torch path read the format from the stored weights |
+| `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint and expert FP8 format; later starts skip the MXFP4 conversion (a cache written before `VLLM_NEURON_ERGO_EXPERT_FP8` existed is not read) |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
 ### FP8 KV cache
