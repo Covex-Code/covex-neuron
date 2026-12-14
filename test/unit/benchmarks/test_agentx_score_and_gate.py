@@ -174,6 +174,11 @@ def _stage_valid_six_point_workspace(
     *,
     c32_itl_ms: float = 90.0,
     c1_base_isl_mult: float = 1.0,
+    c1_cand_ttft_ms: float | None = None,
+    c1_base_ttft_ms: float | None = None,
+    instance_id: str = "i-0ergo1213trn2box01",
+    cand_sha: str = "e8532180123456789abcdef0123456789abcdef0",
+    base_sha: str = "d218c77f5f2aa8fd710e4abf3a5ef2ceda39b215",
 ) -> tuple[dict[str, dict], Path, str, str]:
     """Build a complete, genuinely passing 6-point promotion workspace with same-instance baseline."""
     res_dir = root / "benchmarks/results/2026-12-20-ergo-full"
@@ -190,18 +195,31 @@ def _stage_valid_six_point_workspace(
         itl_val = c32_itl_ms if c == "c32" else (40.0 + idx * 10.0)
         cand_isl = 120000 + idx * 5000
         cand_osl = 600 + idx * 20
+        cand_ttft = (
+            c1_cand_ttft_ms
+            if (c == "c1" and c1_cand_ttft_ms is not None)
+            else (1500.0 + idx * 500.0)
+        )
         (cdir / "profile_export.jsonl").write_text(
             _make_valid_export_lines(
                 concurrency=c_num,
                 n_prof=max(40, c_num + 12),
                 itl_ms=itl_val,
-                ttft_ms=1500.0 + idx * 500.0,
+                ttft_ms=cand_ttft,
                 e2e_ms=30000.0 + idx * 5000.0,
                 isl=cand_isl,
                 osl=cand_osl,
             )
         )
-        (cdir / "run_config.json").write_text(json.dumps({"concurrency": c_num}))
+        (cdir / "run_config.json").write_text(
+            json.dumps(
+                {
+                    "concurrency": c_num,
+                    "commit_sha": cand_sha,
+                    "instance_id": instance_id,
+                }
+            )
+        )
         sc = score_mod.score(cdir, 16, dict(DEFAULT_PRICES), c, strict_finalized=True)
         sc["concurrency"] = c_num
         san_recs[c] = f"2026-12-20-ergo-full/cand/{c}/profile_export.jsonl"
@@ -210,18 +228,31 @@ def _stage_valid_six_point_workspace(
         # Same-instance main baseline (~10% slower across metrics unless overridden for regression tests)
         b_isl = int(round(cand_isl * 0.90 * (c1_base_isl_mult if c == "c1" else 1.0)))
         b_osl = int(round(cand_osl * 0.90))
+        base_ttft = (
+            c1_base_ttft_ms
+            if (c == "c1" and c1_base_ttft_ms is not None)
+            else round((1500.0 + idx * 500.0) * 1.12, 2)
+        )
         (bdir / "profile_export.jsonl").write_text(
             _make_valid_export_lines(
                 concurrency=c_num,
                 n_prof=max(40, c_num + 12),
                 itl_ms=round(itl_val * 1.12, 3),
-                ttft_ms=round((1500.0 + idx * 500.0) * 1.12, 2),
+                ttft_ms=base_ttft,
                 e2e_ms=round((30000.0 + idx * 5000.0) * 1.12, 2),
                 isl=b_isl,
                 osl=b_osl,
             )
         )
-        (bdir / "run_config.json").write_text(json.dumps({"concurrency": c_num}))
+        (bdir / "run_config.json").write_text(
+            json.dumps(
+                {
+                    "concurrency": c_num,
+                    "commit_sha": base_sha,
+                    "instance_id": instance_id,
+                }
+            )
+        )
         bsc = score_mod.score(bdir, 16, dict(DEFAULT_PRICES), c, strict_finalized=True)
         bsc["concurrency"] = c_num
         base_san_recs[c] = f"2026-12-20-ergo-full/base/{c}/profile_export.jsonl"
@@ -231,13 +262,16 @@ def _stage_valid_six_point_workspace(
     summary_payload = {
         "model": "Amazon-FMR/Ergo",
         "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
-        "engine": "Covex-Code/covex-neuron@e853218",
+        "commit_sha": cand_sha,
+        "engine": f"Covex-Code/covex-neuron@{cand_sha[:7]}",
+        "instance_id": instance_id,
         "chips_used": 16,
         "series_label": "Covex Trn2 (unofficial, C1–C32)",
         "baseline": {
-            "commit_sha": "d218c77f5f2aa8fd710e4abf3a5ef2ceda39b215",
+            "commit_sha": base_sha,
+            "instance_id": instance_id,
             "same_instance": True,
-            "series_label": "main @ d218c77 baseline",
+            "series_label": f"main @ {base_sha[:7]} baseline",
             "points": base_pts,
             "sanitized_records": base_san_recs,
         },
@@ -755,6 +789,112 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
                 head_readme_text=head_readme,
             )
             self.assertTrue(ok, errs)
+
+    def test_22_public_promotion_enforces_candidate_sha_and_same_instance_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, _, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template
+            )
+            # 22a. PR body declares candidate be40199 while measured summary/run_config say e853218 -> FAIL
+            mismatched_cand_body = body.replace("d218c77 -> e853218", "d218c77 -> be40199")
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                mismatched_cand_body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(
+                any("does not match PR body candidate SHA (be40199)" in e for e in errs),
+                errs,
+            )
+
+            # 22b. Baseline run_config records a different instance_id alongside same_instance=true -> FAIL
+            b_c1_cfg = root / "benchmarks/results/2026-12-20-ergo-full/base/c1/run_config.json"
+            b_c1_cfg.write_text(
+                json.dumps(
+                    {
+                        "concurrency": 1,
+                        "commit_sha": "d218c77f5f2aa8fd710e4abf3a5ef2ceda39b215",
+                        "instance_id": "i-0differentbox999",
+                    }
+                )
+            )
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("conflicting instance_id" in e for e in errs), errs)
+
+    def test_23_public_promotion_rejects_missing_latency_samples_naming_point_and_metric(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, jf, head_readme, body = _stage_valid_six_point_workspace(
+                root, self.base_readme, self.template
+            )
+            # Strip every C1 candidate TTFT measurement so score.py returns ttft_p90_s = 0.0
+            c1_exp = root / "benchmarks/results/2026-12-20-ergo-full/cand/c1/profile_export.jsonl"
+            stripped_rows = []
+            for ln in c1_exp.read_text().splitlines():
+                obj = json.loads(ln)
+                if "metrics" in obj:
+                    obj["metrics"].pop("time_to_first_token", None)
+                stripped_rows.append(json.dumps(obj))
+            c1_exp.write_text("\n".join(stripped_rows) + "\n")
+
+            payload = json.loads(jf.read_text())
+            payload["points"]["c1"]["ttft_p90_s"] = 0.0
+            jf.write_text(json.dumps(payload))
+            charts_mod.main([str(jf), "--repo-root", str(root), "--write"])
+            zero_ttft_body = body.replace("| 1.68 -> 1.5 ", "| 1.68 -> 0.00 ")
+
+            ok, errs, _ = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                zero_ttft_body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(
+                any(
+                    "[c1]" in e and "P90 TTFT s (time_to_first_token)" in e
+                    for e in errs
+                ),
+                errs,
+            )
+
+    def test_24_public_promotion_uses_unrounded_scores_when_2pct_checklist_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # C1 TTFT changes from 10.49s -> 10.65s (+1.53% <= 2%), displayed as integer 10 -> 11
+            _, _, head_readme, body = _stage_valid_six_point_workspace(
+                root,
+                self.base_readme,
+                self.template,
+                c1_base_ttft_ms=10490.0,
+                c1_cand_ttft_ms=10650.0,
+            )
+            rounded_display_body = body.replace("| 10.49 -> 10.65 ", "| 10 -> 11 ").replace(
+                "- [ ] At least +3% tok/s or −5% TTFT/ITL, with no reported metric at any tested concurrency worse by more than 2%",
+                "- [x] At least +3% tok/s or −5% TTFT/ITL, with no reported metric at any tested concurrency worse by more than 2%",
+            )
+            self.assertIn("| 10 -> 11 ", rounded_display_body)
+            ok, errs, warns = gate_mod.validate_gate(
+                root,
+                ["README.md", "docs/assets/ergo-agentx-frontier-light.svg"],
+                rounded_display_body,
+                base_readme_text=self.base_readme,
+                head_readme_text=head_readme,
+            )
+            self.assertTrue(ok, errs)
+            self.assertEqual(warns, [])
 
 
 if __name__ == "__main__":

@@ -155,6 +155,40 @@ def _is_int(x: object) -> bool:
     return not isinstance(x, bool) and isinstance(x, int)
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_PLACEHOLDER_INSTANCE_IDS = {
+    "",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "tbd",
+    "todo",
+    "localhost",
+}
+
+
+def _sha_matches(sha_a: str, sha_b: str) -> bool:
+    a, b = sha_a.strip().lower(), sha_b.strip().lower()
+    return bool(
+        _HEX_SHA_RE.fullmatch(a)
+        and _HEX_SHA_RE.fullmatch(b)
+        and (a.startswith(b) or b.startswith(a))
+    )
+
+
+def _clean_instance_id(val: object) -> tuple[str | None, str | None]:
+    if val is None:
+        return None, None
+    if not isinstance(val, str):
+        return None, f"invalid non-string instance identifier {val!r}"
+    s = val.strip()
+    if s.lower() in _PLACEHOLDER_INSTANCE_IDS or len(s) < 4:
+        return None, f"invalid placeholder instance identifier {val!r}"
+    return s, None
+
+
 def _parse_pair_or_single(cell: str) -> tuple[float | None, float | None]:
     """Parse `base -> cand` (or `base → cand` or single `cand`) floats from a table cell."""
     cleaned = re.sub(r"\([^)]*\)", " ", cell)
@@ -211,13 +245,15 @@ def _matches_displayed_precision(cell: str, actual_val: float, *, side: int = -1
 
 def _inspect_export_identity_and_run_config(
     export_path: Path,
-) -> tuple[str, str, list[int], list[str]]:
-    """Return `(raw_sha256, canonical_records_sha256, run_config_concs, config_errors)`."""
+) -> tuple[str, str, list[int], list[str], list[str], list[str]]:
+    """Return `(raw_sha256, canonical_sha256, run_concs, run_shas, run_instance_ids, config_errors)`."""
     raw_bytes = export_path.read_bytes()
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
 
     canon_hasher = hashlib.sha256()
     record_concs: set[int] = set()
+    found_shas: list[str] = []
+    found_iids: list[str] = []
     cfg_errs: list[str] = []
 
     for ln in raw_bytes.decode("utf-8", errors="replace").splitlines():
@@ -236,6 +272,17 @@ def _inspect_export_identity_and_run_config(
                     record_concs.add(int(mc))
                 else:
                     cfg_errs.append(f"invalid metadata.concurrency={mc!r} in {export_path.name}")
+            if "commit_sha" in md:
+                m_sha = md.pop("commit_sha")
+                if m_sha is not None:
+                    found_shas.append(str(m_sha).strip().lower())
+            if "instance_id" in md:
+                m_iid = md.pop("instance_id")
+                iid, ierr = _clean_instance_id(m_iid)
+                if ierr:
+                    cfg_errs.append(f"{export_path.name} metadata.instance_id: {ierr}")
+                elif iid:
+                    found_iids.append(iid)
             norm_obj = dict(obj)
             if md:
                 norm_obj["metadata"] = md
@@ -267,7 +314,24 @@ def _inspect_export_identity_and_run_config(
                         found_concs.append(int(cand_c))
                     else:
                         cfg_errs.append(f"{cfg_p.name}: invalid concurrency={cand_c!r}")
-    return raw_sha, canon_hasher.hexdigest(), found_concs, cfg_errs
+            for sha_key in ("commit_sha", "git_sha", "build_sha"):
+                if cfg_obj.get(sha_key) is not None:
+                    found_shas.append(str(cfg_obj[sha_key]).strip().lower())
+            for iid_key in ("instance_id", "box_id", "host_id"):
+                if iid_key in cfg_obj and cfg_obj[iid_key] is not None:
+                    iid, ierr = _clean_instance_id(cfg_obj[iid_key])
+                    if ierr:
+                        cfg_errs.append(f"{cfg_p.name} {iid_key}: {ierr}")
+                    elif iid:
+                        found_iids.append(iid)
+    return (
+        raw_sha,
+        canon_hasher.hexdigest(),
+        found_concs,
+        sorted(set(found_shas)),
+        sorted(set(found_iids)),
+        cfg_errs,
+    )
 
 
 def validate_gate(
@@ -447,25 +511,23 @@ def validate_gate(
                         f"{conc_key.upper()} {col_name}: {base_v} -> {cand_v} (+{pct * 100:.1f}%)"
                     )
 
-    for reg in regressions_over_2pct:
-        warnings.append(f"Paired Ergo metric regression > 2%: {reg}")
-
-    claims_no_2pct_regression = bool(
-        re.search(
-            r"^\s*-\s*\[[xX]\]\s+At least \+3% tok/s.*worse by more than 2%",
-            body,
-            re.M | re.I,
-        )
-    )
-    if claims_no_2pct_regression and regressions_over_2pct:
-        errors.append(
-            "Checklist ticks '<= 2% no-regression', but paired Ergo table values show "
-            f"> 2% regression ({'; '.join(regressions_over_2pct)}). Untick that checkbox "
-            "and explain the tradeoff for reviewer sign-off, or resolve the regression."
-        )
-        return False, errors, warnings
-
     if not promotes_ergo_headline:
+        for reg in regressions_over_2pct:
+            warnings.append(f"Paired Ergo metric regression > 2%: {reg}")
+        claims_no_2pct_regression = bool(
+            re.search(
+                r"^\s*-\s*\[[xX]\]\s+At least \+3% tok/s.*worse by more than 2%",
+                body,
+                re.M | re.I,
+            )
+        )
+        if claims_no_2pct_regression and regressions_over_2pct:
+            errors.append(
+                "Checklist ticks '<= 2% no-regression', but paired Ergo table values show "
+                f"> 2% regression ({'; '.join(regressions_over_2pct)}). Untick that checkbox "
+                "and explain the tradeoff for reviewer sign-off, or resolve the regression."
+            )
+            return False, errors, warnings
         return True, [], warnings
 
     # --- Full Ergo Headline / SemiAnalysis Promotion Gate ---
@@ -605,10 +667,31 @@ def validate_gate(
         for prov_field in ("model", "checkpoint_revision"):
             if not str(data.get(prov_field) or "").strip():
                 j_errs.append(f"{jf.name}: missing required provenance field '{prov_field}'")
-        if not (data.get("engine") or data.get("commit_sha") or data.get("candidate")):
-            j_errs.append(
-                f"{jf.name}: missing declared build provenance ('engine', 'commit_sha', or 'candidate')"
+
+        cand_top_shas: list[tuple[str, str]] = []
+        if data.get("commit_sha") is not None:
+            cand_top_shas.append(("commit_sha", str(data["commit_sha"]).strip().lower()))
+        if isinstance(data.get("candidate"), dict) and data["candidate"].get("commit_sha") is not None:
+            cand_top_shas.append(
+                ("candidate.commit_sha", str(data["candidate"]["commit_sha"]).strip().lower())
             )
+        eng_str = str(data.get("engine") or "").strip()
+        eng_m = re.search(r"@([0-9a-f]{7,40})\b", eng_str, re.I)
+        if eng_m:
+            cand_top_shas.append(("engine", eng_m.group(1).lower()))
+        elif _HEX_SHA_RE.fullmatch(eng_str.lower()):
+            cand_top_shas.append(("engine", eng_str.lower()))
+
+        if not cand_top_shas:
+            j_errs.append(
+                f"{jf.name}: missing measured candidate build SHA "
+                "('commit_sha', 'candidate.commit_sha', or 'engine@<sha>')"
+            )
+        for sha_src, c_sha in cand_top_shas:
+            if not _sha_matches(c_sha, declared_cand_sha):
+                j_errs.append(
+                    f"{jf.name}: {sha_src}={c_sha!r} does not match PR body candidate SHA ({declared_cand_sha})"
+                )
 
         if "valid_submission" in data and data["valid_submission"] is not None:
             if data["valid_submission"] is not True:
@@ -631,9 +714,7 @@ def validate_gate(
             last_json_errors.extend(j_errs)
             continue
         json_base_sha = str(base_info.get("commit_sha") or "").strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{7,40}", json_base_sha) or not (
-            json_base_sha.startswith(declared_base_sha) or declared_base_sha.startswith(json_base_sha)
-        ):
+        if not _sha_matches(json_base_sha, declared_base_sha):
             j_errs.append(
                 f"{jf.name}: baseline.commit_sha={base_info.get('commit_sha')!r} does not match "
                 f"PR body Baseline SHA ({declared_base_sha})"
@@ -646,6 +727,21 @@ def validate_gate(
             if base_info["valid_submission"] is not True:
                 j_errs.append(f"{jf.name}: baseline.valid_submission={base_info['valid_submission']!r} (must be true)")
 
+        cand_iids: set[str] = set()
+        base_iids: set[str] = set()
+        for src_obj, target_set, label_prefix in (
+            (data, cand_iids, "top-level"),
+            (data.get("candidate") if isinstance(data.get("candidate"), dict) else {}, cand_iids, "candidate"),
+            (base_info, base_iids, "baseline"),
+        ):
+            for iid_key in ("instance_id", "box_id", "host_id"):
+                if iid_key in src_obj and src_obj[iid_key] is not None:
+                    iid, ierr = _clean_instance_id(src_obj[iid_key])
+                    if ierr:
+                        j_errs.append(f"{jf.name} {label_prefix}.{iid_key}: {ierr}")
+                    elif iid:
+                        target_set.add(iid)
+
         resolved_exports: set[Path] = set()
         seen_raw_shas: dict[str, str] = {}
         seen_canon_shas: dict[str, str] = {}
@@ -654,6 +750,8 @@ def validate_gate(
             arm_tag: str,
             raw_records_map: dict,
             raw_points_map: dict | None,
+            expected_arm_sha: str,
+            arm_iids: set[str],
         ) -> dict[str, dict]:
             arm_rescored: dict[str, dict] = {}
             rec_map = {str(k).lower(): v for k, v in (raw_records_map or {}).items()}
@@ -681,6 +779,19 @@ def validate_gate(
                         j_errs.append(
                             f"{jf.name} [{tag_c}]: point concurrency={pt_conc!r} (must equal {expected_c})"
                         )
+                    if pt.get("commit_sha") is not None:
+                        if not _sha_matches(str(pt["commit_sha"]), expected_arm_sha):
+                            j_errs.append(
+                                f"{jf.name} [{tag_c}]: point commit_sha={pt['commit_sha']!r} "
+                                f"does not match declared {arm_tag} SHA ({expected_arm_sha})"
+                            )
+                    for iid_key in ("instance_id", "box_id", "host_id"):
+                        if iid_key in pt and pt[iid_key] is not None:
+                            iid, ierr = _clean_instance_id(pt[iid_key])
+                            if ierr:
+                                j_errs.append(f"{jf.name} [{tag_c}] {iid_key}: {ierr}")
+                            elif iid:
+                                arm_iids.add(iid)
                 rec_rel = rec_map.get(c)
                 if not rec_rel:
                     j_errs.append(f"{jf.name} [{tag_c}]: missing sanitized_records['{c}'] path")
@@ -702,7 +813,9 @@ def validate_gate(
                     continue
                 resolved_exports.add(export_path)
 
-                raw_sha, canon_sha, run_concs, cfg_errs = _inspect_export_identity_and_run_config(export_path)
+                raw_sha, canon_sha, run_concs, run_shas, run_iids, cfg_errs = (
+                    _inspect_export_identity_and_run_config(export_path)
+                )
                 if cfg_errs:
                     j_errs.extend(f"{jf.name} [{tag_c}]: {ce}" for ce in cfg_errs)
                     continue
@@ -715,6 +828,14 @@ def validate_gate(
                     continue
                 seen_raw_shas[raw_sha] = tag_c
                 seen_canon_shas[canon_sha] = tag_c
+
+                for r_sha in run_shas:
+                    if not _sha_matches(r_sha, expected_arm_sha):
+                        j_errs.append(
+                            f"{jf.name} [{tag_c}]: run_config/export commit_sha={r_sha!r} "
+                            f"does not match declared {arm_tag} SHA ({expected_arm_sha})"
+                        )
+                arm_iids.update(run_iids)
 
                 if not run_concs:
                     j_errs.append(
@@ -770,6 +891,26 @@ def validate_gate(
                 if actual["profiling_requests_ok"] <= 0:
                     j_errs.append(f"{jf.name} [{tag_c}]: re-scored profiling_requests_ok <= 0")
 
+                lsc = actual.get("latency_sample_counts") or {}
+                unr = actual.get("_unrounded") or {}
+                prof_ok = actual["profiling_requests_ok"]
+                for raw_k, unr_k, metric_label, req_n in (
+                    ("time_to_first_token", "ttft_p90_s", "P90 TTFT s (time_to_first_token)", prof_ok),
+                    ("request_latency", "e2e_p90_s", "P90 E2E s (request_latency)", prof_ok),
+                    (
+                        "inter_token_latency",
+                        "p90_interactivity_tok_s_per_user",
+                        "P90 decode tok/s/user (inter_token_latency)",
+                        int(lsc.get("multi_token_requests", 0)),
+                    ),
+                ):
+                    got_n = int(lsc.get(raw_k, 0))
+                    if req_n <= 0 or got_n < req_n or float(unr.get(unr_k, 0.0)) <= 0.0:
+                        j_errs.append(
+                            f"{jf.name} [{tag_c}]: missing or invalid samples for mandatory latency metric "
+                            f"{metric_label} ({got_n}/{req_n} valid samples, P90={unr.get(unr_k, 0.0)})"
+                        )
+
                 if pt is not None:
                     for exact_key in (
                         "profiling_requests_ok",
@@ -801,12 +942,31 @@ def validate_gate(
                 arm_rescored[c] = actual
             return arm_rescored
 
-        rescored_by_conc = _rescore_arm("candidate", data.get("sanitized_records") or {}, data.get("points") or {})
+        rescored_by_conc = _rescore_arm(
+            "candidate",
+            data.get("sanitized_records") or {},
+            data.get("points") or {},
+            declared_cand_sha,
+            cand_iids,
+        )
         rescored_base_by_conc = _rescore_arm(
             "baseline",
             base_info.get("sanitized_records") or {},
             base_info.get("points") if isinstance(base_info.get("points"), dict) else None,
+            declared_base_sha,
+            base_iids,
         )
+
+        if not cand_iids or not base_iids:
+            j_errs.append(
+                f"{jf.name}: missing stable instance_id across baseline and candidate runs "
+                "(record instance_id in summary/baseline and run_config.json)"
+            )
+        elif len(cand_iids | base_iids) > 1:
+            j_errs.append(
+                f"{jf.name}: conflicting instance_id across baseline ({sorted(base_iids)}) "
+                f"and candidate ({sorted(cand_iids)}) runs despite same_instance=true"
+            )
 
         # Verify PR table base -> PR values against re-scored baseline & candidate, and compute unrounded 2% rule
         table_checks = (
@@ -842,6 +1002,8 @@ def validate_gate(
                         )
                     raw_b = base_actual["_unrounded"][m_key]
                     raw_c = actual["_unrounded"][m_key]
+                    if raw_b <= 0 or raw_c <= 0:
+                        continue
                     pct = (raw_c - raw_b) / raw_b
                     if direction == "higher":
                         if pct >= 0.03:
@@ -936,8 +1098,8 @@ def validate_gate(
             )
             expected_svgs = charts_mod.render_all_ergo_readme_svgs(
                 rescored_by_conc,
+                rescored_base_by_conc,
                 series_label=series_label,
-                base_points=rescored_base_by_conc,
                 base_label=base_label,
             )
             changed_ergo_assets = [f for f in changed_files if f.startswith("docs/assets/ergo-")]

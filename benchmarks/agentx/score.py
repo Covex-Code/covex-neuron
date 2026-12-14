@@ -188,9 +188,13 @@ def score(
         if in_flight > peak_in_flight:
             peak_in_flight = in_flight
     isl, osl = _total(recs, "input_sequence_length"), _total(recs, "output_sequence_length")
-    ttft = stats(_seconds(recs, "time_to_first_token"))
-    e2e = stats(_seconds(recs, "request_latency"))
-    itl = stats(_seconds(recs, "inter_token_latency"))
+    ttft_vals = _seconds(recs, "time_to_first_token")
+    e2e_vals = _seconds(recs, "request_latency")
+    itl_vals = _seconds(recs, "inter_token_latency")
+    multi_tok_reqs = sum(1 for r in recs if int(_metric(r, "output_sequence_length") or 0) >= 2)
+    ttft = stats(ttft_vals)
+    e2e = stats(e2e_vals)
+    itl = stats(itl_vals)
     intv = {k: 1.0 / v for k, v in itl.items() if v > 0}
     tps_chip = (isl + osl) / dur / chips
     out = {
@@ -217,6 +221,12 @@ def score(
         "mean_output_tokens": round(osl / len(recs)),
         "price_usd_per_chip_hour": prices,
         "total_tokens_per_usd_millions": tokens_per_usd_millions(tps_chip, prices),
+        "latency_sample_counts": {
+            "time_to_first_token": len(ttft_vals),
+            "request_latency": len(e2e_vals),
+            "inter_token_latency": len(itl_vals),
+            "multi_token_requests": multi_tok_reqs,
+        },
     }
     if include_unrounded:
         out["_unrounded"] = {

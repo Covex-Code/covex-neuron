@@ -33,16 +33,6 @@ CONCS: tuple[tuple[str, int], ...] = (
     ("c32", 32),
 )
 
-# Published Dec 5-6, 2026 baseline (C1-C16 from 2026-12-05, C24-C32 from 2026-12-06)
-DEFAULT_BASELINE_POINTS: dict[str, dict[str, float]] = {
-    "c1": {"p90_interactivity_tok_s_per_user": 13.967, "total_tok_s_per_chip": 366.0, "output_tok_s_per_chip": 1.685, "ttft_p90_s": 4.08},
-    "c4": {"p90_interactivity_tok_s_per_user": 11.475, "total_tok_s_per_chip": 599.1, "output_tok_s_per_chip": 2.898, "ttft_p90_s": 5.75},
-    "c8": {"p90_interactivity_tok_s_per_user": 4.336, "total_tok_s_per_chip": 716.6, "output_tok_s_per_chip": 3.349, "ttft_p90_s": 5.49},
-    "c16": {"p90_interactivity_tok_s_per_user": 0.965, "total_tok_s_per_chip": 367.6, "output_tok_s_per_chip": 1.476, "ttft_p90_s": 63.32},
-    "c24": {"p90_interactivity_tok_s_per_user": 0.567, "total_tok_s_per_chip": 244.7, "output_tok_s_per_chip": 0.880, "ttft_p90_s": 318.27},
-    "c32": {"p90_interactivity_tok_s_per_user": 0.461, "total_tok_s_per_chip": 174.7, "output_tok_s_per_chip": 0.687, "ttft_p90_s": 610.84},
-}
-
 THEMES: dict[str, dict[str, str]] = {
     "light": {
         "bg": "#FAFBFD",
@@ -98,12 +88,12 @@ def _nice_ceiling(max_v: float, step: float) -> float:
 def render_curve_svg(
     cand_points: dict[str, dict],
     theme_name: str,
+    base_points: dict[str, dict[str, float]],
     series_label: str = "Covex Trn2 (unofficial, C1–C32)",
-    base_points: dict[str, dict[str, float]] | None = None,
-    base_label: str = "Dec 5–6, 2026 baseline",
+    base_label: str = "main baseline",
 ) -> str:
     t = THEMES[theme_name]
-    base = base_points or DEFAULT_BASELINE_POINTS
+    base = base_points
     max_y_raw = max(
         max(float(cand_points[c]["p90_interactivity_tok_s_per_user"]) for c, _ in CONCS),
         max(float(base[c]["p90_interactivity_tok_s_per_user"]) for c, _ in CONCS),
@@ -212,12 +202,12 @@ def render_curve_svg(
 def render_frontier_svg(
     cand_points: dict[str, dict],
     theme_name: str,
+    base_points: dict[str, dict[str, float]],
     series_label: str = "Covex Trn2 (unofficial, C1–C32)",
-    base_points: dict[str, dict[str, float]] | None = None,
-    base_label: str = "Dec 5–6, 2026 baseline (C1–C32)",
+    base_label: str = "main baseline (C1–C32)",
 ) -> str:
     t = THEMES[theme_name]
-    base = base_points or DEFAULT_BASELINE_POINTS
+    base = base_points
 
     max_tput = max(
         max(float(cand_points[c]["total_tok_s_per_chip"]) for c, _ in CONCS),
@@ -408,9 +398,9 @@ def render_frontier_svg(
 
 def render_all_ergo_readme_svgs(
     cand_points: dict[str, dict],
+    base_points: dict[str, dict[str, float]],
     series_label: str = "Covex Trn2 (unofficial, C1–C32)",
-    base_points: dict[str, dict[str, float]] | None = None,
-    base_label: str = "Dec 5–6, 2026 baseline",
+    base_label: str = "main baseline",
 ) -> dict[str, str]:
     """Return a map of repo-relative SVG asset path -> deterministic SVG text."""
     frontier_base_label = (
@@ -418,32 +408,16 @@ def render_all_ergo_readme_svgs(
     )
     return {
         "docs/assets/ergo-agentx-curve-light.svg": render_curve_svg(
-            cand_points,
-            "light",
-            series_label=series_label,
-            base_points=base_points,
-            base_label=base_label,
+            cand_points, "light", base_points, series_label=series_label, base_label=base_label
         ),
         "docs/assets/ergo-agentx-curve-dark.svg": render_curve_svg(
-            cand_points,
-            "dark",
-            series_label=series_label,
-            base_points=base_points,
-            base_label=base_label,
+            cand_points, "dark", base_points, series_label=series_label, base_label=base_label
         ),
         "docs/assets/ergo-agentx-frontier-light.svg": render_frontier_svg(
-            cand_points,
-            "light",
-            series_label=series_label,
-            base_points=base_points,
-            base_label=frontier_base_label,
+            cand_points, "light", base_points, series_label=series_label, base_label=frontier_base_label
         ),
         "docs/assets/ergo-agentx-frontier-dark.svg": render_frontier_svg(
-            cand_points,
-            "dark",
-            series_label=series_label,
-            base_points=base_points,
-            base_label=frontier_base_label,
+            cand_points, "dark", base_points, series_label=series_label, base_label=frontier_base_label
         ),
     }
 
@@ -462,7 +436,7 @@ def _resolve_export_dir(repo_root: Path, summary_json: Path, rec_rel: str) -> Pa
 def rescore_summary_for_charts(
     summary_json: Path,
     repo_root: Path,
-) -> tuple[dict[str, dict], dict[str, dict] | None, str, str]:
+) -> tuple[dict[str, dict], dict[str, dict], str, str]:
     """Re-score candidate and baseline exports from `summary_json` identically to CI."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import score as score_mod  # noqa: E402
@@ -479,18 +453,17 @@ def rescore_summary_for_charts(
         cand_pts[ck] = score_mod.score(edir, chips, dict(DEFAULT_PRICES), ck, strict_finalized=True)
 
     base_info = data.get("baseline") if isinstance(data.get("baseline"), dict) else None
-    base_pts: dict[str, dict] | None = None
-    base_label = "Dec 5–6, 2026 baseline"
-    if base_info and isinstance(base_info.get("sanitized_records"), dict):
-        b_recs = {str(k).lower(): v for k, v in base_info["sanitized_records"].items()}
-        base_pts = {}
-        for ck, _ in CONCS:
-            if ck not in b_recs:
-                raise SystemExit(f"{summary_json}: missing baseline.sanitized_records['{ck}']")
-            bdir = _resolve_export_dir(repo_root, summary_json, b_recs[ck])
-            base_pts[ck] = score_mod.score(bdir, chips, dict(DEFAULT_PRICES), ck, strict_finalized=True)
-        b_sha = str(base_info.get("commit_sha") or "").strip()
-        base_label = str(base_info.get("series_label") or (f"main @ {b_sha[:7]} baseline" if b_sha else base_label))
+    if not base_info or not isinstance(base_info.get("sanitized_records"), dict):
+        raise SystemExit(f"{summary_json}: missing baseline.sanitized_records for same-instance comparison")
+    b_recs = {str(k).lower(): v for k, v in base_info["sanitized_records"].items()}
+    base_pts: dict[str, dict] = {}
+    for ck, _ in CONCS:
+        if ck not in b_recs:
+            raise SystemExit(f"{summary_json}: missing baseline.sanitized_records['{ck}']")
+        bdir = _resolve_export_dir(repo_root, summary_json, b_recs[ck])
+        base_pts[ck] = score_mod.score(bdir, chips, dict(DEFAULT_PRICES), ck, strict_finalized=True)
+    b_sha = str(base_info.get("commit_sha") or "").strip()
+    base_label = str(base_info.get("series_label") or (f"main @ {b_sha[:7]} baseline" if b_sha else "main baseline"))
 
     series_label = str(data.get("series_label") or "Covex Trn2 (unofficial, C1–C32)")
     return cand_pts, base_pts, series_label, base_label
@@ -512,10 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.series_label:
         series_label = args.series_label
     svgs = render_all_ergo_readme_svgs(
-        cand_pts,
-        series_label=series_label,
-        base_points=base_pts,
-        base_label=base_label,
+        cand_pts, base_pts, series_label=series_label, base_label=base_label
     )
     if args.write:
         for rel, content in svgs.items():
