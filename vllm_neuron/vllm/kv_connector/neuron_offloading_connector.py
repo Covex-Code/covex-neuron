@@ -402,18 +402,18 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
     parallel_config = getattr(vllm_config, "parallel_config", None)
     dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1) or 1
     if dcp_size > 1:
-        # The async mode orders its copies behind the readback gate of one rank's
-        # graphs; its use under DCP (a copy per rank of pages that other ranks'
-        # graphs also write) is not designed yet.
-        if requested == "async":
-            raise ValueError(
-                f"xfer_mode=async does not support DCP "
-                f"(decode_context_parallel_size={dcp_size}). Set xfer_mode to auto or "
-                "sync in kv_connector_extra_config"
-            )
-        if requested == "sync":
-            return "sync", "requested"
-        return "sync", f"decode_context_parallel_size={dcp_size}, which has no async mode"
+        # Each rank copies its own pages by block id behind the readback gate of its own
+        # graphs, and a transfer completes for the scheduler only when every rank has
+        # reported it (design doc, "Async copies under DCP"). The async mode is covered
+        # by CPU tests there, but no device has run it under DCP, so it stays an
+        # explicit opt-in: auto keeps the sync mode.
+        if requested != "auto":
+            return requested, "requested"
+        return (
+            "sync",
+            f"decode_context_parallel_size={dcp_size}: the async mode is an explicit "
+            "opt-in under DCP until a device has run it",
+        )
     if requested != "auto":
         return requested, "requested"
     reasons = []
@@ -445,6 +445,41 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
     if reasons:
         return "sync", "; ".join(reasons)
     return "async", "every condition of the async readback gate holds"
+
+
+def validate_batched_copy(vllm_config, extra_config: dict, mode: str) -> None:
+    """Refuse ``batched_copy`` where it cannot run; it is off unless asked for.
+
+    The batched sync copy submits a job with ``torch.ops.neuron`` transfer ops and
+    page-locks the host tier, so it needs the ops and a lock limit that covers a
+    rank's share of ``cpu_bytes_to_use`` plus its staging arena. It never falls back
+    silently: a rank that cannot run it would copy another way than its peers.
+    The async mode is batched by design, so the option means nothing there.
+    """
+    if not _config_flag(extra_config, "batched_copy") or mode != "sync":
+        return
+    missing = _missing_nrta_ops()
+    if missing:
+        raise ValueError(
+            "kv_connector_extra_config.batched_copy needs the torch.ops.neuron ops "
+            f"{', '.join(missing)}, which this libtorch-neuronx-lite does not provide. "
+            "Upgrade it, or drop batched_copy"
+        )
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    ranks = max(
+        1,
+        (getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+        * (getattr(parallel_config, "pipeline_parallel_size", 1) or 1),
+    )
+    staging = int(extra_config.get("async_staging_bytes", DEFAULT_BATCHED_STAGING_BYTES))
+    budget = int(extra_config.get("cpu_bytes_to_use") or 0)
+    shortfall = _memlock_shortfall(budget // ranks + staging)
+    if shortfall:
+        raise ValueError(
+            f"kv_connector_extra_config.batched_copy page-locks the host tier: {shortfall}. "
+            "Raise the limit (ulimit -l unlimited, or --ulimit memlock=-1 for a "
+            "container), or drop batched_copy"
+        )
 
 
 class _ReadbackGate:
