@@ -230,6 +230,7 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
 | `VLLM_NEURON_SPEC_STEP_TIMING` | unset (off) | A path prefix: each worker appends one JSON line per model step to `<prefix>.<pid>.jsonl` with the step's time split in milliseconds (`gap`, `verify`, `sample`, `draft`, `ring_clear`, `host`, `total`; field meanings in `vllm_neuron/vllm/spec_decode/step_timing.py`). It waits for the device at the end of each timed part, so a step is a little slower: for diagnosis, not for timed runs |
+| `VLLM_NEURON_ERGO_FP32_REDUCE` | `all` | Accumulation dtype of the cross-chip TP/EP reductions (attention o_proj, dense layer, MoE routed + shared). `all`: FP32 in prefill reduce-scatters and decode all-reduces (the BF16 partial is cast up before the collective, the sum is cast back); `prefill`: FP32 in prefill only; `off`: BF16 collectives as before. FP32 sends twice the bytes ([src/reduce.py](src/reduce.py)) |
 
 ### Layer trace: where two runs first differ
 
