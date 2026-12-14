@@ -507,8 +507,15 @@ class ErgoAttention(nn.Module):
         W_out (decode, sliding prefill); k_dequant / v_dequant are the [128, 1]
         dequant tensors segmented_attention_cp multiplies the cache by (global
         prefill), i.e. 1 / scale. Any loader of calibrated scales must use this
-        method so the forms cannot disagree.
+        method so the forms cannot disagree. Scales are rounded to BF16 first and every
+        form is derived from the rounded value. W_out = o_proj_weight / v_scale is still
+        rounded to BF16 per element unless v_scale is a power of two (decode path).
         """
+        # The write-side multiplier is a BF16 tensor (the kernels take it in BF16), so it is
+        # the value every other form must be derived from: with a scale BF16 cannot hold
+        # (0.7), write and read would otherwise disagree by up to 2^-9 relative.
+        k_scale = float(torch.tensor(k_scale, dtype=torch.bfloat16))
+        v_scale = float(torch.tensor(v_scale, dtype=torch.bfloat16))
         self.k_scale = torch.full((1, 1), k_scale, dtype=torch.bfloat16, device=device)
         self.v_scale = torch.full((1, 1), v_scale, dtype=torch.bfloat16, device=device)
         self.k_scale_float, self.v_scale_float = float(k_scale), float(v_scale)
