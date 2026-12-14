@@ -13,7 +13,7 @@ Per tile of ``[128, n]`` weights (``n / 2`` code bytes per partition):
 
 The BF16 scale tile, bits ``(s + 6) << 7``, is built once per super-tile of 128 blocks
 and serves all of its tiles. Every product is a power-of-two multiple of an FP4 value,
-so it is exact in BF16 for ``2 <= s <= 248`` (``mx4.check_scales``).
+so it is exact in BF16 for ``2 <= s <= 248`` (``mx4.safe_scales``).
 
 Cost per weight, in lane-steps (one 32-bit element per lane per step): decode 3/8 on the
 Vector Engine; multiply 1, on the Vector or the GpSimd Engine; scale tile 1/32 (1/16 when

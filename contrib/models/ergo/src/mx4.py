@@ -69,15 +69,21 @@ def pack_codes(codes_kn: torch.Tensor, n_shards: int = 1) -> torch.Tensor:
     return place(c[..., 0, :], c[..., 1, :]).reshape(*lead, k, n // 2)
 
 
-def check_scales(scales: torch.Tensor, codes: torch.Tensor | None = None) -> None:
-    """Refuse E8M0 exponents the kernel's BF16 scale cannot hold exactly. ``codes``
-    (``[..., n, k]``, same layout as the checkpoint) lets all-zero blocks pass."""
-    bad = (scales < SCALE_MIN) | (scales > SCALE_MAX)
-    if codes is not None and bad.any():
-        nz = (codes & 7).reshape(*codes.shape[:-1], -1, MX_BLOCK).amax(-1) > 0
-        bad &= nz
-    n = int(bad.sum())
+def safe_scales(scales: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
+    """The checkpoint ``scales`` ``[..., n, k / 32]`` the kernel may use, for ``codes`` ``[..., n, k]``.
+
+    An all-zero block (codes 0 or 8 only) with a finite exponent is 0 whatever the exponent,
+    so its exponent is set to 127: one the BF16 scale tile cannot hold must not reach the
+    kernel (s = 249 makes ``2**(s - 121)`` infinite and 0 x inf is NaN). Refused: exponent 255
+    (NaN in the MX spec: the whole block is NaN) and, in a block with a nonzero code, an
+    exponent outside ``[SCALE_MIN, SCALE_MAX]``."""
+    n_nan = int((scales == 255).sum())
+    assert n_nan == 0, f"{n_nan} MXFP4 blocks have exponent 255 (NaN)"
+    nonzero = (codes & 7).reshape(*codes.shape[:-1], -1, MX_BLOCK).amax(-1) > 0
+    out = torch.where(nonzero, scales, torch.full_like(scales, 127))
+    n = int(((out < SCALE_MIN) | (out > SCALE_MAX)).sum())
     assert n == 0, f"{n} MXFP4 blocks with nonzero codes have an exponent outside [{SCALE_MIN}, {SCALE_MAX}]"
+    return out
 
 
 def scales_t(scales_nk: torch.Tensor) -> torch.Tensor:

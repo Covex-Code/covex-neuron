@@ -30,8 +30,10 @@ def random_mxfp4(n, k, seed=0, outliers=True, extremes=True):
         far = torch.rand(n, nb, generator=g) < 0.02
         drop = torch.randint(14, 31, (n, nb), generator=g)
         scales = torch.where(far, (scales.int() - drop).clamp(min=mx4.SCALE_MIN), scales.int()).to(torch.uint8)
-        if extremes:
+        if extremes:  # the smallest and largest exponents, and all-zero blocks with ones the kernel can't use
             scales[0, 0], scales[1, 0] = mx4.SCALE_MIN, mx4.SCALE_MAX
+            blk[2, 0], blk[3, 0] = 0, 8  # +0 and -0 codes
+            scales[2, 0], scales[3, 0] = 249, 254
     return codes, scales
 
 
@@ -77,14 +79,21 @@ def test_tile_rows_is_a_permutation_with_one_block_per_partition(k):
     assert torch.equal(blocks, blocks[:, :1].expand_as(blocks))
 
 
-def test_check_scales_refuses_out_of_range_exponents():
+def test_safe_scales_clears_zero_blocks_and_refuses_bad_exponents():
     codes, scales = random_mxfp4(8, 64, outliers=False)
-    mx4.check_scales(scales, codes)
-    scales[3, 1] = 1
-    with pytest.raises(AssertionError):
-        mx4.check_scales(scales, codes)
-    codes.view(8, 2, 32)[3, 1] = 0  # an all-zero block may have any exponent
-    mx4.check_scales(scales, codes)
+    codes.view(8, 2, 32)[3, 1] = 8  # an all-zero block (-0 codes) ...
+    scales[3, 1] = 249  # ... with an exponent whose BF16 scale is inf
+    out = mx4.safe_scales(scales, codes)
+    assert out[3, 1] == 127
+    out[3, 1] = 249
+    assert torch.equal(out, scales)  # nothing else changes
+    scales[3, 1] = 255  # NaN in the MX spec, even for an all-zero block
+    with pytest.raises(AssertionError, match="NaN"):
+        mx4.safe_scales(scales, codes)
+    scales[3, 1] = 120
+    scales[5, 0] = 1  # a nonzero block below SCALE_MIN
+    with pytest.raises(AssertionError, match="outside"):
+        mx4.safe_scales(scales, codes)
 
 
 # ---------------------------------------------------------------------------- NKI simulator
@@ -92,10 +101,11 @@ def test_check_scales_refuses_out_of_range_exponents():
 nki = pytest.importorskip("nki")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")  # two programs = the two physical cores
 
-import nki.isa as nisa
-import nki.language as nl
-from ergo_neuron.kernels import mx4_convert as cv
-from ergo_neuron.kernels.moe_tkg import _transpose_tiles
+import nki.isa as nisa  # noqa: E402
+import nki.language as nl  # noqa: E402
+
+from ergo_neuron.kernels import mx4_convert as cv  # noqa: E402
+from ergo_neuron.kernels.moe_tkg import _transpose_tiles  # noqa: E402
 
 CT, CT_N = 32, 512
 
@@ -172,15 +182,14 @@ def mx4_matmul_kernel(x, codes, scales_t, engine: str = "vector", grp: int = 4):
 
 def run_mx4(T, K, F, engine="vector", seed=0):
     codes, scales = random_mxfp4(F, K, seed=seed)
-    mx4.check_scales(scales, codes)
     packed = mx4.pack_codes(codes.transpose(0, 1).contiguous(), n_shards=2)
     g = torch.Generator().manual_seed(seed + 1)
     x = (torch.randn(T, K, generator=g) * 0.05).bfloat16()
     import ml_dtypes
 
     xs = x.float().numpy().astype(ml_dtypes.bfloat16)
-    res = np.asarray(nki.simulate(mx4_matmul_kernel)(xs, packed.numpy(), mx4.scales_t(scales).numpy(),
-                                                     engine=engine))
+    sc = mx4.scales_t(mx4.safe_scales(scales, codes)).numpy()
+    res = np.asarray(nki.simulate(mx4_matmul_kernel)(xs, packed.numpy(), sc, engine=engine))
     w_ref = mx4.dequant_kn(codes, scales)
     return res[:K], res[K:], w_ref, x.float() @ w_ref
 
@@ -201,9 +210,10 @@ def test_kernel_scale_on_gpsimd():
 
 # ---------------------------------------------------------------------------- decode kernel
 
-import ml_dtypes
-from ergo_neuron.kernels.moe_tkg import ergo_moe_tkg_ctl_kernel
-from ergo_neuron.kernels.moe_tkg_mx import (
+import ml_dtypes  # noqa: E402
+
+from ergo_neuron.kernels.moe_tkg import ergo_moe_tkg_ctl_kernel  # noqa: E402
+from ergo_neuron.kernels.moe_tkg_mx import (  # noqa: E402
     SBUF_BUDGET,
     ergo_moe_tkg_mx_kernel,
     pack_experts,

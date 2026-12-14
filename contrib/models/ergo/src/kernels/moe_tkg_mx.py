@@ -208,6 +208,7 @@ def pack_experts(codes_up, sc_up, codes_dn, sc_dn, n_shards: int = 2):
     """
     E, I, H = codes_up.shape
     Ih = I // n_shards
+    sc_up, sc_dn = mx4.safe_scales(sc_up, codes_up), mx4.safe_scales(sc_dn, codes_dn)
     up_kn = codes_up.transpose(1, 2).reshape(E, H, n_shards, Ih).permute(0, 2, 1, 3).contiguous()
     up_codes = mx4.pack_codes(up_kn)                                           # [E, 2, H, Ih / 2]
     up_sc = mx4.scales_t(sc_up).reshape(E, H // 32, n_shards, Ih).permute(0, 2, 1, 3).contiguous()
