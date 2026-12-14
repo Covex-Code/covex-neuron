@@ -74,6 +74,8 @@ def _build(monkeypatch, **spec):
     config = types.SimpleNamespace(
         hidden_size=H,
         vocab_size=V,
+        num_hidden_layers=64,  # ErgoForCausalLM checks len(layer_types) == num_hidden_layers
+        layer_types=["full_attention"] * 64,
         torch_dtype=torch.float32,
         neuron_config=types.SimpleNamespace(
             on_device_sampling_config=object(), max_logprobs=0, debug_logits_dir=None
