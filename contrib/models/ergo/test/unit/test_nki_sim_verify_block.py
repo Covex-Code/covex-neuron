@@ -156,6 +156,9 @@ CASES = [
     (4, [128, 100], 8),  # one prior exactly on the stride
     (4, [127, 129, 255], 4),  # one token either side of the stride
     (8, [30, 200], 8),  # the served group size (DCP 8)
+    (8, [250, 256, 100], 4),  # prior just below, on, and inside the 256-token stride
+    (16, [30, 300], 8),  # DCP 16: one local block per rank in 512 tokens
+    (16, [511, 0], 4),  # a block that starts on the last token of the stride; ranks that hold nothing yet
 ]
 
 

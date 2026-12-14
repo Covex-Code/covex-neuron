@@ -94,6 +94,17 @@ def test_block_verify_lowers_and_runs_at_every_planned_chunk(slots):
         assert np.isfinite(out).all(), (S, requests)
 
 
+@pytest.mark.parametrize("slots", [4096, 65536])
+def test_block_verify_fp8_kv_lowers_and_runs_at_every_planned_chunk(slots):
+    """FP8 KV cache (float8_e4m3, the NKI e4m3; the model's torch cache is e4m3fn, bytes handed over by the model): the
+    kernel's FP8 path at the same planned shapes. It proves lowering and a finite output, not FP8 accuracy and not the
+    legacy-e4m3 vs e4m3fn byte reinterpretation (that is the model's cache binding, checked on a device)."""
+    for S, requests in _shapes(slots):
+        out = _run(requests, S, slots, fp8=True)
+        assert out.shape == (requests * S, H), (S, requests, out.shape)
+        assert np.isfinite(out).all(), (S, requests)
+
+
 def test_planner_would_exceed_one_tile_is_not_a_birsim_case():
     """The shapes above are exactly what the planner emits; a chunk it would not emit (32 requests x 8 tokens in one
     call) is the batch-tiled call whose CP statistics export fails (2026-12-12 trace), so it is not run."""

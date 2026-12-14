@@ -153,6 +153,14 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   layer stay the same, because the per-call batch limit counts query tokens. `VLLM_NEURON_SPEC_MAX_CONTEXT` turns
   speculation off for a batch once its longest sequence reaches that length (it then decodes one token per step, as near
   `--max-model-len`), to compare both on the same server.
+- **What checks `block` today (CPU only, nothing on a device):** `test_dspark_verify_block.py` (block vs token-by-token
+  decode and vs rows, two and four ranks), `test_dspark_verify_block_combine.py` (the merge across 4, 8 and 16 DCP ranks vs
+  dense attention over the unsharded KV), `test_nki_sim_verify_block.py` (the real nkilib kernel with its CP all-to-all
+  in the CPU simulator, DCP 4, 8 and 16), `test_nki_birsim_verify_block.py` (opt-in `ERGO_RUN_BIRSIM=1`: compiles and runs
+  the kernel in BIRSim at every shape the chunk planner emits, bf16 and FP8 KV). The device gate is
+  `tools/k01_verify_gate.py`: `record` against a rows server and a block server, then `compare` (token-exact outputs
+  except at near-ties, and a per-token time limit at the shortest and longest context). `rows` stays the default until
+  that gate has passed on a device.
 
 ### Settings
 
