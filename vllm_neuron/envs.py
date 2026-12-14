@@ -127,6 +127,18 @@ if TYPE_CHECKING:
     # Maximum total size of the staged LoRA adapter files, in GB. The files are
     # in host RAM and count against the memory limit of the container.
     VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
+    # Attention window of the DSpark drafter, in tokens (capped by the
+    # checkpoint's sliding_window). Its KV ring holds window + block_size rows
+    # per tracked request.
+    VLLM_NEURON_DSPARK_WINDOW: int = 4096
+    # Speculation off above this context length (tokens; 0 = no limit): when the
+    # longest sequence in the batch reaches it, the batch decodes one token per
+    # step, as near max_model_len. For comparing verify cost at long contexts.
+    VLLM_NEURON_SPEC_MAX_CONTEXT: int = 0
+    # Log speculation statistics (rows not speculated, accept-length histogram)
+    # every N spec-decode steps; 0 = off. Reads the sampler output on the host
+    # every step while on: for diagnosis, not for timed runs.
+    VLLM_NEURON_SPEC_STATS_EVERY: int = 0
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -353,6 +365,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
+    ),
+    "VLLM_NEURON_DSPARK_WINDOW": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_WINDOW", "4096")
+    ),
+    "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
+    ),
+    "VLLM_NEURON_SPEC_STATS_EVERY": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_STATS_EVERY", "0")
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (

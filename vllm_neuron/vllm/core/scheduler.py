@@ -975,11 +975,17 @@ class NeuronScheduler(Scheduler):
         """decode_target_ms: remember a scheduled step's kind and time. A step
         with more tokens than requests carries a prefill chunk (Neuron batches
         are prefill-only or decode-only); a one-token last chunk counts as a
-        decode step, which does not move the averages much."""
+        decode step, which does not move the averages much. The draft tokens of
+        a speculative verify step are not prompt tokens: a decode row carries one
+        token plus its drafts, so the drafts are taken off the count."""
         num_reqs = len(scheduler_output.num_scheduled_tokens)
+        num_drafts = sum(
+            len(ids)
+            for ids in (scheduler_output.scheduled_spec_decode_tokens or {}).values()
+        )
         kind = (
             "prefill"
-            if scheduler_output.total_num_scheduled_tokens > num_reqs
+            if scheduler_output.total_num_scheduled_tokens - num_drafts > num_reqs
             else "decode"
         )
         if len(self._pending_step_kinds) > 64:  # outputs that never came back

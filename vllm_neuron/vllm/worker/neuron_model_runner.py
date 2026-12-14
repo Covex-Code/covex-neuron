@@ -104,7 +104,9 @@ from vllm_neuron.model.neuron_config import (
 from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
 from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
 from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
+from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gate
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
+from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
@@ -1317,9 +1319,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self.device,
                     self.on_device_sampling,
                 )
-            elif self.speculative_config.method == "dflash":
+            elif self.speculative_config.method in ("dflash", "dspark"):
+                # DSpark runs as a DFlash variant (see spec_decode/dspark.py).
                 self.is_dflash_spec = True
-                self.drafter = DFlashProposer(
+                proposer_cls = (
+                    DSparkProposer
+                    if self.speculative_config.method == "dspark"
+                    else DFlashProposer
+                )
+                self.drafter = proposer_cls(
                     self.vllm_config, self.device, self.on_device_sampling
                 )
             else:
@@ -2822,6 +2830,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+        if isinstance(self.drafter, DSparkProposer):
+            self.drafter.release_for_step(scheduler_output)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -5574,6 +5584,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if self.is_dflash_spec and max_num_draft_tokens > 0:
             speculative_headroom += 2
         needed_seq = max_decode_ctx_len + max(1, speculative_headroom)
+        if self._dcp_size > 1:
+            # Under DCP the active token's K/V goes into each rank's last local slot (s_prior - 1). Rank r's local
+            # frame is full up to (dcp - 1 - r) blocks before the bucket boundary, and a full frame loses its last
+            # real key to the active one. Pick the next bucket before any rank's frame fills: (dcp - 1) blocks,
+            # plus the K + 1 rows of a verify block.
+            block_size = self.vllm_config.cache_config.block_size
+            needed_seq += (self._dcp_size - 1) * block_size + max_num_draft_tokens + 1
         return get_bucket_for_count(
             needed_seq,
             self.neuron_config.decode_context_length_buckets + [self.max_model_len],
@@ -7899,6 +7916,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # If spec decode enabled, log acceptance stats and propose draft tokens.
         # aux_hidden_states is None when eagle3 is not active.
         if self.is_spec_decode and aux_hidden_states is not None:
+            self._note_spec_stats(
+                scheduler_output, sampler_output, raw_sampled_token_ids
+            )
             max_position = positions.max().item() if positions.numel() > 0 else 0
             num_spec_tokens = self.drafter.num_speculative_tokens
             # Stop proposing early enough that the scheduler never trims
@@ -7931,7 +7951,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # then schedule spec decode on the next step, bootstrapping
             # the verify→propose loop with the correctly-warmed NEFFs.
             num_reqs = self.input_batch.num_reqs
-            skip_propose = max_position >= spec_decode_limit or (
+            over_ctx = spec_context_gate(max_position, envs.VLLM_NEURON_SPEC_MAX_CONTEXT)
+            if over_ctx and not getattr(self, "_spec_ctx_gate_logged", False):
+                self._spec_ctx_gate_logged = True
+                logger.info(
+                    "Speculation paused: a sequence reached position %d, at or above "
+                    "VLLM_NEURON_SPEC_MAX_CONTEXT=%d; such batches decode one token per step "
+                    "(logged once).",
+                    max_position,
+                    envs.VLLM_NEURON_SPEC_MAX_CONTEXT,
+                )
+            skip_propose = over_ctx or max_position >= spec_decode_limit or (
                 spec_decode_metadata is None
                 and input_ids.shape[0]
                 <= get_decode_padded_batch_size(
@@ -10615,6 +10645,52 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         return sampler_output
 
+    def _note_spec_stats(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampler_output: SamplerOutput,
+        raw_sampled_token_ids: torch.Tensor | None,
+    ) -> None:
+        """Record this step's decode rows and accept lengths (VLLM_NEURON_SPEC_STATS_EVERY).
+
+        Diagnostic only: it copies the rejection sampler's output to the host. A
+        failure here is logged once and turns the statistics off; it never stops
+        a step. With the option at 0 (the default) it returns before touching anything.
+        """
+        if envs.VLLM_NEURON_SPEC_STATS_EVERY <= 0:
+            return
+        try:
+            stats = getattr(self, "_spec_stats", None)
+            if stats is None:
+                stats = self._spec_stats = SpecStepStats(
+                    self.drafter.num_speculative_tokens
+                )
+            drafts = scheduler_output.scheduled_spec_decode_tokens
+            # Decode rows by the runner's own test (input_batch.num_computed_tokens_cpu,
+            # set before this step), so the last prefill chunk is not counted as decode.
+            rows = sorted(
+                (self.input_batch.req_id_to_index[r], r)
+                for r in scheduler_output.num_scheduled_tokens
+                if self._is_decode_row(self.input_batch.req_id_to_index[r])
+            )
+            lens = [len(drafts.get(r) or ()) for _, r in rows]
+            emitted = None
+            if any(lens):
+                sampled = raw_sampled_token_ids
+                if sampled is None:
+                    sampled = sampler_output.sampled_token_ids
+                if isinstance(sampled, torch.Tensor):
+                    sampled = self._parse_rejection_sampling_output(
+                        sampled.reshape(sampled.shape[0], -1),
+                        self.input_batch.vocab_size,
+                    )
+                emitted = [sampled[i] for i, _ in rows]
+            stats.record_step(lens, emitted)
+            stats.log_every(envs.VLLM_NEURON_SPEC_STATS_EVERY)
+        except Exception:
+            logger.warning("speculation statistics turned off", exc_info=True)
+            os.environ["VLLM_NEURON_SPEC_STATS_EVERY"] = "0"
+
     def _parse_rejection_sampling_output(
         self,
         output_token_ids: torch.Tensor,
@@ -10876,6 +10952,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         if self._draft_tensor_capture is not None:
             self._draft_tensor_capture.setup_tensor_capture()
+
+        if isinstance(self.drafter, DSparkProposer):
+            # The DSpark ring is keyed by request; rows follow input_batch order.
+            async_spec_kwargs["req_ids"] = list(self.input_batch.req_ids)
 
         draft_token_ids, drafts_only = self.drafter.propose(
             target_token_ids=input_ids,
