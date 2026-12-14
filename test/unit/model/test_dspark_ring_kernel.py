@@ -204,13 +204,18 @@ class _One:
         return x
 
 
-def _tiny_backbone(R_window, slots, nh=2, nkv=1, layers=1, device="cpu"):
-    """A DSparkQwen3Model with real head dim 128, BF16, random weights, one rank."""
-    import vllm_neuron.nn as neuron_nn  # noqa: F401
+@pytest.fixture(autouse=True)
+def one_rank(monkeypatch):
     from vllm_neuron.model.qwen3 import dflash_model, dspark_model, model as qwen3_model
 
     for mod in (qwen3_model, dflash_model, dspark_model):
-        mod.get_tp_group = lambda: _One()
+        monkeypatch.setattr(mod, "get_tp_group", lambda: _One())
+
+
+def _tiny_backbone(R_window, slots, nh=2, nkv=1, layers=1, device="cpu"):
+    """A DSparkQwen3Model with real head dim 128, BF16, random weights, one rank."""
+    from vllm_neuron.model.qwen3 import dspark_model
+
     hf = {
         "architectures": ["DSparkDraftModel"],
         "vocab_size": 64,
@@ -352,25 +357,21 @@ def _materialize(m, seed=11):
     m._build_fused_kv_buffers()
 
 
-def test_backbone_forward_torch_path_equals_kernel_path(monkeypatch):
-    """Three layers of the drafter's block forward, as ``forward`` runs them (the layers share the mask and the tile
-    counts the first one builds): hidden states of the kernel path against the torch path, on a ring that holds a
-    short request, a wrapped one and the scratch slot of a padded row."""
-    from vllm_neuron import envs
-
+def _block_case(monkeypatch, layers, window, N):
+    """A backbone with a ring of a short request (slot 1), a wrapped one (slot 0) and a padded row on the scratch
+    slot, and the inputs of one block forward. Returns ``(model, ids, positions, ring_slots, ring snapshot)``."""
     monkeypatch.setenv("NKI_SIMULATOR", "1")
     monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
-    window, slots, N = 1024, 3, 7
-    m = _tiny_backbone(window, slots, nh=2, nkv=1, layers=3)
+    slots = 3
+    m = _tiny_backbone(window, slots, nh=2, nkv=1, layers=layers)
     _materialize(m)
     R = m.ring_len
     g = torch.Generator().manual_seed(6)
-    for layer in range(3):
+    for layer in range(layers):
         m.k_ring[layer].copy_(torch.randn(m.k_ring[layer].shape, generator=g).to(torch.bfloat16))
         m.v_ring[layer].copy_(torch.randn(m.v_ring[layer].shape, generator=g).to(torch.bfloat16))
     m.ring_pos.fill_(EMPTY)
-    hist = {1: 150, 0: 3000}
-    for slot, H in hist.items():
+    for slot, H in {1: 150, 0: 3000}.items():
         for p in range(max(0, H - R), H):
             m.ring_pos[slot, p % R] = p
     ring_slots = torch.tensor([1, 0, slots], dtype=torch.int32)  # the last row is padding: scratch slot
@@ -378,7 +379,34 @@ def test_backbone_forward_torch_path_equals_kernel_path(monkeypatch):
         [150 + i for i in range(N)] + [3000 + i for i in range(N)] + [i for i in range(N)], dtype=torch.int32
     )
     ids = torch.randint(0, 64, (3 * N,), generator=g, dtype=torch.int32)
-    ring0 = [t.clone() for t in m.k_ring] + [m.ring_pos.clone()]
+    return m, ids, positions, ring_slots, [t.clone() for t in m.k_ring] + [m.ring_pos.clone()]
+
+
+def test_kernel_path_traces_under_dynamo_fullgraph(monkeypatch):
+    """The drafter graph is traced, not run eagerly: the whole block forward with the kernel call (dict of shared
+    mask and tile counts, the wrap_nki launch) goes through ``torch.compile(fullgraph=True)`` without a graph break
+    and gives what the eager run gives."""
+    from vllm_neuron import envs
+
+    m, ids, positions, ring_slots, ring0 = _block_case(monkeypatch, layers=2, window=1024, N=7)
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 1, raising=False)
+    eager = m.forward(ids, positions, ring_slots).float()
+    for t, t0 in zip(m.k_ring + [m.ring_pos], ring0):
+        t.copy_(t0)
+    torch._dynamo.reset()
+    compiled = torch.compile(m.forward, backend="eager", fullgraph=True)
+    got = compiled(ids, positions, ring_slots).float()
+    assert torch.equal(got, eager)
+
+
+def test_backbone_forward_torch_path_equals_kernel_path(monkeypatch):
+    """Three layers of the drafter's block forward, as ``forward`` runs them (the layers share the mask and the tile
+    counts the first one builds): hidden states of the kernel path against the torch path, on a ring that holds a
+    short request, a wrapped one and the scratch slot of a padded row."""
+    from vllm_neuron import envs
+
+    window, N = 1024, 7
+    m, ids, positions, ring_slots, ring0 = _block_case(monkeypatch, layers=3, window=window, N=N)
     monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 0, raising=False)
     ref = m.forward(ids, positions, ring_slots).float()
     for t, t0 in zip(m.k_ring + [m.ring_pos], ring0):
