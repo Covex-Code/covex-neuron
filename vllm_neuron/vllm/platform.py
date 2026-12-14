@@ -2915,6 +2915,56 @@ class NeuronPlatform(Platform):
 
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         extra = kv_config.kv_connector_extra_config or {}
+        if _requested_xfer_mode(extra) == "async":
+            # The explicit async mode is covered next to its own conditions (design doc,
+            # "Async copies under DCP"): its copies wait on the readback of async
+            # outputs, which exist only with async scheduling, and the draft graph of
+            # speculative decoding is not counted by the readback gate.
+            scheduler_config = getattr(vllm_config, "scheduler_config", None)
+            if getattr(scheduler_config, "async_scheduling", None) is False:
+                raise ValueError(
+                    f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
+                    'in "async" mode needs async scheduling. Drop --no-async-scheduling, '
+                    'or set "xfer_mode" to "sync" in kv_connector_extra_config'
+                )
+            if getattr(vllm_config, "speculative_config", None) is not None:
+                raise ValueError(
+                    f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
+                    'in "async" mode does not support speculative decoding. Set '
+                    '"xfer_mode" to "sync" in kv_connector_extra_config, or disable '
+                    "speculative decoding"
+                )
+        if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
+            raise ValueError(
+                "CPU KV offloading with DCP stores one KV block per chunk; remove "
+                "blocks_per_chunk and block_size from kv_connector_extra_config"
+            )
+        if extra.get("canonical_layout"):
+            raise ValueError(
+                "CPU KV offloading with DCP does not support canonical_layout; remove "
+                "it from kv_connector_extra_config"
+            )
+        # Speculative decoding. The connector copies only the paged KV of the target's
+        # groups. DSpark keeps its draft KV in a per-slot ring outside the paged cache,
+        # its verify rows write above the confirmed length and the scheduler rolls the
+        # rejected ones back before any store covers them, so it needs nothing from the
+        # connector (design doc, "Offloading with speculative decoding"). Other
+        # methods (EAGLE3, DFlash, MTP) keep their draft layers in the paged cache or
+        # verify with a different row layout, and none was checked with the host tier.
+        # Whether DCP itself allows DSpark on this target is the check further down in
+        # _validate_dcp_config; this one only keeps the other methods out of the
+        # offloading configuration.
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        method = getattr(speculative_config, "method", None)
+        if speculative_config is not None and method != "dspark":
+            raise ValueError(
+                "CPU KV offloading with DCP supports speculative decoding only with "
+                f"the DSpark method (speculative method {method!r}). Use DSpark, "
+                "remove the CPU offloading connector (kv_transfer_config or "
+                "--kv-offloading-size), or disable speculative decoding."
+            )
+        # The method-specific refusals above come first so each configuration gets the most specific message;
+        # what is left (DSpark, with the sync or the async copy mode) is refused by the batch decision below.
         if vllm_config.speculative_config is not None:
             # Decision of the device batch of 2026-12-15 (offload plan section 5, item 2): the connector copies
             # blocks of the target's groups only; a speculative verify step writes K/V of draft rows that a
@@ -2925,22 +2975,6 @@ class NeuronPlatform(Platform):
                 "speculative decoding in this build: DCP does not support speculative decoding together with a KV "
                 "connector (the connector's tests cover plain decode only). Drop the speculative config or the "
                 "offloading connector."
-            )
-        if _requested_xfer_mode(extra) == "async":
-            raise ValueError(
-                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
-                'supports xfer_mode "sync" only; got "async". Set "xfer_mode" to '
-                '"sync" or "auto" in kv_connector_extra_config'
-            )
-        if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
-            raise ValueError(
-                "CPU KV offloading with DCP stores one KV block per chunk; remove "
-                "blocks_per_chunk and block_size from kv_connector_extra_config"
-            )
-        if extra.get("canonical_layout"):
-            raise ValueError(
-                "CPU KV offloading with DCP does not support canonical_layout; remove "
-                "it from kv_connector_extra_config"
             )
         parallel_config = vllm_config.parallel_config
         for name, label in (
@@ -3301,11 +3335,13 @@ class NeuronPlatform(Platform):
             return
         from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
             resolve_xfer_mode,
+            validate_batched_copy,
         )
 
         for extra in extras:
             mode, reason = resolve_xfer_mode(vllm_config, extra)
             extra["xfer_mode"] = mode
+            validate_batched_copy(vllm_config, extra, mode)
             logger.info(
                 "Neuron platform: CPU KV offloading copies in %s mode (%s). "
                 'Set "xfer_mode" to "sync" or "async" in kv_connector_extra_config '

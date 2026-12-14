@@ -34,11 +34,13 @@ the HBM prefix cache already holds them.
   `--max-model-len`. See [Segmented prefill](features-guide.md#segmented-prefill).
 - **Host memory:** The host has free memory for the tier, more than the HBM KV
   cache. A host tier that is not larger than HBM adds few hits.
-- **Lock limit (`async` mode only):** The container can lock the tier's memory:
+- **Lock limit (`async` mode, and `sync` mode with `batched_copy`):** The container can lock the tier's memory:
   `ulimit -l unlimited`, or `--ulimit memlock=-1` for a Docker container.
 - **DCP (optional):** With decode-context parallelism, CPU KV offloading runs in
-  `sync` mode only, with one pipeline stage, no prefill context parallelism and
-  no vLLM data parallelism. `xfer_mode` `auto` picks `sync`. See
+  `sync` mode by default, with one pipeline stage, no prefill context parallelism and
+  no vLLM data parallelism. `xfer_mode` `auto` picks `sync`; an explicit `async`
+  is accepted (it needs async scheduling and no speculative decoding), and has not
+  run on a device yet. See
   [CPU KV offloading with DCP](../design/vllm/cpu-kv-offloading-dcp.md).
 
 ## Instructions
@@ -124,6 +126,7 @@ engine. It includes the staging memory of each rank:
 | --- | --- |
 | `sync` | 8 MiB (`staging_buffer_bytes`) |
 | `async` | 512 MiB (`async_staging_bytes`) |
+| `sync` with `batched_copy` | 128 MiB (`async_staging_bytes`) |
 
 Each rank holds an equal share of the rest:
 
@@ -235,6 +238,21 @@ While the server serves traffic, check these metrics:
 | `vllm:kv_offload_load_failures` | Failed loads. vLLM computes their tokens instead |
 | `vllm:kv_offload_store_failures` | Failed stores. Their blocks are dropped |
 
+Each worker also logs one info line for every step in which it copied blocks, and a
+totals line once a minute:
+
+```text
+kv-offload step=<n> rows=<requests> decode_rows=<decoding requests>
+  load: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  store: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  drain_ms=.. hook_ms=.. decode_stall_ms=..
+```
+
+`MiB_s` and `ms_block` are the copy rate of one rank and the copy time per block.
+`hook_ms` is how long the step's offloading hooks held the engine thread, and
+`decode_stall_ms` is the same time when the step also had decoding requests. See
+"Copy log" in the [design for DCP](../design/vllm/cpu-kv-offloading-dcp.md).
+
 To check the copies byte for byte on a test server, set `"verify": true` in
 `kv_connector_extra_config`. Each worker then logs
 `offload verify: device=... totals ...`, and `offload verify mismatch` for a
@@ -258,6 +276,8 @@ Set these options in `kv_connector_extra_config`:
 | `xfer_mode` | `auto` | `auto`, `sync` or `async` |
 | `host_memory_safety_fraction` | `0.8` | Share of the available host memory that the checks allow. `0` skips the checks and the reservations |
 | `staging_buffer_bytes` | `8388608` | Copy buffer of each rank in `sync` mode |
+| `batched_copy` | `false` | `sync` mode submits one transfer job per step instead of one call per run of blocks. Needs the transfer ops and the lock limit of `async`. Ignored in `async` mode |
+| `batched_copy_timeout_s` | `30` | A batched job that does not finish in this time stops the worker |
 | `async_staging_bytes` | `536870912` | Page-locked staging arena of each rank in `async` mode |
 | `async_flush_timeout_s` | `10` | A flush that sees no job finish for this long gives up on its jobs |
 | `async_load_timeout_s` | `30` | A load not finished this long after it was queued is computed instead |
