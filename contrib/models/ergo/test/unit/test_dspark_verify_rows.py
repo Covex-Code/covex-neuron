@@ -35,7 +35,10 @@ class _Comm:
         self.buf = [None] * world
 
     def exchange(self, rank, x):
-        self.buf[rank] = x
+        # A copy: the caller may reduce in place into the tensor it posted (the FP32 reduction posts a float32
+        # tensor, and Tensor.float() of a float32 tensor is the same storage), and a slower rank still reads
+        # the posted tensors after the barrier.
+        self.buf[rank] = x.detach().clone()
         self.barrier.wait()
         out = list(self.buf)
         self.barrier.wait()
