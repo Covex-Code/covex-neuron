@@ -15,7 +15,7 @@ block 32. QK-norm and RoPE are off (the global layers have no RoPE; the norm is 
 
 The simulator shows layout, index and merge errors on the real kernel code. It does not show device compilation (see
 test_nki_birsim_verify_block.py), device numerics or time. Collectives here are simulated in-process: how many the
-kernel issues per call is counted from the kernel source in test_dcp_block_verify_limit.py / the K01 note.
+kernel issues per call is counted from the kernel source in test_dcp_block_verify_limit.py.
 """
 
 import os

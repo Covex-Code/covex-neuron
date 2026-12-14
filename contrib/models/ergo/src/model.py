@@ -83,7 +83,7 @@ def verify_attn_mode() -> str:
 # nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
 _BLOCK_VERIFY_MAX_S = 8
 # With fewer than 4 DCP ranks attention_decode resolves the CP output collective to REDUCE_SCATTER, and nkilib 2.34's
-# reduce-scatter combine is wrong for more than one query token per request (CPU simulator, K01 note); the all-to-all
+# reduce-scatter combine is wrong for more than one query token per request (CPU simulator, test_nki_sim_verify_block.py); the all-to-all
 # combine, used from 4 ranks, is right. Ergo serves DCP 8. Below 4 ranks the block stays rows.
 _BLOCK_VERIFY_MIN_DCP = 4
 
