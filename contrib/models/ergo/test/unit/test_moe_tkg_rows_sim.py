@@ -188,7 +188,7 @@ def world(request):
 @pytest.mark.parametrize("n_blocks", [2, 4, 16])
 @pytest.mark.parametrize("tiles", range(1, 9))
 def test_psum_plan_fits_the_banks(n_blocks, tiles):
-    for banks in (2, 4, 6, 7):
+    for banks in (2, 4, 6):
         if -(-tiles // 4) > banks:
             continue
         q = pass_blocks(n_blocks, tiles, banks)
@@ -225,7 +225,7 @@ def test_rows_kernel_skewed_routing_all_experts_busy(world):
     check(world, world["x"][:T], run(ergo_moe_tkg_rows_kernel, world["x"][:T], busy, world), busy)
 
 
-@pytest.mark.parametrize("kw", [dict(up_blocks=1, down_blocks=1), dict(max_banks=2), dict(max_banks=7)])
+@pytest.mark.parametrize("kw", [dict(up_blocks=1, down_blocks=1), dict(max_banks=2), dict(max_banks=6)])
 def test_rows_kernel_other_psum_plans_same_result(world, kw):
     """Smaller passes or other bank budgets change the DMA and PSUM plan, not the numbers."""
     if world["fmt"] != "e4m3":

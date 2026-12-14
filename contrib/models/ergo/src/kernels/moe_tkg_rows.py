@@ -71,8 +71,8 @@ def ergo_moe_tkg_rows_kernel(x, ids, count, up_weight, up_scale, down_weight, dg
                              max_banks: int = 6, up_blocks: int = 0, down_blocks: int = 0):
     """``ergo_moe_tkg_ctl_kernel`` for ``T <= 256`` rows, each busy expert's weights read once.
 
-    Args are those of the single-tile kernel, plus ``max_banks`` (PSUM banks the accumulators may use, 2..7; one more
-    bank holds the transposes) and ``up_blocks`` / ``down_blocks`` (512-column blocks per pass; 0 picks the largest
+    Args are those of the single-tile kernel, plus ``max_banks`` (PSUM banks the accumulators may use, 2..6; two more
+    banks hold the transposes) and ``up_blocks`` / ``down_blocks`` (512-column blocks per pass; 0 picks the largest
     that fits ``max_banks``).
 
     Returns fp32 ``[2, E, T, H]`` (see the module docstring).
@@ -86,7 +86,7 @@ def ergo_moe_tkg_rows_kernel(x, ids, count, up_weight, up_scale, down_weight, dg
     NQ = Ih // CT_N                    # 512-column blocks of the up output of this core
     HQ = H // CT_N                     # 512-column blocks of the down output
     assert 1 <= T <= MAX_ROWS and Ih % CT_N == 0 and H % CT_N == 0 and HT % UP_G == 0
-    assert 2 <= max_banks <= 7
+    assert 2 <= max_banks <= 6     # 8 banks: up to 6 accumulators + 2 transpose banks
 
     tiles = [(r0, min(CT, T - r0)) for r0 in range(0, T, CT)]
     NT = len(tiles)
@@ -104,13 +104,9 @@ def ergo_moe_tkg_rows_kernel(x, ids, count, up_weight, up_scale, down_weight, dg
     mode = {"auto": nisa.dge_mode.unknown, "hw": nisa.dge_mode.hwdge, "hw2": nisa.dge_mode.hwdge}[dge]
     engines = [nisa.engine.sync, nisa.engine.scalar] if dge == "hw2" else [nisa.engine.unknown] * 2
 
-    # PSUM: n_acc accumulator banks reused by every pass, plus one bank for the PE transposes.
-    acc = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(n_acc)]
-    tp = nl.ndarray((P, 1024 // CT, CT), dtype=x.dtype, buffer=nl.psum)
-
-    def slot(t, q, per_tile):
-        k = t * per_tile + q
-        return acc[k // QB], (k % QB) * CT
+    # PSUM: one bank for the PE transposes before the loop; inside the loop body (a PSUM tile may not live across
+    # the loop boundary) n_acc accumulator banks reused by every pass, plus one bank for the h transposes.
+    tp0 = nl.ndarray((P, 1024 // CT, CT), dtype=x.dtype, buffer=nl.psum)
 
     idents = {}
     xT = []
@@ -120,7 +116,7 @@ def ergo_moe_tkg_rows_kernel(x, ids, count, up_weight, up_scale, down_weight, dg
             idents[rows] = nl.shared_identity_matrix(rows, dtype=x.dtype)
         nisa.dma_copy(dst=x_sb[0:rows, 0:H], src=x[r0:r0 + rows, 0:H])
         xt = nl.ndarray((P, HT, rows), dtype=x.dtype, buffer=nl.sbuf)
-        _transpose_into(xt, 0, x_sb, idents[rows], HT, rows, tp)
+        _transpose_into(xt, 0, x_sb, idents[rows], HT, rows, tp0)
         xT.append(xt)
 
     ids_sb = nl.ndarray((1, E, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -140,6 +136,13 @@ def ergo_moe_tkg_rows_kernel(x, ids, count, up_weight, up_scale, down_weight, dg
     ych = [nl.ndarray((CT, Wd), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
 
     def body(i):
+        acc = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(n_acc)]
+        tp = nl.ndarray((P, 1024 // CT, CT), dtype=x.dtype, buffer=nl.psum)
+
+        def slot(t, q, per_tile):
+            k = t * per_tile + q
+            return acc[k // QB], (k % QB) * CT
+
         nisa.tensor_copy(dst=cur, src=ids_sb.select(1, i))
         nisa.dma_copy(dst=usb, src=up_scale.ap(pattern=[[0, CT], [1, Ih]], offset=s * Ih,
                                                scalar_offset=cur, indirect_dim=0))
