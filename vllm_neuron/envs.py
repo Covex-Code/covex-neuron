@@ -143,6 +143,10 @@ if TYPE_CHECKING:
     # per tracked request. Unset (None) serves the window the checkpoint ships
     # (32768 for Amazon-FMR/Ergo-dspark); set 4096 for the earlier reduced window.
     VLLM_NEURON_DSPARK_WINDOW: int | None = None
+    # DSpark drafter attention over its KV ring: 0 = torch (gathers every request's ring and runs in FP32),
+    # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
+    # filled). Same math on the same BF16 ring.
+    VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -386,6 +390,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.environ["VLLM_NEURON_DSPARK_WINDOW"])
         if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "") != ""
         else None
+    ),
+    "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
     ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
