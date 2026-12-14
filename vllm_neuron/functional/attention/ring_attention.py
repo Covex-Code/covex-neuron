@@ -124,6 +124,7 @@ if _NKI_AVAILABLE:
         N = mask.shape[1]
         G = M // N
         assert G * N == M
+        Mp = M + (M % 2)  # query rows padded to an even count (4-byte aligned PSUM slabs of BF16)
         n_total = -(-R // TILE)
         last_start = R - TILE
         row_w = NKV * D
@@ -245,15 +246,17 @@ if _NKI_AVAILABLE:
                     )
 
                     # P V: transpose P in 128-column blocks, accumulate [M, D] in PSUM
-                    pT_ps = nl.ndarray((SUB, TILE // SUB, M), dtype=bf16, buffer=nl.psum)
+                    # Each 128-row block lands in its own slab of PSUM; a PSUM access must be 4-byte aligned, so
+                    # a slab is padded to an even number of BF16 columns (M = 7 is rejected by the compiler).
+                    pT_ps = nl.ndarray((SUB, TILE // SUB, Mp), dtype=bf16, buffer=nl.psum)
                     for j in nl.static_range(TILE // SUB):
-                        nisa.nc_transpose(dst=pT_ps[:, j, :], data=p_bf[:, j * SUB : (j + 1) * SUB])
-                    pT = nl.ndarray((SUB, TILE // SUB, M), dtype=bf16, buffer=nl.sbuf)
-                    nisa.tensor_copy(dst=pT, src=pT_ps)
+                        nisa.nc_transpose(dst=pT_ps[:, j, 0:M], data=p_bf[:, j * SUB : (j + 1) * SUB])
+                    pT = nl.ndarray((SUB, TILE // SUB, Mp), dtype=bf16, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=pT[:, :, 0:M], src=pT_ps[:, :, 0:M])
                     pv_ps = nl.ndarray((M, D), dtype=f32, buffer=nl.psum)
                     for j in nl.static_range(TILE // SUB):
                         nisa.nc_matmul(
-                            dst=pv_ps, stationary=pT[:, j, :], moving=v4[:, j, :], accumulate=(j > 0)
+                            dst=pv_ps, stationary=pT[:, j, 0:M], moving=v4[:, j, :], accumulate=(j > 0)
                         )
                     # acc = acc * alpha + pv
                     nisa.scalar_tensor_tensor(
@@ -272,18 +275,21 @@ if _NKI_AVAILABLE:
         return out
 
 
+# Wrapped once at import, as the other kernel wrappers do: a module global assigned inside a traced
+# call would be a side effect of the compiled graph.
 _wrapped_kernel = None
+if _NKI_AVAILABLE:
+    try:
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        _wrapped_kernel = wrap_nki(ring_attention_kernel)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("ring attention kernel not wrapped for torch: %s", e)
 
 
 def ring_attention_call(q, k_ring, v_ring, mask, row_base, n_tiles, scale: float):
     """Launch the kernel from torch (compiled graph on the device). Returns ``[B, NKV, M, D]``."""
-    global _wrapped_kernel
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-    if _wrapped_kernel is None:
-        _wrapped_kernel = wrap_nki(ring_attention_kernel)
     # One program (grid 1) does the whole call, on one physical core. The two programs of an LNC-2 grid must
     # not write one output tensor and need equal trip counts; this kernel's trip counts follow each request's
     # history, so it stays on one program until a device run shows a batch split is safe.
     return _wrapped_kernel[1](q, k_ring, v_ring, mask, row_base, n_tiles, scale=scale)
-

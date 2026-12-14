@@ -75,6 +75,31 @@ def _birsim(q, kr, vr, rp, qpos, slots, window):
     return np.asarray(out, np.float32)
 
 
+def test_birsim_rejects_a_read_of_sbuf_nothing_wrote():
+    """The compile path can fail: a matmul that reads an SBUF tile nothing wrote is an error here (NCC_ISIM019),
+    although ``nki.simulate`` would run it on zeros. Without this the passes below would show only that BIRSim
+    ran, not that it checks."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nki.compiler._errors import NCCError
+
+    def bad(a):
+        out = nl.ndarray((128, 128), dtype=nl.float32, buffer=nl.shared_hbm)
+        ta = nl.ndarray((128, 128), dtype=nl.bfloat16, buffer=nl.sbuf)
+        tb = nl.ndarray((128, 128), dtype=nl.bfloat16, buffer=nl.sbuf)  # never written
+        nisa.dma_copy(dst=ta, src=a)
+        ps = nl.ndarray((128, 128), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=ps, stationary=ta, moving=tb)
+        so = nl.ndarray((128, 128), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=so, src=ps)
+        nisa.dma_copy(dst=out, src=so)
+        return out
+
+    a = np.ones((128, 128), BF)
+    with pytest.raises(NCCError):
+        StandaloneKernel(func=bad, target="trn2", _enable_simulation=True)(a=a)
+
+
 SHAPES = [
     # (B, N, R, window, history of each request, slots)
     (1, 7, 4104, 4096, [3000], [0]),

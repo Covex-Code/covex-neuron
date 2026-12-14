@@ -300,6 +300,57 @@ def test_drafter_ring_attention_torch_path_equals_kernel_path(monkeypatch):
     assert (other - got).abs().max() > 10 * err
 
 
+def test_drafter_dispatch_through_the_torch_wrapper_on_cpu(monkeypatch):
+    """The production call path (``can_run_kernel`` gate, ``wrap_nki`` launch at grid 1, torch tensors in and
+    out), with the NKI simulator on, and nothing replaced. Same ring as the test above."""
+    from vllm_neuron import envs
+
+    if ra._wrapped_kernel is None:
+        pytest.skip("libtorch_neuronx_lite.nki is not importable")
+    monkeypatch.setenv("NKI_SIMULATOR", "1")
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    window, slots = 1024, 2
+    m = _tiny_backbone(window, slots, nh=2, nkv=1)
+    B, N = 2, 7
+    R = m.ring_len
+    g = torch.Generator().manual_seed(5)
+    m.k_ring[0].copy_(torch.randn(m.k_ring[0].shape, generator=g).to(torch.bfloat16))
+    m.v_ring[0].copy_(torch.randn(m.v_ring[0].shape, generator=g).to(torch.bfloat16))
+    m.ring_pos.fill_(EMPTY)
+    for slot, H in {1: 200, 0: 1500}.items():
+        for p in range(max(0, H - R), H):
+            m.ring_pos[slot, p % R] = p
+    ring_slots = torch.tensor([1, 0], dtype=torch.int32)
+    positions = torch.tensor([200 + i for i in range(N)] + [1500 + i for i in range(N)], dtype=torch.int32)
+    x = torch.randn(B * N, 256, generator=g).to(torch.bfloat16)
+    cos, sin = m.rotary_emb(positions, device=x.device, dtype=x.dtype)
+    attn = m.layers[0].self_attn
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 0, raising=False)
+    ref = m._ring_attention(0, attn, x, cos, sin, ring_slots, positions).float()
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 1, raising=False)
+    assert m._use_ring_kernel()
+    got = m._ring_attention(0, attn, x, cos, sin, ring_slots, positions).float()
+    err = (got - ref).abs().max().item()
+    print(f"through wrap_nki on CPU: max abs err {err:.2e}, output scale {ref.abs().max():.2f}")
+    assert err < 0.05 * ref.abs().max().item()
+
+
+def test_kernel_flag_without_a_runnable_kernel_falls_back_to_torch(monkeypatch, caplog):
+    """VLLM_NEURON_DSPARK_RING_KERNEL=1 where the kernel cannot run (CPU without the simulator, or a ring under
+    512 rows) gives the torch path and one warning, not an error."""
+    from vllm_neuron import envs
+
+    monkeypatch.delenv("NKI_SIMULATOR", raising=False)
+    monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 1, raising=False)
+    m = _tiny_backbone(1024, 2, nh=2, nkv=1)
+    assert not m._use_ring_kernel()
+    assert not m._use_ring_kernel()
+    assert sum("cannot serve this setup" in r.message for r in caplog.records) <= 1
+    monkeypatch.setenv("NKI_SIMULATOR", "1")
+    small = _tiny_backbone(100, 2, nh=2, nkv=1)  # ring of 108 rows
+    assert not small._use_ring_kernel()
+
+
 # -- the ring's memory ---------------------------------------------------------------------------
 
 
