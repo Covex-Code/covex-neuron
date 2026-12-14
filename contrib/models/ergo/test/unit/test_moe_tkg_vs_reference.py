@@ -11,8 +11,6 @@ import os
 
 os.environ.setdefault("VLLM_NEURON_CPU_MODE", "1")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
-os.environ.setdefault("NKI_SIMULATOR", "1")
-os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 
 import pytest
 import torch
@@ -23,6 +21,14 @@ import test_expert_e5m2_kernels as K  # noqa: E402
 from ergo_neuron.moe import ErgoMoE  # noqa: E402
 
 E, H, I = 4, 2048, 1024
+
+
+@pytest.fixture(autouse=True)
+def _simulator(monkeypatch):
+    """Only while these tests run: set at import, the variable would send every other test's kernels to the
+    simulator too (the whole directory is imported at collection)."""
+    monkeypatch.setenv("NKI_SIMULATOR", "1")
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 
 
 def _moe(fmt, seed):
