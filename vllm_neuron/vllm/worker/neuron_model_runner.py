@@ -1842,10 +1842,31 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if draft_capture is not None:
                 draft_capture.register_clear_hook(drafter.model)
 
+    @staticmethod
+    def _log_attn_tkg_swap_state() -> None:
+        """One line per worker: the values that decide the nkilib QK-swap path and
+        the decode mask build, as the worker resolved them (not as the launcher set
+        them). nkilib reads NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP once, when
+        attention_tkg_utils is first imported; the module constant is what counts."""
+        try:
+            from nkilib.core.attention import attention_tkg_utils as _utils
+
+            no_swap = getattr(_utils, "_ATTN_TKG_NO_SWAP", "n/a")
+        except ImportError:
+            no_swap = "n/a"
+        logger.info(
+            "[attn_tkg] NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP env=%s "
+            "nkilib_module_no_swap=%s VLLM_NEURON_ATTN_MASK_TORCH=%s",
+            os.environ.get("NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP"),
+            no_swap,
+            envs.VLLM_NEURON_ATTN_MASK_TORCH,
+        )
+
     def load_model(self) -> None:
         """Load the NeuronModel."""
         self._weight_load_intervals = []
         logger.info("Starting NeuronModel loading process")
+        self._log_attn_tkg_swap_state()
 
         model_cls, _ = ModelRegistry.resolve_model_cls(
             self.vllm_config.model_config.architecture,
