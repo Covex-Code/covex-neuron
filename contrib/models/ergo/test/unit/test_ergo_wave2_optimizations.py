@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline verification suite for Amazon Ergo Wave 2 Optimizations (Opts 7-13).
+"""Offline verification suite for Amazon Ergo Wave 2 Optimizations (Opts 7-10, 12-13).
 
 Covers:
 - Opt 7: Zero nisa.topk in Trn2 decode_tail, hierarchical [stride-1 x stride-4]
@@ -11,8 +11,6 @@ Covers:
 - Opt 10: Hybrid DCP=8 global + DCP=1 SWA spec_decode_correction after partial
   rejection (zero OOB, exact NULL_BLOCK=0 routing), Eagle3ErgoForCausalLM + d2t
   mapping, token-tree mask & tree_rejection_sampler, and P90SpecSlotAllocator.
-- Opt 11: Bit-exact 16 x 14 = 224 (FP4_code, binade_shift) zero-LUT MXFP4 unpack
-  verification against mxfp4_to_fp8_rows.
 - Opt 12: Trn2 LNC=2 stride legality ({1, 4, 16}, never {2, 8, 32}) for
   apply_prefill_dcp.
 - Opt 13: Cross-layer prefetch SBUF budget (< 22 MiB < 24 MiB) & bit-identical
@@ -82,6 +80,7 @@ def test_scheduler_ride_along_co_schedules_decode_and_prefill():
 
     sched = _make_minimal_scheduler(q=0.10, chunk_cap_under_decode=2048)
     sched.enable_prefill_ride_along = True
+    sched.num_seqs_buckets = [1, 2, 4, 8, 16]
     sched.ride_along_token_ceiling = 64
     sched.min_ride_along_tokens = 16
     sched.num_seqs_buckets = [1, 2, 4, 8, 16]
@@ -157,6 +156,51 @@ def test_ragged_global_decode_attention_bimodal_exact_match():
     )
 
     # Dense padded reference
+    for b, n_prior in enumerate(ctx_lens):
+        bt = block_table[b].long()
+        kp = k_cache[bt, 0].float().reshape(-1, D)[:n_prior]
+        vp = v_cache[bt, 0].float().reshape(-1, D)[:n_prior]
+        k_all = torch.cat([kp, k_new[b, 0].float()], dim=0)
+        v_all = torch.cat([vp, v_new[b, 0].float()], dim=0)
+        sc = (q[b].float() @ k_all.t()) * scale
+        ref_b = torch.softmax(sc, dim=-1) @ v_all
+        torch.testing.assert_close(out_ragged[b].float(), ref_b, atol=2e-2, rtol=1e-2)
+
+
+def test_ragged_global_decode_attention_divisible_and_non_divisible_final_blocks():
+    """Verify ragged decode attention with head_dim=128 across empty (0), exact
+    multiples of block_size (8, 120), and partially filled final blocks (1, 7, 9, 12, 20)."""
+    from ergo_neuron.kernels.ragged_attn_tkg import ragged_global_decode_attention
+
+    torch.manual_seed(7)
+    ctx_lens = [0, 1, 7, 8, 9, 12, 20, 120]
+    B, Hq, S, D = len(ctx_lens), 2, 1, 128
+    block_size = 8
+    max_blocks = 16
+    num_blocks = B * max_blocks + 4
+
+    positions = torch.tensor(ctx_lens, dtype=torch.int32)
+    block_table = torch.arange(1, 1 + B * max_blocks, dtype=torch.int32).view(B, max_blocks)
+    k_cache = torch.randn(num_blocks, 1, block_size, D, dtype=torch.bfloat16)
+    v_cache = torch.randn(num_blocks, 1, block_size, D, dtype=torch.bfloat16)
+    q = torch.randn(B, Hq, S, D, dtype=torch.bfloat16)
+    k_new = torch.randn(B, 1, S, D, dtype=torch.bfloat16)
+    v_new = torch.randn(B, 1, S, D, dtype=torch.bfloat16)
+    scale = D**-0.5
+
+    out_ragged = ragged_global_decode_attention(
+        q=q,
+        k_new=k_new,
+        v_new=v_new,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_table=block_table,
+        positions=positions,
+        block_size=block_size,
+        softmax_scale=scale,
+        dcp_size=1,
+    )
+
     for b, n_prior in enumerate(ctx_lens):
         bt = block_table[b].long()
         kp = k_cache[bt, 0].float().reshape(-1, D)[:n_prior]
@@ -263,17 +307,6 @@ def test_p90_spec_slot_allocator_and_ride_along_handoff():
     assert k_map["low"] == 0  # dropped below min_alpha_threshold
     assert k_map["high"] >= k_map["mid"] >= 1
     assert sum(1 + k for k in k_map.values()) + ride_along == 12
-
-
-# ---------------------------------------------------------------------------
-# Opt 11: Bit-Exact Zero-LUT MXFP4 Unpack (All 224 Combinations)
-# ---------------------------------------------------------------------------
-
-
-def test_mxfp4_zero_lut_unpack_bit_exact_all_224():
-    from benchmarks.ergo_mxfp4_unpack_bench import verify_all_224_combinations
-
-    verify_all_224_combinations()
 
 
 # ---------------------------------------------------------------------------

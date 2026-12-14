@@ -138,7 +138,6 @@ if TYPE_CHECKING:
     VLLM_NEURON_ERGO_BF16_EMBED: bool = True
     VLLM_NEURON_ERGO_TAIL_KERNEL: bool = True
     VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN: bool = False
-    VLLM_NEURON_ERGO_MXFP4_RESIDENT: bool = False
     # Scheduler stall-budget interleave, SRPT, equal-tail chunking, and geometric bucketing
     VLLM_NEURON_PREFILL_STALL_TARGET_QUANTILE: float = 0.0
     VLLM_NEURON_PREFILL_MAX_CHUNK_TOKENS_UNDER_DECODE: int = 0
@@ -664,10 +663,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Per-sequence active-block ragged paged decode attention (K8) on global layers.
     "VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN": lambda: optional_perf_bool(
         "VLLM_NEURON_ERGO_RAGGED_DECODE_ATTN", False
-    ),
-    # Experimental MXFP4-resident experts (4.25 b/w, torch unpack fallback; K4 NKI kernel not on serving path).
-    "VLLM_NEURON_ERGO_MXFP4_RESIDENT": lambda: optional_perf_bool(
-        "VLLM_NEURON_ERGO_MXFP4_RESIDENT", False
     ),
     # ================== Scheduler & Bucketing Knobs ==================
     # Target stall quantile q for decode-interleave (e.g., 0.10 for P90 -> 9 decodes/chunk). 0.0 = off.

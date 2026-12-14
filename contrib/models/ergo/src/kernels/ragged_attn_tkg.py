@@ -59,7 +59,7 @@ def ergo_ragged_attn_tkg_kernel(
     _, block_size, _ = k_cache.shape
     s = nl.program_id(axis=0)
     n_shards = nl.num_programs(axes=0)
-    assert D == P and Hq * S <= P and block_size <= P
+    assert 1 <= D <= P and Hq * S <= P and block_size <= P
 
     out_o = nl.ndarray((B, Hq, S, D), dtype=nl.float32, buffer=nl.shared_hbm)
     out_m = nl.ndarray((B, Hq, S, 1), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -84,6 +84,18 @@ def ergo_ragged_attn_tkg_kernel(
     cur_blk = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     blk_i = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
 
+    # Per-slot offset ramp [q_rows, block_size] = [0, 1, ..., block_size - 1]
+    # and mask fill tile for tail slots beyond local_filled_slots[b].
+    slot_offsets = nl.ndarray((q_rows, block_size), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=slot_offsets, pattern=[[1, block_size]], offset=0, channel_multiplier=0)
+    neg_inf_tile = nl.ndarray((q_rows, block_size), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=neg_inf_tile, value=-1e9)
+    lf_i32_rows = nl.ndarray((q_rows, 1), dtype=nl.int32, buffer=nl.sbuf)
+    lf_f32 = nl.ndarray((q_rows, 1), dtype=nl.float32, buffer=nl.sbuf)
+    blk_base_f32 = nl.ndarray((q_rows, 1), dtype=nl.float32, buffer=nl.sbuf)
+    slot_pos = nl.ndarray((q_rows, block_size), dtype=nl.float32, buffer=nl.sbuf)
+    is_invalid = nl.ndarray((q_rows, block_size), dtype=nl.uint8, buffer=nl.sbuf)
+
     for b in range(B):
         if n_shards == 1 or (b % n_shards) == s:
             # Load Q[b] as [q_rows, D] and transpose to [D, q_rows]
@@ -102,6 +114,12 @@ def ergo_ragged_attn_tkg_kernel(
             nisa.memset(o_run, value=0.0)
 
             nisa.dma_copy(dst=nblk_sb, src=num_active_blocks[b : b + 1, 0:1])
+            nisa.dma_copy(
+                dst=lf_i32_rows,
+                src=local_filled_slots.ap(pattern=[[0, q_rows], [1, 1]], offset=b),
+            )
+            nisa.tensor_copy(dst=lf_f32, src=lf_i32_rows)
+            nisa.memset(dst=blk_base_f32, value=0.0)
             nblk_reg = nisa.register_alloc()
             nisa.register_load(nblk_reg, nblk_sb[0:1, 0:1])
             nisa.memset(blk_i, value=0)
@@ -149,6 +167,18 @@ def ergo_ragged_attn_tkg_kernel(
                 sc = nl.ndarray((q_rows, block_size), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_scalar(dst=sc, data=ps_s, op0=nl.multiply, operand0=softmax_scale)
 
+                # Mask invalid tail slots (blk_i * block_size + slot >= local_filled_slots[b])
+                # BEFORE online-softmax max/exp/reduction. Full blocks leave all slots unmasked.
+                nisa.tensor_scalar(
+                    dst=slot_pos, data=slot_offsets, op0=nl.add, operand0=blk_base_f32
+                )
+                nisa.tensor_scalar(
+                    dst=is_invalid, data=slot_pos, op0=nl.greater_equal, operand0=lf_f32
+                )
+                nisa.tensor_copy_predicated(
+                    dst=sc, src=neg_inf_tile, predicate=is_invalid
+                )
+
                 # Online softmax update: m_new = max(m_run, max(sc))
                 m_blk = nl.ndarray((q_rows, 1), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_reduce(dst=m_blk, op=nl.max, data=sc, axis=1)
@@ -189,6 +219,12 @@ def ergo_ragged_attn_tkg_kernel(
 
                 nisa.tensor_copy(dst=m_run, src=m_new)
                 nisa.tensor_scalar(dst=blk_i, data=blk_i, op0=nl.add, operand0=1)
+                nisa.tensor_scalar(
+                    dst=blk_base_f32,
+                    data=blk_base_f32,
+                    op0=nl.add,
+                    operand0=float(block_size),
+                )
 
             nl.fori_loop(0, nblk_reg, _blk_body)
 

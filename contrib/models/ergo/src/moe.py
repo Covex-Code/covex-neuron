@@ -170,50 +170,13 @@ class ErgoMoE(nn.Module):
         self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
 
         # Routed experts, this core's slice.
-        # Opt 11: When VLLM_NEURON_ERGO_MXFP4_RESIDENT=1 (default False until
-        # hardware gate < 61.5 us/expert passes), store packed MXFP4 uint8 +
-        # int8 rel_shift and unpack to fp8 in SBUF via K4 on the fly.
-        self.mxfp4_resident = envs.VLLM_NEURON_ERGO_MXFP4_RESIDENT
-        if self.mxfp4_resident:
-            self.up_weight_mxfp4 = nn.Parameter(
-                torch.empty(El, I, H // 2, dtype=torch.uint8), requires_grad=False
-            )
-            self.up_rel_shift = nn.Parameter(
-                torch.empty(El, I, H // 32, dtype=torch.int8), requires_grad=False
-            )
-            self.down_weight_mxfp4 = nn.Parameter(
-                torch.empty(El, H, I // 2, dtype=torch.uint8), requires_grad=False
-            )
-            self.down_rel_shift = nn.Parameter(
-                torch.empty(El, H, I // 32, dtype=torch.int8), requires_grad=False
-            )
-            set_weight_loader(self.up_weight_mxfp4, _ep_loader(El, torch.uint8))
-            set_weight_loader(self.down_weight_mxfp4, _ep_loader(El, torch.uint8))
-
-            def _rel_shift_loader(n_local: int) -> SafetensorsWeightLoader:
-                def transform(slices, rank):
-                    from .mxfp4 import MIN_SHIFT
-
-                    s = _ep_rows(slices[0], rank, n_local).to(torch.int16)
-                    S = s.amax(dim=-1, keepdim=True) - MAX_SHIFT
-                    sh = s - S
-                    return torch.where(sh < MIN_SHIFT, torch.full_like(sh, -128), sh).to(torch.int8)
-
-                return SafetensorsWeightLoader(transform=transform)
-
-            set_weight_loader(self.up_rel_shift, _rel_shift_loader(El))
-            set_weight_loader(self.down_rel_shift, _rel_shift_loader(El))
-            self.up_weight = None
-            self.down_weight = None
-        else:
-            self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
-            self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
-            set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
-            set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
-
+        self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
         self.up_scale = nn.Parameter(torch.empty(El, I, dtype=torch.float32))
+        self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
         self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
+        set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
+        set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
         set_weight_loader(self.up_scale, _expert_scale_loader(El))
         set_weight_loader(self.down_scale, _expert_scale_loader(El))
         set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
@@ -226,43 +189,21 @@ class ErgoMoE(nn.Module):
         set_weight_loader(self.shared_up, sharding_weight_loader(shard_dim=1, shard_size=n, num_shards=tp))
         set_weight_loader(self.shared_down, sharding_weight_loader(shard_dim=0, shard_size=n, num_shards=tp))
 
-    def _resolve_expert_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(up_weight [El, H, I] fp8, down_weight [El, I, H] fp8)``,
-        unpacking on-chip from MXFP4 when ``VLLM_NEURON_ERGO_MXFP4_RESIDENT=1``."""
-        if not self.mxfp4_resident:
-            return self.up_weight, self.down_weight
-        from .kernels.mxfp4_unpack import mxfp4_unpack_zero_lut_torch
-
-        up_f8 = mxfp4_unpack_zero_lut_torch(
-            self.up_weight_mxfp4, self.up_rel_shift
-        ).transpose(1, 2).contiguous()
-        dn_f8 = mxfp4_unpack_zero_lut_torch(
-            self.down_weight_mxfp4, self.down_rel_shift
-        ).transpose(1, 2).contiguous()
-        return up_f8, dn_f8
-
     def mappings(self, prefix: str, ckpt: str) -> dict:
         f = f"{ckpt}.feed_forward"
         p = f"{prefix}.mlp"
-        m = {
+        return {
             f"{p}.router_weight": f"{f}.gate_kernel",
             f"{p}.router_bias": f"{f}.router_bias",
+            f"{p}.up_weight": [f"{f}.up_proj", f"{f}.up_proj_scale"],
             f"{p}.up_scale": f"{f}.up_proj_scale",
+            f"{p}.down_weight": [f"{f}.down_proj", f"{f}.down_proj_scale"],
             f"{p}.down_scale": f"{f}.down_proj_scale",
             f"{p}.expert_norm": f"{f}.expert_output_norm.scale",
             f"{p}.shared_up": f"{f}.shared_up_proj",
             f"{p}.shared_down": f"{f}.shared_down_proj",
             f"{p}.shared_norm_weight": f"{f}.shared_expert_output_norm.scale",
         }
-        if self.mxfp4_resident:
-            m[f"{p}.up_weight_mxfp4"] = f"{f}.up_proj"
-            m[f"{p}.up_rel_shift"] = f"{f}.up_proj_scale"
-            m[f"{p}.down_weight_mxfp4"] = f"{f}.down_proj"
-            m[f"{p}.down_rel_shift"] = f"{f}.down_proj_scale"
-        else:
-            m[f"{p}.up_weight"] = [f"{f}.up_proj", f"{f}.up_proj_scale"]
-            m[f"{p}.down_weight"] = [f"{f}.down_proj", f"{f}.down_proj_scale"]
-        return m
 
     def shared_norm(self, x: torch.Tensor) -> torch.Tensor:
         x = x.float()
@@ -295,7 +236,6 @@ class ErgoMoE(nn.Module):
         dge = envs.VLLM_NEURON_ERGO_TKG_DGE
         nbuf = envs.VLLM_NEURON_ERGO_TKG_NBUF
         fused_epilogue = envs.VLLM_NEURON_ERGO_FUSED_EPILOGUE
-        up_w, dn_w = self._resolve_expert_weights()
 
         active = None
         if ctl_ids is None or ctl_count is None:
@@ -312,9 +252,9 @@ class ErgoMoE(nn.Module):
                 x=x,
                 ids=ctl_ids,
                 count=ctl_count,
-                up_weight=up_w,
+                up_weight=self.up_weight,
                 up_scale=self.up_scale,
-                down_weight=dn_w,
+                down_weight=self.down_weight,
                 down_scale=self.down_scale,
                 expert_norm=self.expert_norm,
                 comb=comb.contiguous(),
@@ -328,9 +268,9 @@ class ErgoMoE(nn.Module):
             x=x,
             ids=ctl_ids,
             count=ctl_count,
-            up_weight=up_w,
+            up_weight=self.up_weight,
             up_scale=self.up_scale,
-            down_weight=dn_w,
+            down_weight=self.down_weight,
             dge=dge,
             nbuf=nbuf,
         )
@@ -349,12 +289,11 @@ class ErgoMoE(nn.Module):
 
         from .kernels.moe_tkg import ergo_moe_mid_t_kernel
 
-        up_w, dn_w = self._resolve_expert_weights()
         out = wrap_nki(ergo_moe_mid_t_kernel)[2](
             x=x,
-            up_weight=up_w,
+            up_weight=self.up_weight,
             up_scale=self.up_scale,
-            down_weight=dn_w,
+            down_weight=self.down_weight,
             down_scale=self.down_scale,
             expert_norm=self.expert_norm,
             comb=comb.contiguous(),
@@ -391,14 +330,13 @@ class ErgoMoE(nn.Module):
             tp_degree=1,
         )
         cond = torch.cat([cond, cond.new_zeros(2)])
-        up_w, dn_w = self._resolve_expert_weights()
         if block_size == 128:
             out = wrap_nki(ergo_moe_cte_b128_kernel)[2](
                 hidden_states=x,
                 expert_affinities_masked=aff.float(),
-                up_weight=up_w,
+                up_weight=self.up_weight,
                 up_scale=self.up_scale,
-                down_weight=dn_w,
+                down_weight=self.down_weight,
                 down_scale=self.down_scale,
                 expert_norm=self.expert_norm,
                 token_position_to_id=tok,
@@ -415,9 +353,9 @@ class ErgoMoE(nn.Module):
         out = wrap_nki(ergo_moe_cte_kernel)[2](
             hidden_states=x,
             expert_affinities_masked=aff.to(x.dtype),
-            up_weight=up_w,
+            up_weight=self.up_weight,
             up_scale=up_s,
-            down_weight=dn_w,
+            down_weight=self.down_weight,
             down_scale=self.down_scale.view(self.num_local, 1, -1),
             expert_norm=self.expert_norm,
             token_position_to_id=tok,
@@ -467,14 +405,13 @@ class ErgoMoE(nn.Module):
 
     def _routed_reference(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Every local expert on every token, in torch. fp32 ``[T, H]``."""
-        up_w, dn_w = self._resolve_expert_weights()
         routed = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float32, device=x.device)
         for e in range(self.num_local):
             y = expert_ffn(
                 x,
-                up_w[e],
+                self.up_weight[e],
                 self.up_scale[e],
-                dn_w[e],
+                self.down_weight[e],
                 self.down_scale[e],
                 self.expert_norm[e],
                 self.eps,

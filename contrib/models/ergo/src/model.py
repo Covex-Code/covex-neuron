@@ -1556,10 +1556,9 @@ class ErgoForCausalLM(nn.Module):
         if not root:
             return None
         embed_tag = "bf16e" if envs.VLLM_NEURON_ERGO_BF16_EMBED else "fp32e"
-        mxfp4_tag = "_mxfp4" if envs.VLLM_NEURON_ERGO_MXFP4_RESIDENT else ""
         tag = (
             f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
-            f"_{embed_tag}{mxfp4_tag}_{_checkpoint_fingerprint(checkpoint_path)}"
+            f"_{embed_tag}_{_checkpoint_fingerprint(checkpoint_path)}"
         )
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 
