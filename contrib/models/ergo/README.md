@@ -102,7 +102,7 @@ huggingface-cli download Amazon-FMR/Ergo-dspark --local-dir /path/to/Ergo-dspark
 export NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400
 export VLLM_NEURON_ERGO_SHARD_CACHE=/path/to/ergo-shards
-export VLLM_NEURON_DSPARK_WINDOW=4096
+# Window: unset serves the checkpoint's shipped 32768. For the earlier reduced window: export VLLM_NEURON_DSPARK_WINDOW=4096
 
 vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo \
     --tensor-parallel-size 64 --decode-context-parallel-size 8 \
@@ -131,7 +131,11 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   a chunk to 2,042, and with DCP every chunk after the first must start on a multiple of 256 (DCP size x KV block size): the
   runner raised `DCP prefill requires cached_seq_len to be divisible by ... (8 * 32 = 256); got 2042` at the second chunk of
   a prompt over 2,042 tokens. A step that holds prompt chunks only keeps no slots free; decode steps still do.
-- **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint was trained with 32768).
+- **Drafter attention window:** unset, the drafter serves the window the checkpoint ships (`sliding_window` 32768 in
+  Amazon-FMR/Ergo-dspark), with BF16 draft KV; `VLLM_NEURON_DSPARK_WINDOW=4096` selects the earlier reduced window (for A/B;
+  the start-up log then warns that the run is below the shipped window). The start-up log has one `DSPARK_WINDOW_RECORD` JSON
+  line with the effective window, the shipped window, the draft KV dtype read off the allocated ring and the ring bytes: it is
+  the 'effective draft window, draft KV dtype' evidence of the promotion gate.
   The drafter keeps its own KV in device memory (the ring), `window + 8` positions for each of `max-num-seqs + 1` slots,
   outside vLLM's KV cache. Per core at TP 64 (one KV head of 128 per rank, 5 layers, BF16) it is
   `2 x 5 x (max-num-seqs + 1) x (window + 8) x 128 x 2` bytes plus 4 bytes per position: about 347 MB at window 4096 with
@@ -139,6 +143,8 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   are counted as drafter buffers, so vLLM sizes its KV cache without them; the server logs the ring's bytes per core.
 - **Window 32768 at low concurrency:** the ring grows with `--max-num-seqs`, not with the requests in flight. A server for
   c1 / c4 runs can use the trained window with a small `--max-num-seqs` (4 slots + 1 at 32768: about 420 MB per core).
+  At `--max-num-seqs 32` the 32768 ring is 2.58 GiB per core, 2.26 GiB more than at 4096, and it comes off the KV pool: check
+  the budget with `--dspark-window 32768` in the HBM budget tool before choosing `--gpu-memory-utilization`.
 - **Device memory:** on vLLM 0.32, Ergo without DSpark ran out of device memory at `--gpu-memory-utilization 0.86` during an
   AgentX c24 hour and held at 0.82; with the drafter, start from 0.80.
 - **Prefix caching:** a prompt prefix served from the cache has no Ergo hidden states, so the drafter sees no context there.
@@ -200,7 +206,7 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_KV_SPLIT_POOL` | `0` | `1` splits the KV pool into an FP8 global pool and a BF16 sliding pool (see Split KV pool) |
 | `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` | `4600` | S, the block ids of the sliding pool, with the split |
 | `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
-| `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
+| `VLLM_NEURON_DSPARK_WINDOW` | unset (the checkpoint's `sliding_window`, 32768) | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive when set (4096 = the earlier reduced window); only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
 | `VLLM_NEURON_SPEC_STEP_TIMING` | unset (off) | A path prefix: each worker appends one JSON line per model step to `<prefix>.<pid>.jsonl` with the step's time split in milliseconds (`gap`, `verify`, `sample`, `draft`, `ring_clear`, `host`, `total`; field meanings in `vllm_neuron/vllm/spec_decode/step_timing.py`). It waits for the device at the end of each timed part, so a step is a little slower: for diagnosis, not for timed runs |
