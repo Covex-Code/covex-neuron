@@ -173,6 +173,19 @@ def score(
     if not starts or not ends or max(ends) <= min(starts):
         raise SystemExit(f"{artifact_dir}: profiled records lack valid request_start_ns/request_end_ns window")
     dur = (max(ends) - min(starts)) / 1e9
+    events: list[tuple[int, int]] = []
+    for r in recs:
+        md = r.get("metadata") or {}
+        rs, re_ns = md.get("request_start_ns"), md.get("request_end_ns")
+        if rs is not None and re_ns is not None:
+            events.append((int(rs), 1))
+            events.append((int(re_ns), -1))
+    events.sort(key=lambda x: (x[0], x[1]))
+    in_flight = peak_in_flight = 0
+    for _, delta in events:
+        in_flight += delta
+        if in_flight > peak_in_flight:
+            peak_in_flight = in_flight
     isl, osl = _total(recs, "input_sequence_length"), _total(recs, "output_sequence_length")
     ttft = stats(_seconds(recs, "time_to_first_token"))
     e2e = stats(_seconds(recs, "request_latency"))
@@ -185,6 +198,7 @@ def score(
         "profiled": len(recs),
         **acc,
         "duration_s": round(dur, 1),
+        "peak_concurrent_requests": peak_in_flight,
         "requests_per_min": round(len(recs) / dur * 60, 3),
         "input_tok_s": round(isl / dur, 1),
         "output_tok_s": round(osl / dur, 2),

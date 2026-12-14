@@ -30,14 +30,17 @@ Key rules enforced:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_ergo_readme_charts as charts_mod  # noqa: E402
 import score as score_mod  # noqa: E402
 from prices import DEFAULT_PRICES  # noqa: E402
 
@@ -166,6 +169,98 @@ def _parse_pair_or_single(cell: str) -> tuple[float | None, float | None]:
     if len(nums_per_part) == 1 and nums_per_part[0]:
         return None, nums_per_part[0][0]
     return None, None
+
+
+def _extract_cand_token(cell: str) -> str | None:
+    """Extract the exact displayed candidate numeric literal (preserving trailing zeros)."""
+    cleaned = re.sub(r"\([^)]*\)", " ", cell).replace("*", "").replace(",", "")
+    parts = re.split(r"->|→", cleaned)
+    cand_part = parts[-1]
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", cand_part)
+    return m.group(0) if m else None
+
+
+def _matches_displayed_precision(cell: str, actual_val: float) -> tuple[bool, str]:
+    """Compare displayed candidate value with `actual_val` rounded to the displayed precision."""
+    tok = _extract_cand_token(cell)
+    if tok is None:
+        return False, "no numeric value found"
+    decimals = len(tok.split(".", 1)[1]) if "." in tok else 0
+    abs_actual = abs(actual_val)
+    if abs_actual < 1.0 and decimals < 2:
+        return False, f"displayed {tok!r} needs >= 2 decimals for values < 1.0 (measured {actual_val})"
+    if 1.0 <= abs_actual < 10.0 and decimals < 1:
+        return False, f"displayed {tok!r} needs >= 1 decimal for values < 10.0 (measured {actual_val})"
+    try:
+        disp_dec = Decimal(tok)
+        act_dec = Decimal(str(actual_val))
+    except InvalidOperation:
+        return False, f"invalid decimal {tok!r}"
+    quant = Decimal(10) ** (-decimals)
+    r_even = act_dec.quantize(quant, rounding=ROUND_HALF_EVEN)
+    r_up = act_dec.quantize(quant, rounding=ROUND_HALF_UP)
+    if disp_dec != r_even and disp_dec != r_up:
+        return (
+            False,
+            f"displayed {tok!r} != measured {actual_val} rounded to {decimals} decimal(s) ({r_even})",
+        )
+    return True, ""
+
+
+def _inspect_export_identity_and_run_config(
+    export_path: Path,
+) -> tuple[str, str, list[int], list[str]]:
+    """Return `(raw_sha256, canonical_records_sha256, run_config_concs, config_errors)`."""
+    raw_bytes = export_path.read_bytes()
+    raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    canon_hasher = hashlib.sha256()
+    record_concs: set[int] = set()
+    cfg_errs: list[str] = []
+
+    for ln in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            # Let score_mod(strict_finalized=True) report the exact line error
+            continue
+        if isinstance(obj, dict):
+            md = dict(obj.get("metadata") or {})
+            if "concurrency" in md:
+                mc = md.pop("concurrency")
+                if _is_int(mc) and mc > 0:
+                    record_concs.add(int(mc))
+                else:
+                    cfg_errs.append(f"invalid metadata.concurrency={mc!r} in {export_path.name}")
+            norm_obj = dict(obj)
+            if md:
+                norm_obj["metadata"] = md
+            else:
+                norm_obj.pop("metadata", None)
+            canon_hasher.update(json.dumps(norm_obj, sort_keys=True).encode("utf-8") + b"\n")
+
+    found_concs: list[int] = sorted(record_concs)
+    for cfg_name in ("run_config.json", "profile_export_aiperf.json"):
+        cfg_p = export_path.parent / cfg_name
+        if cfg_p.exists():
+            try:
+                cfg_obj = json.loads(cfg_p.read_text())
+            except ValueError as exc:
+                cfg_errs.append(f"{cfg_p.name}: invalid JSON ({exc})")
+                continue
+            for cand_c in (
+                cfg_obj.get("concurrency"),
+                (cfg_obj.get("input_config") or {}).get("concurrency"),
+                (cfg_obj.get("load_config") or {}).get("concurrency"),
+            ):
+                if cand_c is not None:
+                    if _is_int(cand_c) and cand_c > 0:
+                        found_concs.append(int(cand_c))
+                    else:
+                        cfg_errs.append(f"{cfg_p.name}: invalid concurrency={cand_c!r}")
+    return raw_sha, canon_hasher.hexdigest(), found_concs, cfg_errs
 
 
 def validate_gate(
@@ -376,6 +471,34 @@ def validate_gate(
         )
         return False, errors, warnings
 
+    # Enforce paired base -> PR values and the 2% no-regression rule on public promotion
+    missing_pairs: list[str] = []
+    for c_key in REQUIRED_CONCS:
+        r_cells = ergo_measured_rows[c_key]
+        for col_idx, col_name, _ in metric_specs:
+            b_v, c_v = _parse_pair_or_single(r_cells[col_idx])
+            if b_v is None or c_v is None or b_v <= 0:
+                missing_pairs.append(f"{c_key.upper()} {col_name}")
+    if missing_pairs:
+        errors.append(
+            "Public Ergo curve promotion requires paired 'base -> PR' comparisons across all "
+            f"C1-C32 performance columns; missing base -> PR pair in: {', '.join(missing_pairs[:6])}."
+        )
+        return False, errors, warnings
+    if regressions_over_2pct:
+        errors.append(
+            "Public Ergo curve promotion enforces the <= 2% no-regression rule across C1-C32 "
+            f"(regressions found: {'; '.join(regressions_over_2pct)}). Internal experiments "
+            "with tradeoffs may merge behind a flag without updating README.md or docs/assets/ergo-*."
+        )
+        return False, errors, warnings
+    if not has_qualifying_gain:
+        errors.append(
+            "Public Ergo curve promotion requires at least +3% throughput/decode speed or "
+            "-5% TTFT/E2E improvement over baseline."
+        )
+        return False, errors, warnings
+
     promo_m = re.search(
         r"^### Ergo Headline / SemiAnalysis Promotion Gate\s*$(.*?)(?=^### |^## |\Z)",
         bench_section,
@@ -475,23 +598,34 @@ def validate_gate(
                 f"{jf.name}: missing declared build provenance ('engine', 'commit_sha', or 'candidate')"
             )
 
-        chips = data.get("chips_used", 16)
-        if not _is_int(chips) or chips <= 0:
-            j_errs.append(f"{jf}: chips_used={chips!r} must be a positive integer")
-            chips = 16
+        chips = data.get("chips_used")
+        if not _is_int(chips) or chips != 16:
+            j_errs.append(
+                f"{jf.name}: chips_used={chips!r} (full-instance trn2.48xlarge Ergo curve requires chips_used == 16)"
+            )
+            last_json_errors.extend(j_errs)
+            continue
 
         raw_points = data.get("points") or {}
         points = {str(k).lower(): v for k, v in raw_points.items()}
         raw_records = data.get("sanitized_records") or {}
         records = {str(k).lower(): v for k, v in raw_records.items()}
         resolved_exports: set[Path] = set()
+        seen_raw_shas: dict[str, str] = {}
+        seen_canon_shas: dict[str, str] = {}
         rescored_by_conc: dict[str, dict] = {}
 
         for c in REQUIRED_CONCS:
+            expected_c = int(c.lstrip("c"))
             if c not in points:
                 j_errs.append(f"{jf.name}: missing point '{c}'")
                 continue
             pt = points[c]
+            pt_conc = pt.get("concurrency")
+            if not _is_int(pt_conc) or pt_conc != expected_c:
+                j_errs.append(
+                    f"{jf.name} [{c}]: point concurrency={pt_conc!r} (must equal {expected_c})"
+                )
             rec_rel = records.get(c)
             if not rec_rel:
                 j_errs.append(f"{jf.name} [{c}]: missing sanitized_records['{c}'] path")
@@ -514,10 +648,39 @@ def validate_gate(
                 continue
             resolved_exports.add(export_path)
 
+            raw_sha, canon_sha, run_concs, cfg_errs = _inspect_export_identity_and_run_config(
+                export_path
+            )
+            if cfg_errs:
+                j_errs.extend(f"{jf.name} [{c}]: {ce}" for ce in cfg_errs)
+                continue
+            if raw_sha in seen_raw_shas or canon_sha in seen_canon_shas:
+                prev_c = seen_raw_shas.get(raw_sha) or seen_canon_shas.get(canon_sha)
+                j_errs.append(
+                    f"{jf.name} [{c}]: export content duplicates '{prev_c}' "
+                    "(each concurrency must come from its own distinct AgentX run)"
+                )
+                continue
+            seen_raw_shas[raw_sha] = c
+            seen_canon_shas[canon_sha] = c
+
+            if not run_concs:
+                j_errs.append(
+                    f"{jf.name} [{c}]: missing run configuration concurrency (record "
+                    "concurrency in sibling run_config.json or record metadata.concurrency)"
+                )
+                continue
+            if set(run_concs) != {expected_c}:
+                j_errs.append(
+                    f"{jf.name} [{c}]: run configuration concurrency {sorted(set(run_concs))} "
+                    f"does not match point {expected_c}"
+                )
+                continue
+
             try:
                 actual = score_mod.score(
                     export_path.parent,
-                    int(chips),
+                    16,
                     dict(DEFAULT_PRICES),
                     c,
                     strict_finalized=True,
@@ -530,6 +693,15 @@ def validate_gate(
                 j_errs.append(
                     f"{jf.name} [{c}]: export contains unknown/missing benchmark_phase records "
                     f"{actual['unknown_phases']} (all records must be 'profiling' or 'warmup')"
+                )
+                continue
+
+            peak_req = actual.get("peak_concurrent_requests", 0)
+            max_plausible_peak = max(8, expected_c * 4)
+            if peak_req < expected_c or peak_req > max_plausible_peak:
+                j_errs.append(
+                    f"{jf.name} [{c}]: export peak_concurrent_requests={peak_req} is inconsistent "
+                    f"with concurrency {expected_c} (expected [{expected_c}, {max_plausible_peak}])"
                 )
                 continue
 
@@ -578,7 +750,7 @@ def validate_gate(
                         f"re-scored export ({a_val})"
                     )
 
-            # Verify PR markdown table row matches re-scored export values
+            # Verify PR markdown table row matches re-scored export rounded to displayed precision
             row_cells = ergo_measured_rows[c]
             table_checks = (
                 (1, "p90_interactivity_tok_s_per_user", "P90 decode tok/s/user"),
@@ -588,13 +760,12 @@ def validate_gate(
                 (5, "e2e_p90_s", "P90 E2E s"),
             )
             for col_idx, m_key, col_label in table_checks:
-                _, cand_v = _parse_pair_or_single(row_cells[col_idx])
                 a_val = float(actual[m_key])
-                row_tol = max(0.15, 0.015 * abs(a_val))
-                if cand_v is None or abs(cand_v - a_val) > row_tol:
+                ok_prec, reason = _matches_displayed_precision(row_cells[col_idx], a_val)
+                if not ok_prec:
                     j_errs.append(
                         f"PR table [{c.upper()}] {col_label} ({row_cells[col_idx]!r}) "
-                        f"does not match re-scored export ({a_val})"
+                        f"does not match re-scored export: {reason}"
                     )
 
             win_ok_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", row_cells[6].replace(",", ""))]
@@ -617,7 +788,7 @@ def validate_gate(
                     f"{actual['warmup_requests_error']})"
                 )
 
-        # If README.md's Ergo table added/edited a C1-C32 row, verify its 6 numbers match re-scored exports
+        # If README.md's Ergo table added/edited a C1-C32 row, compare rounded to displayed precision
         if touches_readme_ergo and len(rescored_by_conc) == 6:
             curr_readme = (
                 head_readme_text
@@ -645,13 +816,42 @@ def validate_gate(
                 r_cells = [c.strip() for c in r_ln.strip().strip("|").split("|")]
                 if len(r_cells) >= 7:
                     for idx_c, c_key in enumerate(REQUIRED_CONCS, start=1):
-                        _, r_val = _parse_pair_or_single(r_cells[idx_c].replace("*", ""))
                         exp_v = float(rescored_by_conc[c_key]["p90_interactivity_tok_s_per_user"])
-                        if r_val is None or abs(r_val - exp_v) > max(0.15, 0.015 * exp_v):
+                        ok_prec, reason = _matches_displayed_precision(r_cells[idx_c], exp_v)
+                        if not ok_prec:
                             j_errs.append(
                                 f"README.md new Ergo table row [{c_key.upper()}] ({r_cells[idx_c]!r}) "
-                                f"does not match re-scored export ({exp_v})"
+                                f"does not match re-scored export: {reason}"
                             )
+
+        # Verify committed / changed Ergo SVGs match deterministic output generated from validated scores
+        if len(rescored_by_conc) == 6:
+            series_label = str(data.get("series_label") or "Covex Trn2 (unofficial, C1–C32)")
+            expected_svgs = charts_mod.render_all_ergo_readme_svgs(
+                rescored_by_conc, series_label=series_label
+            )
+            changed_ergo_assets = [f for f in changed_files if f.startswith("docs/assets/ergo-")]
+            for asset_rel in changed_ergo_assets:
+                if asset_rel not in expected_svgs:
+                    j_errs.append(
+                        f"Unsupported Ergo chart asset '{asset_rel}'; generate the 4 standard "
+                        "SVGs via benchmarks/agentx/render_ergo_readme_charts.py."
+                    )
+            svgs_to_verify = set(changed_ergo_assets) & set(expected_svgs.keys())
+            for std_rel in expected_svgs:
+                if (repo_root / std_rel).exists():
+                    svgs_to_verify.add(std_rel)
+            for svg_rel in sorted(svgs_to_verify):
+                svg_p = repo_root / svg_rel
+                if not svg_p.exists():
+                    j_errs.append(f"{svg_rel}: changed SVG file does not exist on disk")
+                    continue
+                if svg_p.read_text().strip() != expected_svgs[svg_rel].strip():
+                    j_errs.append(
+                        f"{svg_rel}: committed SVG does not match chart generated from "
+                        f"validated exports (run: python3 -I benchmarks/agentx/render_ergo_readme_charts.py "
+                        f"benchmarks/results/{jf.name} --write)"
+                    )
 
         if not j_errs:
             qualifying_json = jf
