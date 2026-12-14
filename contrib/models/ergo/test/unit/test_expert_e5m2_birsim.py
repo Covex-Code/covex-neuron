@@ -222,7 +222,7 @@ def _tkg_run(T, busy, stored, orig, *, relabel_e4m3=False):
     for e in busy:
         y = out[:, e].sum(0) * stored["down_s"][e]
         got = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + EPS) * norm_w[e]
-        assert not torch.isnan(got).any(), e
+        assert not torch.isnan(got).any(), f"NaN in the decoded output of expert {e}"
         ref = _reference_rows(x, orig, e, norm_w)
         worst = max(worst, _rel(got, ref))
         rms = min(rms, float(ref.abs().mean()))
@@ -258,7 +258,9 @@ def test_tkg_check_fails_for_e5m2_bytes_read_as_e4m3(experts):
     """The comparison can fail on the compiled path: the same bytes labelled e4m3 are far off the reference."""
     try:
         worst, _ = _tkg_run(4, [2, 0], *experts, relabel_e4m3=True)
-    except AssertionError:  # NaN from the mislabelled bytes also fails the check
+    except AssertionError as exc:
+        # Only the NaN check inside _tkg_run counts: any other assertion (shape, a broken harness) must fail here.
+        assert "NaN in the decoded output" in str(exc), f"unrelated assertion failure: {exc!r}"
         return
     assert worst > 0.5, worst
 
@@ -349,7 +351,7 @@ def _cte_run(T, counts, stored, orig, *, routed_rows=None, relabel_e4m3=False):
         if len(rows):
             y = _reference_rows(x[rows], orig, e, norm_w)
             ref[rows] += y * comb[rows, e:e + 1].to(torch.bfloat16).float()
-    assert not torch.isnan(got).any()
+    assert not torch.isnan(got).any(), "NaN in the prefill kernel output"
     err = _rel(got, ref)
     print(f"BIRSIM cte e5m2 T={T} H={H} I={I} tokens per expert {counts} blocks {n_real} max rel err vs MXFP4 float32 "
           f"reference {err:.5f} ({dt:.0f} s, nc_matmul calls {len(log.calls)}, dtype pairs {log.pairs()})")
@@ -392,7 +394,9 @@ def test_cte_check_fails_for_e5m2_bytes_read_as_e4m3(experts):
     T = min(CTE_T, 512)
     try:
         err, _, _, _ = _cte_run(T, [60, 30, 0, 10], *experts, relabel_e4m3=True)
-    except AssertionError:
+    except AssertionError as exc:
+        # Only the NaN check inside _cte_run counts: any other assertion (shape, a broken harness) must fail here.
+        assert "NaN in the prefill kernel output" in str(exc), f"unrelated assertion failure: {exc!r}"
         return
     assert err > 0.5, err
 
