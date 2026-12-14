@@ -29,14 +29,14 @@ ARCHITECTURE = "ErgoForCausalLM"
 
 TINY = {
     "vocab_size": 512,
-    "hidden_size": 512,
+    "hidden_size": 2048,  # the MoE decode kernel needs H / 512 divisible by 4 (moe_tkg.py, HQ % QB): 512 fails it
     "num_hidden_layers": 4,
     "num_attention_heads": 4,
     "num_key_value_heads": 1,
     "head_dim": 128,
     "first_dense_intermediate_size": 1024,
     "num_dense_blocks": 1,
-    "moe_intermediate_size": 256,
+    "moe_intermediate_size": 1024,  # at TP 2 each shard holds 512: the kernel needs NQ = I / n_shards / 512 >= 1
     "shared_intermediate_size": 512,
     "num_experts": 8,
     "num_experts_per_tok": 2,

@@ -91,7 +91,11 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
     NQ = Ih // CT_N
     HQ = H // CT_N
     QB = P // CT
-    assert T <= CT and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0
+    assert T <= CT and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0, (
+        f"moe_tkg shape limits: (1) T={T} <= CT={CT}; (2) NQ={NQ} (= I/n_shards/{CT_N}, I={I}, n_shards={n_shards}) "
+        f"<= QB={QB}; (3) HQ={HQ} (= H/{CT_N}, H={H}) divisible by QB={QB} (the tiny test model's hidden size 512 "
+        f"fails this term; Ergo's 8192 and the 2048 tiny model hold); (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
+    )
 
     f8 = expert_fp8_dtype(up_weight)  # e5m2 (default format) or legacy e4m3, as the tensor holds
     assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"

@@ -21,9 +21,23 @@ then the short prompt again after the long ones (state check), then a concurrent
 FP8 logits are compared with the BF16 logits of the same prompt. Every attention path that ran
 (NKI kernel in the simulator, or the torch fallback) is logged to ``<out>/paths_<arm>.jsonl``.
 
+How the arm toggles reach the engine workers. The workers are separate processes (``mp`` backend;
+vLLM forces ``spawn`` under WSL, ``fork`` elsewhere). A module global or a monkeypatch set in the pytest
+process reaches a forked worker but not a spawned one, so nothing here depends on that:
+
+  * every toggle is an environment variable (``VLLM_NEURON_FP8_KV_CARRIER``, ``VLLM_NEURON_ERGO_FP8_PREFILL_BF16``,
+    ``VLLM_NEURON_ERGO_MOE_REFERENCE``), read by the worker at its own import of ``ergo_neuron``;
+  * the path probes are installed in every worker by a ``sitecustomize`` written to ``<out>/hook`` and put
+    first on ``PYTHONPATH``: it installs a post-import hook on ``ergo_neuron.model`` that loads this file
+    and calls ``_install_path_probe`` (idempotent);
+  * after each arm ``_assert_arm_effective`` reads ``paths_<arm>.jsonl`` and fails unless every worker
+    reported the toggles of the arm and its global prefill read the cache the arm asks for (BF16 copy for
+    ``p1``, packed FP8 for ``p0``, BF16 cache for ``bf16``). An arm that never reached the workers
+    cannot pass: empty paths fail too.
+
 Run (CPU box, never touches the Neuron devices):
-    scripts/cpu-tests.sh e2e        (or: ERGO_E2E_OUT=/some/dir pytest -m slow contrib/models/ergo/test/unit/test_tiny_e2e_fp8.py -s)
-Select: -k "chunk128 and sep" (see ARMS and CHUNKS). The chunk512 cases are marked xfail (see CHUNK_PARAMS).
+    ERGO_E2E_OUT=/some/dir pytest contrib/models/ergo/test/unit/test_tiny_e2e_fp8.py -s
+Select: -k "chunk512 and sep"  (see ARMS and CHUNKS).
 """
 
 import collections
@@ -73,21 +87,9 @@ ARMS = {
 # Prefill chunk (num_batched_tokens bucket). 128: the global-layer prefill runs the torch fallback
 # of segmented_attention_cp (the NKI CP kernel needs the Q chunk to be a multiple of a supported
 # segment size). 512: the NKI kernel in the simulator, as on device (2048 there).
-CHUNKS = {"chunk128": 128, "chunk512": 512}
-
-# Known state (2026-12-13): with chunk 512 the simulator gives NaN logits even for the BF16 arm, so the 512 cases say
-# nothing about FP8. They stay in the file and still run (not strict: a fix shows up as XPASS, and `-rx` lists it).
-CHUNK_PARAMS = [
-    pytest.param(
-        name,
-        marks=pytest.mark.xfail(
-            name == "chunk512",
-            reason="chunk 512: NaN logits in the NKI simulator even for BF16 (being investigated)",
-            strict=False,
-        ),
-    )
-    for name in CHUNKS
-]
+CHUNKS = {"chunk128": 128, "chunk256": 256, "chunk512": 512}
+# chunk256 puts the prefill MoE above 128 tokens, so the CTE kernel runs (moe.py: T >= 129 takes it) without the
+# chunk 512 case; chunk128 stays in the TKG band (T <= 128). See notes/2026-12-14-moe-assert-and-mem.md.
 
 
 def _prompt(n: int, seed: int) -> list[int]:
@@ -139,6 +141,10 @@ def _install_path_probe(path: str) -> list:
     import vllm_neuron.functional.attention.attention_segmented_cte as seg
     import ergo_neuron.moe as moe
 
+    import vllm_neuron.functional as _nf
+
+    if getattr(_nf, "_e2e_probe_path", None) is not None:
+        return []  # already installed in this process (parent before a fork, or the worker hook)
     undo = []
 
     def log(rec):
@@ -187,6 +193,12 @@ def _install_path_probe(path: str) -> list:
             t = t[0]
         return int(torch.isnan(t.float()).sum()) if torch.is_tensor(t) else -1
 
+    def nan_blocks(t):
+        """Ids (first 8) of the cache blocks that hold a NaN: a block of another layer read as FP8 shows here."""
+        if not torch.is_tensor(t):
+            return []
+        return torch.isnan(t.float()).flatten(1).any(1).nonzero().flatten().tolist()[:8]
+
     import vllm_neuron.functional as NF
 
     orig_cp = NF.segmented_attention_cp
@@ -196,13 +208,22 @@ def _install_path_probe(path: str) -> list:
         out = orig_cp(q, k_cache, v_cache, block_tables, prior_tokens=prior_tokens, **kw)
         log({"fn": "segmented_attention_cp", "role": "cpdiag", "nki": True, "q": list(q.shape),
              "k": [str(k_cache.dtype)] + list(k_cache.shape), "prior": None if prior_tokens is None else prior_tokens.flatten()[:2].tolist(),
-             "bt": list(block_tables.shape), "bt_nonzero": int((block_tables > 0).sum()),
+             "fp8_packed": bool(kw.get("fp8_packed")),
+             "nan_k_blocks": nan_blocks(k_cache), "nan_v_blocks": nan_blocks(v_cache),
+             "bt_blocks": sorted(set(block_tables.flatten().tolist()))[:16], "bt": list(block_tables.shape), "bt_nonzero": int((block_tables > 0).sum()),
              "nan_q": nan_count(q), "nan_k": nan_count(k_cache), "nan_v": nan_count(v_cache), "nan_out": nan_count(out),
              "rank": int(kw["cp_rank"].flatten()[0])})
         return out
 
     NF.segmented_attention_cp = cp_wrapped
     undo.append((NF, "segmented_attention_cp", orig_cp))
+    NF._e2e_probe_path = path
+    undo.append((NF, "_e2e_probe_path", None))
+    # What this process sees of the arm toggles (read from its own env / module globals).
+    log({"fn": "toggle", "role": "toggle", "nki": False,
+         "fp8_prefill_bf16": bool(em._FP8_PREFILL_BF16), "moe_reference": bool(moe._REFERENCE),
+         "carrier": os.environ.get("VLLM_NEURON_FP8_KV_CARRIER"),
+         "env_prefill": os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_BF16")})
 
     for cls, meth, role in ((em.ErgoAttention, "forward_prefill", "attn_prefill"),
                             (em.ErgoAttention, "forward_decode", "attn_decode"),
@@ -227,12 +248,94 @@ def _summarize_paths(path: str) -> dict:
     if os.path.exists(path):
         for line in open(path):
             r = json.loads(line)
+            if r["role"] == "toggle":
+                continue
             if r["role"] in ("nan", "cpdiag"):
                 if r["role"] == "nan" and r["nan_out"] > 0 and r["nan_in"] == 0:
                     c[("FIRST-NAN", f"layer{r['layer']}", r["fn"])] += 1
                 continue
             c[(r["role"], "NKI" if r["nki"] else "torch", r["fn"])] += 1
     return {f"{role}/{kind}/{fn}": n for (role, kind, fn), n in sorted(c.items())}
+
+
+# --- reaching the workers ----------------------------------------------------------------------
+
+_HOOK_SRC = """\
+import os, sys
+if os.environ.get("ERGO_E2E_PROBE_PATH") and os.environ.get("ERGO_E2E_TESTFILE"):
+    import importlib.abc
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name != "ergo_neuron.model":
+                return None
+            for f in sys.meta_path:
+                if f is self or not hasattr(f, "find_spec"):
+                    continue
+                spec = f.find_spec(name, path, target)
+                if spec is not None and spec.loader is not None:
+                    break
+            else:
+                return None
+            loader, orig = spec.loader, spec.loader.exec_module
+
+            def exec_module(module, _orig=orig):
+                _orig(module)
+                import importlib.util as u
+                tf = os.environ["ERGO_E2E_TESTFILE"]
+                sys.path.insert(0, os.path.dirname(tf))
+                s = u.spec_from_file_location("ergo_e2e_worker_probe", tf)
+                m = u.module_from_spec(s)
+                s.loader.exec_module(m)
+                m._install_path_probe(os.environ["ERGO_E2E_PROBE_PATH"])
+
+            loader.exec_module = exec_module
+            return spec
+
+    sys.meta_path.insert(0, _Finder())
+"""
+
+
+def _write_worker_hook() -> str:
+    d = os.path.join(OUT, "hook")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "sitecustomize.py"), "w") as f:
+        f.write(_HOOK_SRC)
+    return d
+
+
+def _read_paths(path: str) -> list:
+    return [json.loads(line) for line in open(path)] if os.path.exists(path) else []
+
+
+def _assert_arm_effective(arm: str, cfg: dict, path_log: str) -> None:
+    """The recorded paths of a finished arm prove its toggles took effect in the engine workers."""
+    recs = _read_paths(path_log)
+    me = os.getpid()
+    work = [r for r in recs if r["role"] != "toggle" and r["pid"] != me]
+    pids = {r["pid"] for r in work}
+    assert len(pids) >= TP, (f"{arm}: only {len(pids)} worker process(es) logged paths (need {TP}); "
+                             f"the probes did not reach the workers: {path_log}")
+    toggles = [r for r in recs if r["role"] == "toggle"]
+    # An empty list would let every check below pass without looking at anything (found in the 12-14 review).
+    assert toggles, f"{arm}: no process logged the arm's toggles, so nothing was checked: {path_log}"
+    if os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == "spawn":
+        # spawned workers install the probe themselves: each one must have reported its toggles
+        assert pids <= {r["pid"] for r in toggles}, f"{arm}: workers {pids} without a toggle record"
+    for t in toggles:
+        if cfg["prefill_bf16"] is not None:
+            assert t["fp8_prefill_bf16"] is bool(cfg["prefill_bf16"]), f"{arm}: prefill toggle not in effect: {t}"
+            assert t["carrier"] == cfg["carrier"], f"{arm}: carrier toggle not in effect: {t}"
+    cp = [r for r in work if r["role"] == "cpdiag"]
+    assert {r["pid"] for r in cp} == pids, f"{arm}: not every worker ran the global-layer prefill"
+    for r in cp:
+        kdt = r["k"][0]
+        if cfg["kv"] == "auto":
+            assert not r["fp8_packed"] and kdt == "torch.bfloat16", f"{arm}: BF16 arm read {kdt}, packed={r['fp8_packed']}"
+        elif cfg["prefill_bf16"]:  # p1: the prefill reads the BF16 copy of the FP8 cache
+            assert not r["fp8_packed"] and kdt == "torch.bfloat16", f"{arm}: p1 prefill read {kdt}, packed={r['fp8_packed']}"
+        else:  # p0: packed FP8 read, never the BF16 copy
+            assert r["fp8_packed"] and kdt != "torch.bfloat16", f"{arm}: p0 prefill read {kdt}, packed={r['fp8_packed']}"
 
 
 # --- engine run --------------------------------------------------------------------------------
@@ -265,6 +368,7 @@ def _generate(llm, prompts):
 def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
     from vllm import LLM
 
+    import ergo_neuron
     import ergo_neuron.model as ergo_model
 
     cfg, chunk = ARMS[arm], CHUNKS[chunk_name]
@@ -286,14 +390,17 @@ def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
         kwargs = dict(kv_cache_dtype=cfg["kv"], kv_cache_dtype_skip_layers=["sliding_window"])
         env["VLLM_NEURON_FP8_KV_CARRIER"] = cfg["carrier"]
         env["VLLM_NEURON_ERGO_FP8_PREFILL_BF16"] = "1" if cfg["prefill_bf16"] else "0"
-    # The tiny model's shapes are outside the MoE decode kernel's limits (its assert fails in the simulator), so the
-    # MoE layers run the torch reference by default. ERGO_E2E_MOE_REFERENCE=0 puts the kernel path back.
-    if os.environ.get("ERGO_E2E_MOE_REFERENCE", "1") == "1":
+    if os.environ.get("ERGO_E2E_MOE_REFERENCE") == "1":
         env["VLLM_NEURON_ERGO_MOE_REFERENCE"] = "1"
     seq, conc = _prompts(chunk)
     t0 = time.time()
+    env["ERGO_E2E_PROBE_PATH"] = path_log
+    env["ERGO_E2E_TESTFILE"] = os.path.abspath(__file__)
+    env["PYTHONPATH"] = _write_worker_hook() + os.pathsep + os.environ.get("PYTHONPATH", "")
     with _env(env):
-        old_flag = ergo_model._FP8_PREFILL_BF16  # read once at import; the workers fork from this process
+        # The env vars above reach spawned workers (they import ergo_neuron afresh). Setting the module
+        # globals too serves forked workers, which inherit this process's modules.
+        old_flag = ergo_model._FP8_PREFILL_BF16
         if cfg["prefill_bf16"] is not None:
             ergo_model._FP8_PREFILL_BF16 = bool(cfg["prefill_bf16"])
         undo = _install_path_probe(path_log)
@@ -338,6 +445,7 @@ def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
             ergo_moe._REFERENCE = old_ref
             for mod, name, orig in undo:
                 setattr(mod, name, orig)
+    _assert_arm_effective(arm, cfg, path_log)
     res["_paths"] = _summarize_paths(path_log)
     res["_lens"] = {n: len(p) for n, p in seq + conc}
     print(f"[{tag}] paths: {json.dumps(res['_paths'], indent=1)}", flush=True)
@@ -382,7 +490,7 @@ def _cmp(a: dict, b: dict) -> dict:
     }
 
 
-@pytest.mark.parametrize("chunk_name", CHUNK_PARAMS)
+@pytest.mark.parametrize("chunk_name", list(CHUNKS))
 def test_bf16_reference_is_self_consistent(tiny_checkpoint, chunk_name):
     """BF16 KV: the short prompt gives the same tokens and logits before and after the long ones,
     and a repeated prompt in the concurrent batch (prefix-cache hit) gives the same answer."""
@@ -397,7 +505,7 @@ def test_bf16_reference_is_self_consistent(tiny_checkpoint, chunk_name):
 
 
 @pytest.mark.parametrize("arm", [a for a in ARMS if a != "bf16"])
-@pytest.mark.parametrize("chunk_name", CHUNK_PARAMS)
+@pytest.mark.parametrize("chunk_name", list(CHUNKS))
 def test_fp8_matches_bf16(tiny_checkpoint, arm, chunk_name):
     """FP8 global KV: logits stay near the BF16 logits for short and long prompts."""
     ref = _arm(tiny_checkpoint, "bf16", chunk_name)
