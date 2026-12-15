@@ -79,6 +79,15 @@ if TYPE_CHECKING:
     # copy of the whole prompt and output. Default 0: the full copy. See
     # NeuronScheduler._make_cached_request_data.
     VLLM_NEURON_TAIL_TOKEN_IDS: bool = False
+    # Extra prefill row buckets below max_num_batched_tokens, e.g. "512,1024": a short last
+    # chunk then runs in the smallest bucket that holds it, not padded to the full chunk. The
+    # scheduler, the runner and the warm-up all read it through resolve_num_batched_tokens_buckets.
+    # Unset: the configured buckets only. See vllm_neuron/utils/bucket_utils.py.
+    VLLM_NEURON_PREFILL_TAIL_BUCKETS: Optional[str] = None
+    # Give the draft model the target's embedding and LM head before the draft weights load, so
+    # the load allocates no placeholder copies of them. Default 0: the placeholders, aliased later.
+    # See vllm_neuron/vllm/spec_decode/dflash.py.
+    VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD: bool = False
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -468,6 +477,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Output tail, not the whole token list, in the cached-request data; 0 is stock.
     "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: os.getenv(
         "VLLM_NEURON_TAIL_TOKEN_IDS", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Extra prefill row buckets, comma separated; unset or empty adds none.
+    "VLLM_NEURON_PREFILL_TAIL_BUCKETS": lambda: (
+        os.getenv("VLLM_NEURON_PREFILL_TAIL_BUCKETS", "").strip() or None
+    ),
+    # The draft takes the target's embedding and LM head before its own weights load; 0 is stock.
+    "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: os.getenv(
+        "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0"
     ).strip()
     not in ("0", "false", "False", ""),
     # tp_barrier timeout in seconds (raise for long serial warmups)

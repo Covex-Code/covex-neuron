@@ -1044,3 +1044,95 @@ def test_proposer_logs_the_window_record_and_warns_below_the_shipped_window():
     src = inspect.getsource(mod.DSparkProposer.compile_and_load_draft_model)
     assert 'logger.info("DSPARK_WINDOW_RECORD %s"' in src
     assert 'record["meets_shipped_window"]' in src and "logger.warning" in src
+
+
+# -- draft embedding and LM head alias before the load (VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD) ----------------
+
+
+def _load_on_meta(tmp_path, alias_first):
+    """The runner's order: build on meta, load the checkpoint, assign it. ``alias_first`` moves the alias
+    in front of the load; the later alias (the runner always calls it) follows in both cases."""
+    ckpt, target = _checkpoint(5), _target(5)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    save_file(ckpt, str(tmp_path / "model.safetensors"))
+    with torch.device("meta"):
+        m = DSparkQwen3ForCausalLM.from_configs(_hf_config(8, 4), start_layer_idx=0)
+    if alias_first:
+        m.alias_target_head(target)
+    result = SafetensorsCheckpoint(str(tmp_path)).load_sharded(
+        0, 1, m, m.checkpoint_mappings(), torch.device("cpu"), strict=False
+    )
+    m.assign_checkpoint(result, torch.device("cpu"))
+    m.alias_target_head(target)
+    return m, target
+
+
+@pytest.mark.parametrize("alias_first, placeholders", [(False, 2), (True, 0)])
+def test_alias_before_load_allocates_no_vocabulary_placeholder(
+    tmp_path, monkeypatch, alias_first, placeholders
+):
+    """Stock order: the load allocates a table for the embedding and one for the LM head, which the alias
+    then drops (they exist while the KV cache is sized). Alias first: neither is allocated."""
+    made = []
+    real = torch.empty_like
+
+    def spy(t, *a, **kw):
+        if tuple(t.shape) == (V, H):
+            made.append(tuple(t.shape))
+        return real(t, *a, **kw)
+
+    monkeypatch.setattr(torch, "empty_like", spy)
+    m, target = _load_on_meta(tmp_path, alias_first)
+    assert len(made) == placeholders
+    # Either way the drafter ends on the target's own tensors.
+    assert m.model.embed_tokens.weight is target.model.embed_tokens.weight
+    assert m.lm_head.weight is target.lm_head.weight
+
+
+def test_proposer_aliases_before_the_load_only_with_the_switch(monkeypatch):
+    from vllm_neuron.vllm.spec_decode import dflash as dflash_mod
+
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    class FakeModel(torch.nn.Module):
+        def alias_target_head(self, target):
+            calls.append(("alias", target))
+
+        def load_weights(self, *a, **kw):
+            calls.append(("load",))
+            raise _Stop
+
+    class FakeCls:
+        @staticmethod
+        def from_configs(**kw):
+            return FakeModel()
+
+    monkeypatch.setattr(dflash_mod, "get_models", lambda: [("Fake", FakeCls)])
+    proposer = object.__new__(dflash_mod.DFlashProposer)
+    proposer.draft_model_config = types.SimpleNamespace(
+        architecture="Fake", hf_config=types.SimpleNamespace(hidden_size=8)
+    )
+    proposer.on_device_sampling = False
+    proposer.num_speculative_tokens = 3
+    proposer.speculative_config = types.SimpleNamespace(model="draft")
+    proposer.device = torch.device("cpu")
+    proposer.vllm_config = types.SimpleNamespace(
+        load_config=types.SimpleNamespace(download_dir=None)
+    )
+    target = object()
+
+    def run(**kw):
+        calls.clear()
+        with pytest.raises(_Stop):
+            proposer.compile_and_load_draft_model(0, 8, None, **kw)
+        return [c[0] for c in calls]
+
+    monkeypatch.delenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", raising=False)
+    assert run(target_model=target) == ["load"]
+    monkeypatch.setenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "1")
+    assert run(target_model=target) == ["alias", "load"]
+    assert calls[0][1] is target
+    assert run() == ["load"]  # no target handed over: nothing to alias
