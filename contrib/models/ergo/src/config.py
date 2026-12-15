@@ -22,6 +22,29 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
 ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
 EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
+HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
+ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
+
+
+def _flag(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{name}={raw!r} must be 1 or 0")
+
+
+def head_rows() -> bool:
+    """``VLLM_NEURON_ERGO_HEAD_ROWS=1``: a prefill chunk gathers only its sampled rows before the
+    LM head, not the whole chunk. Off by default. Read when the graph is traced."""
+    return _flag(HEAD_ROWS_ENV)
+
+
+def route_local() -> bool:
+    """``VLLM_NEURON_ERGO_ROUTE_LOCAL=1``: prefill MoE layers route each core's own token rows and
+    gather the routing, not route every row on every core. Off by default. Read when the graph is traced."""
+    return _flag(ROUTE_LOCAL_ENV)
 
 
 def embed_dtype() -> torch.dtype:
