@@ -374,6 +374,15 @@ def test_switch_off_still_calls_the_segmented_kernel_and_on_does_not(monkeypatch
     assert len(calls) == 1, "the flat path must not call the segmented kernel"
 
 
+def test_more_than_one_kv_head_per_core_keeps_the_segmented_path():
+    one = types.SimpleNamespace(rank_in_group_tensor=torch.zeros(1, dtype=torch.int32))
+    a = _attn(1, one, False)
+    md = _chunk_md(0, 1, 0, 64)
+    assert a._flat_prefill_fits(md, 64)
+    a.num_kv_heads_per_rank = 2
+    assert not a._flat_prefill_fits(md, 64)
+
+
 # -- the switch --------------------------------------------------------------------------------------
 
 

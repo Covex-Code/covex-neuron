@@ -1069,7 +1069,12 @@ class ErgoAttention(nn.Module):
         return out
 
     def _flat_prefill_fits(self, md, tokens) -> bool:
-        """Whether the flat key buffer of this chunk fits the library kernel (shapes are static)."""
+        """Whether the flat key buffer of this chunk fits the library kernel (shapes are static).
+
+        The gathered query heads map to the KV heads by blocks, which holds for one KV head per core (the served
+        layout); any other layout keeps the segmented kernel."""
+        if self.num_kv_heads_per_rank != 1:
+            return False
         tables = md["block_table_tensor"]
         n = md["prefill_query_lens"].shape[0] if md.get("prefill_query_lens") is not None else 1
         return _prefill_flat.eligible(n, tables.shape[1], md["block_size"], self.num_heads_per_rank * self.dcp_size)
