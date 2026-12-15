@@ -386,13 +386,14 @@ def test_an_eviction_invalidates_the_lookup_and_the_order_follows(model_dir):
     s = memo_scene(model_dir)
     s._order_waiting()
     assert ids(s)[:2] == ["A2", "A3"]
-    # 63 usable blocks: A uses 20. Z takes 50 and evicts most of A's cached blocks.
-    z = make_request("Z", tokens(6, 800), 1)
-    assert s.kv_cache_manager.allocate_slots(z, 800) is not None
-    s.kv_cache_manager.free(z)
+    # Evict the last cached block of A's prefix, and nothing is stored.
+    a2 = s.requests["A2"]
+    path = s.kv_cache_manager.coordinator.find_longest_cache_hit(
+        a2.block_hashes, a2.num_tokens - 1
+    )[0][0]
+    s.kv_cache_manager.block_pool.evict_blocks({path[-1].block_id})
     assert lookups_of_next_order(s) == 3
-    # The 7 tail blocks of A's prefix went: 13 blocks = 208 tokens still hit.
-    assert s._hit_memo["A2"][0] == cached_hit_tokens(s, s.requests["A2"]) == 208
+    assert s._hit_memo["A2"][0] == cached_hit_tokens(s, a2) == 304
 
 
 def test_a_reset_invalidates_the_lookup(model_dir):
