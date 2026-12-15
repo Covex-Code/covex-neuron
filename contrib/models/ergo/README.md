@@ -498,6 +498,17 @@ with `ERGO_E2E_SPLIT_OFFLOAD=1`): a store and a load of both pools are byte exac
 mix, reset and eviction act on the right pool, a failed load is computed again, and a prompt served from the host tier
 gives the tokens of the cold run. Not shown: a run on the device.
 
+Packed prefill in the real engine (`test/unit/test_tiny_e2e_prefill_pack.py`, run with `ERGO_E2E_PREFILL_PACK=1` and
+`-m slow`): the tiny checkpoint, split FP8 pool, sync offload with batched copies, tail buckets, head rows, local routing,
+flat and exact decode, `hit_first` and the two host-time switches, all on. Prompts of different lengths go in several at
+once (one shorter than the tail bucket, one longer than a chunk, one sharing a prefix in HBM, some served from the host
+after eviction) and the tokens are compared with the same prompts sent one at a time without packing. It also checks that
+a chunk held pieces of more than one request, that the tail bucket and the full chunk were both used, and that every
+model-call shape served was already seen in the warm-up. `ERGO_E2E_PREFILL_PACK_ASYNC=0` or `1` picks one scheduling
+arm (default both; the async arm compares tokens only). The experts of this checkpoint are copies of one, so a router
+tie that flips under rounding does not change the output; the rest of the compare allows a token flip only where the
+top two logits of the unpacked run are within the measured logit noise. Not shown: a run on the device.
+
 What CPU tests show (`test/unit/vllm/test_split_kv_pool.py`): the config layout and bytes, admission numbers on the real
 KV cache manager, exhaustion and preemption, prefix hits, the runner binding (16 FP8 plus 16 BF16 buffers, one dtype per
 storage, disjoint ranges), and that a compiled graph with 16 FP8 plus 16 BF16 mutable inputs is accepted. What they do
