@@ -66,6 +66,19 @@ if TYPE_CHECKING:
     # vllm_neuron/vllm/core/step_trace.py. The control file's step_trace key switches
     # it on and off while the server runs; this is its start-up value.
     VLLM_NEURON_STEP_TRACE: Optional[str] = None
+    # Path prefix of the worker-side per-step host trace: one jsonl line per step in
+    # <prefix>.<pid>.jsonl (gap before the step, update, input preparation, launch,
+    # sampling). Reads clocks only, never waits for the device. Unset: off, nothing is
+    # wrapped. See vllm_neuron/vllm/worker/host_step_trace.py.
+    VLLM_NEURON_HOST_TRACE: Optional[str] = None
+    # Re-add an evicted request to the runner's persistent batch from numpy arrays kept
+    # from its first add, not from its Python lists. 0 builds the stock InputBatch. See
+    # vllm_neuron/vllm/worker/neuron_input_batch.py.
+    VLLM_NEURON_INPUT_BATCH_CACHE: bool = True
+    # The scheduler hands the runner the output tail of a request it does not hold, not a
+    # copy of the whole prompt and output. 0 gives the full copy. See
+    # NeuronScheduler._make_cached_request_data.
+    VLLM_NEURON_TAIL_TOKEN_IDS: bool = True
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -445,6 +458,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_EVICTION_LOG": lambda: os.getenv("VLLM_NEURON_EVICTION_LOG"),
     # Per-step jsonl trace of the engine loop; unset (or empty) is off.
     "VLLM_NEURON_STEP_TRACE": lambda: os.getenv("VLLM_NEURON_STEP_TRACE") or None,
+    # Worker-side per-step host trace (path prefix); unset (or empty) is off.
+    "VLLM_NEURON_HOST_TRACE": lambda: os.getenv("VLLM_NEURON_HOST_TRACE") or None,
+    # Cached arrays for re-adding an evicted request to the persistent batch; 0 is stock.
+    "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: os.getenv(
+        "VLLM_NEURON_INPUT_BATCH_CACHE", "1"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Output tail, not the whole token list, in the cached-request data; 0 is stock.
+    "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: os.getenv(
+        "VLLM_NEURON_TAIL_TOKEN_IDS", "1"
+    ).strip()
+    not in ("0", "false", "False", ""),
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600

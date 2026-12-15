@@ -7,6 +7,7 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import itertools
 import logging
 import math
 import os
@@ -594,6 +595,9 @@ class NeuronScheduler(Scheduler):
         # eviction_log and step_trace keys, which switch each log on or off while
         # the server runs. _diag_requested: the path last asked for (the variable at
         # first), so that a re-read of the control file acts only on a change.
+        # Hand the runner only the output tail of a request it does not hold
+        # (VLLM_NEURON_TAIL_TOKEN_IDS); see _make_cached_request_data.
+        self._tail_token_ids = envs.VLLM_NEURON_TAIL_TOKEN_IDS
         self._startup_diag = {
             "eviction_log": envs.VLLM_NEURON_EVICTION_LOG or "",
             "step_trace": envs.VLLM_NEURON_STEP_TRACE or "",
@@ -3507,6 +3511,54 @@ class NeuronScheduler(Scheduler):
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""
         return Scheduler.schedule(self, throttle_prefills)
+
+    def _make_cached_request_data(
+        self,
+        running_reqs,
+        resumed_reqs,
+        num_scheduled_tokens,
+        spec_decode_tokens,
+        req_to_new_blocks,
+    ):
+        """Cached-request data whose ``all_token_ids`` holds only the output tail.
+
+        The base scheduler copies the whole token list (prompt and output) of every request
+        that the previous step did not schedule. With decode and prefill steps interleaved
+        that is every request of the other kind at each switch: 0.2 ms per request at
+        125,000 prompt tokens, 13 ms for 64 requests. The only reader, the model runner's
+        ``_update_states``, takes ``all_token_ids[req_id][-num_output_tokens:]`` of a request
+        that is not in its batch, so the last ``num_output_tokens`` entries are the same
+        list that it gets from the full copy. The entry stays a snapshot (a slice), and
+        ``VLLM_NEURON_TAIL_TOKEN_IDS=0`` gives back the full copy.
+        """
+        if not self._tail_token_ids or self.use_v2_model_runner:
+            return super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        # The base fills all_token_ids only when it is not the V2 runner's scheduler. Ask
+        # for none, and fill the same requests here.
+        self.use_v2_model_runner = True
+        try:
+            data = super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        finally:
+            self.use_v2_model_runner = False
+        previous = self.prev_step_scheduled_req_ids
+        for req in itertools.chain(running_reqs, resumed_reqs):
+            req_id = req.request_id
+            if req_id not in previous:
+                n = req.num_output_tokens + req.num_output_placeholders
+                data.all_token_ids[req_id] = req.all_token_ids[-n:] if n > 0 else []
+        return data
 
     def _drop_lone_spec_padding(self, scheduler_output: "SchedulerOutput") -> None:
         """Undo #55126 padding when no running request is scheduled.
