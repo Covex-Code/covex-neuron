@@ -51,7 +51,7 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .config import ErgoConfig, embed_dtype, last_layer_attn_only
+from .config import ErgoConfig, embed_dtype, head_rows, last_layer_attn_only, route_local
 from . import decode_opt as _decode_opt
 from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
@@ -1365,6 +1365,11 @@ class ErgoDecoderLayer(nn.Module):
     def _ffn(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> torch.Tensor:
         """x: this core's tokens (all tokens in decode, a token shard in prefill)."""
         sp = not is_decode and self.world_size > 1
+        routing = None
+        if sp and not self.dense and route_local():
+            # Route this core's own rows and gather the routing (weights and ids, [T, 2k] fp32), not
+            # route every row on every core. Rows are independent, so the values are the same.
+            routing = self.tp_group.all_gather(self.mlp.route_rows(x), dim=0)
         if sp:
             x = self.tp_group.all_gather(x, dim=0)
         if self.dense:
@@ -1376,7 +1381,7 @@ class ErgoDecoderLayer(nn.Module):
                     out = _reduce.all_reduce(self.tp_group, out, is_decode)
             return out.float()
         # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
-        routed, shared = self.mlp(x, token_mask)
+        routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
         both = torch.cat([routed.to(self.dtype), shared.to(self.dtype)], dim=-1)
         if self.world_size > 1:
             if sp:
@@ -1407,6 +1412,32 @@ class ErgoDecoderLayer(nn.Module):
 # =============================================================================
 
 
+def head_rows_apply(sp: bool, num_sampled, num_tokens: int) -> bool:
+    """Whether a chunk of ``num_tokens`` rows takes the sampled-rows head (VLLM_NEURON_ERGO_HEAD_ROWS).
+
+    Only a prefill chunk split over the cores, and only when the sampled rows are at most half
+    the chunk (the sum over cores costs about two gathers per byte). Static shapes only, so the
+    graph traces the same every time.
+    """
+    return bool(sp) and head_rows() and num_sampled is not None and 2 * num_sampled <= num_tokens
+
+
+def gather_sampled_rows(group, local: torch.Tensor, positions: torch.Tensor, rank) -> torch.Tensor:
+    """Rows ``positions`` of the chunk whose token shards ``local`` ([n, H], core ``rank`` holds rows
+    ``rank * n`` onwards) sit on the cores of ``group``; every core gets all of them, ``[S, H]``.
+
+    Each core fills the rows it owns and zeros the rest, then the sum over cores adds one value to
+    exact zeros: the result equals the gather of the whole chunk followed by an ``index_select``.
+    """
+    n = local.shape[0]
+    local_pos = positions.to(torch.int64).reshape(-1) - torch.as_tensor(rank).to(torch.int64).reshape(-1)[:1] * n
+    owned = (local_pos >= 0) & (local_pos < n)
+    rows = local.index_select(0, local_pos.clamp(0, n - 1))
+    rows = torch.where(owned.unsqueeze(1), rows, torch.zeros_like(rows))
+    out = group.all_reduce(rows)  # in place or out of place, depending on the communicator
+    return rows if out is None else out
+
+
 class ErgoModel(nn.Module):
     def __init__(self, config: ErgoConfig):
         super().__init__()
@@ -1433,10 +1464,14 @@ class ErgoModel(nn.Module):
         # One line per start, for the run log (the gate's evidence of FP32 reductions).
         logger.info(_reduce.describe(self.world_size, config.num_hidden_layers, config.num_dense_blocks))
 
-    def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
+    def forward(self, input_ids, positions, attn_metadata, rank, is_decode, sampling_positions=None):
         """Returns ``(hidden_states, aux)``: the final normed states of all tokens,
         and the residual stream entering each layer of ``aux_hidden_state_layers``
-        (BF16, all tokens), concatenated on the last dim, or None."""
+        (BF16, all tokens), concatenated on the last dim, or None.
+
+        With VLLM_NEURON_ERGO_HEAD_ROWS=1 and ``sampling_positions`` given (see
+        ``head_rows_apply``), a split prefill chunk returns only those rows of the states:
+        ``[S, H]`` instead of all tokens."""
         sp = not is_decode and self.world_size > 1
         hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank).float()
         position_embeddings = self.rotary_emb(positions, dtype=self.config.torch_dtype)
@@ -1456,7 +1491,11 @@ class ErgoModel(nn.Module):
         hidden_states = self.norm(hidden_states)
         aux = torch.cat(aux, dim=-1) if aux else None
         if sp:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+            if head_rows_apply(sp, None if sampling_positions is None else sampling_positions.shape[0],
+                               hidden_states.shape[0] * self.world_size):
+                hidden_states = gather_sampled_rows(self.tp_group, hidden_states, sampling_positions, rank)
+            else:
+                hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
             if aux is not None:  # one gather for all captured layers
                 aux = self.tp_group.all_gather(aux, dim=0)
         return hidden_states, aux
@@ -1592,13 +1631,21 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         if not is_decode and self.world_size > 1 and T % self.world_size:
             raise ValueError(f"prefill bucket {T} must be a multiple of TP={self.world_size}")
 
-        hidden_states, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode)
-        if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
-            hidden_states.shape[0] == sampling_positions.shape[0]
-        ):
-            h = hidden_states
+        rows_only = head_rows_apply(
+            not is_decode and self.world_size > 1,
+            None if sampling_positions is None else sampling_positions.shape[0],
+            T,
+        )
+        if rows_only:  # the model returns only the sampled rows
+            h, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode, sampling_positions)
         else:
-            h = torch.index_select(hidden_states, 0, sampling_positions)
+            hidden_states, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode)
+            if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
+                hidden_states.shape[0] == sampling_positions.shape[0]
+            ):
+                h = hidden_states
+            else:
+                h = torch.index_select(hidden_states, 0, sampling_positions)
         logits = self.lm_head(h.to(self.config.torch_dtype))
 
         # Return shapes the V1 runner parses (neuron_model_runner, model output
