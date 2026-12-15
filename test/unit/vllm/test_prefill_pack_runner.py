@@ -237,6 +237,14 @@ def test_structured_outputs_refuse_the_switch():
         check(r)
 
 
+def test_the_v2_runner_refuses_the_switch():
+    with pytest.raises(RuntimeError, match="Runner V2"):
+        prefill_pack.refuse_v2_runner(True, {"VLLM_NEURON_PREFILL_PACK": "2"})
+    prefill_pack.refuse_v2_runner(True, {})
+    prefill_pack.refuse_v2_runner(True, {"VLLM_NEURON_PREFILL_PACK": "1"})
+    prefill_pack.refuse_v2_runner(False, {"VLLM_NEURON_PREFILL_PACK": "2"})
+
+
 def test_table_limit_matches_the_flat_kernel_for_the_served_context():
     # 2 slots: the table of every request may hold 65,536 keys per rank (524,288 tokens at DCP 8)
     assert prefill_pack.flat_table_fits(2, 2048, 32)

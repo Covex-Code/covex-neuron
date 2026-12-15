@@ -125,6 +125,16 @@ def pad_sample_rows(rows, slots: int):
     return torch.cat([rows, rows[-1:].expand(slots - n)])
 
 
+def refuse_v2_runner(use_v2_model_runner: bool, environ=None) -> None:
+    """Refuse the switch on the standalone (V2) model runner, which lays out one request per prefill chunk.
+
+    Raises:
+        RuntimeError: The switch is on and the V2 runner is selected.
+    """
+    if use_v2_model_runner and enabled(environ):
+        raise RuntimeError(f"{ENV} is not supported by Neuron Model Runner V2; use the V1 runner or unset it.")
+
+
 def flat_table_fits(slots: int, table_width: int, block_size: int) -> bool:
     """Whether ``slots`` request tables of the global layers fit the flat key buffer of the attention kernel."""
     keys = slots * table_width * block_size

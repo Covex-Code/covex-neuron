@@ -298,6 +298,21 @@ def test_packed_chunk_without_the_flat_path_is_refused(monkeypatch):
         run_world(2, fn)
 
 
+def test_packed_window_layer_needs_one_kv_head_per_core(monkeypatch):
+    monkeypatch.setenv(C.PREFILL_GLOBAL_FLAT_ENV, "1")
+    geo = Geometry([(0, 40)], 2)
+    emb = _embeddings([(0, 40)])
+    head = torch.zeros(HID, V).bfloat16()
+
+    def fn(rank, group):
+        sl, gl = _modules(rank, group, geo)
+        sl.num_kv_heads_per_rank = 2
+        return _run_chunk(sl, gl, emb, [(0, 0, 40)], ROWS, SLOTS, geo, rank, head)
+
+    with pytest.raises(RuntimeError, match="one KV head per core"):
+        run_world(2, fn)
+
+
 def test_model_refuses_the_switch_without_the_flat_path(monkeypatch):
     from ergo_neuron.model import ErgoForCausalLM
 

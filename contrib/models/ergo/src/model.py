@@ -1007,6 +1007,8 @@ class ErgoAttention(nn.Module):
 
     def forward_prefill(self, hidden_states, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
+        if md.get("prefill_query_lens") is not None and self.sliding_window and self.num_kv_heads_per_rank != 1:
+            raise RuntimeError("a packed prefill chunk needs one KV head per core in the sliding-window layers")
         tokens = hidden_states.shape[0]
         cos, sin = self._rope(position_embeddings)
 
