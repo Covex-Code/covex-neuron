@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Embedding table dtype (VLLM_NEURON_ERGO_EMBED_DTYPE, ergo_neuron/config.py ``embed_dtype``).
 
-POLICY.md (MODELS.md): "Embedding: BF16 or FP32 (native FP32)"; "LM head weights: must match
-native (BF16)". The switch stores the vocabulary embedding table in BF16 instead of FP32 and
-leaves everything else alone. Checked on CPU against the real ``ErgoModel`` / ``VocabDimShardedEmbedding``
-code (decoder layers stubbed):
+The published Ergo precision policy: embedding "BF16 or FP32 (native FP32)"; LM head weights
+"must match native (BF16)"; chip-to-chip reductions "BF16 input, FP32 accumulation". The switch
+stores the vocabulary embedding table in BF16 instead of FP32 and leaves everything else alone.
+Checked on CPU against the real ``ErgoModel`` / ``VocabDimShardedEmbedding`` code (decoder layers
+stubbed):
 
  - unset or ``fp32``: the table is FP32 and the output is the exact FP32 lookup, as before;
  - ``bf16``: the table is BF16 (half the bytes: 128 -> 64 MiB per rank at TP 64, V 262144,
    H 8192), the model still hands FP32 hidden states to the layers, and they equal the lookup
    of the checkpoint rounded once to BF16 (a negative control shows the two modes do differ);
- - the vocabulary-sharded sum over 64 ranks adds exact zeros to one nonzero row, so a BF16
-   collective loses nothing against FP32 (the policy's "BF16 input, FP32 accumulation");
+ - the cross-rank sum of the embedding is FP32 in both modes (the lookup is cast up before the
+   collective, reduce_scatter and all_reduce alike), over 64 ranks it adds exact zeros to one
+   nonzero row, and the public ``embed_input_ids`` returns FP32 in both modes;
  - the checkpoint loader casts the FP32 checkpoint tensor to the BF16 parameter;
  - the LM head stays BF16 in both modes; a bad value is refused;
- - the converted-weight cache of one mode is never read by the other (default tag unchanged).
+ - the converted-weight cache of one mode is never read by the other (default tag unchanged);
+ - the compile-cache fingerprint changes with the switch and is unchanged while it is unset.
 """
 
 import os
@@ -157,10 +160,15 @@ def _sharded(monkeypatch, world, rank):
         ReduceOp=types.SimpleNamespace(SUM="sum"),
     )
     monkeypatch.setattr(E, "dist", fake_dist)
-    return E.VocabDimShardedEmbedding(V, H, dtype=BF16)
+    return E.VocabDimShardedEmbedding(V, H, dtype=BF16, reduce_dtype=F32)  # as ErgoModel builds it
 
 
-def test_sharded_sum_over_64_ranks_is_exact_in_bf16(monkeypatch):
+def test_the_model_builds_its_embedding_with_an_fp32_sum_in_both_modes(monkeypatch):
+    for mode in (None, "fp32", "bf16"):
+        assert _model(monkeypatch, mode).embed_tokens.reduce_dtype is F32
+
+
+def test_sharded_sum_over_64_ranks_is_fp32_and_exact(monkeypatch):
     table = _checkpoint_table().to(BF16)
     ids = torch.tensor([0, 3, 4, 255, 128, 77, 3, 200])
     parts = []
@@ -172,12 +180,68 @@ def test_sharded_sum_over_64_ranks_is_exact_in_bf16(monkeypatch):
         mod.weight.data[: mod.actual_vocab_size_per_rank] = table[rank * n : rank * n + mod.actual_vocab_size_per_rank]
         monkeypatch.setattr(E, "all_reduce", lambda x, reduceOp, group: x)  # keep this rank's partial
         parts.append(mod(ids, scatter_tokens=False, rank=torch.tensor([rank])))
-    assert all(p.dtype is BF16 for p in parts)
+    assert all(p.dtype is F32 for p in parts)  # the values entering the collective are FP32
     acc = parts[0]
     for p in parts[1:]:
-        acc = acc + p  # one BF16 add per rank, rounded every time
-    assert torch.equal(acc, table[ids])
-    assert torch.equal(acc.float(), sum(p.float() for p in parts))  # same as the FP32 sum
+        acc = acc + p  # FP32 adds
+    assert acc.dtype is F32
+    assert torch.equal(acc, table[ids].float())  # the one nonzero row, unchanged
+
+
+@pytest.mark.parametrize("scatter", [False, True])
+def test_the_collective_carries_fp32_whatever_the_table_dtype(monkeypatch, scatter):
+    seen = []
+    monkeypatch.setattr(E, "all_reduce", lambda x, reduceOp, group: seen.append(x.dtype) or x)
+    monkeypatch.setattr(E, "reduce_scatter_tensor", lambda x, op, scatter_dim, group: seen.append(x.dtype) or x)
+    ids = torch.arange(TP)  # 64 tokens: divisible by tp for the scatter
+    for table_dtype in (BF16, F32):
+        mod = _sharded(monkeypatch, TP, 3)
+        mod.weight.data = mod.weight.data.to(table_dtype)
+        mod._native = True
+        out = mod(ids, scatter_tokens=scatter, rank=torch.tensor([3]))
+        assert out.dtype is F32
+    assert seen == [F32, F32]
+
+
+def test_public_embed_input_ids_is_fp32_in_both_modes(monkeypatch):
+    from ergo_neuron.factory import ErgoForCausalLM as Factory
+
+    for mode in (None, "bf16"):
+        m = _model(monkeypatch, mode)
+        m.embed_tokens.weight.data.copy_(_checkpoint_table())
+        holder = types.SimpleNamespace(_model=types.SimpleNamespace(model=m))
+        out = Factory.embed_input_ids(holder, IDS)
+        assert out.dtype is F32 and out.shape == (len(IDS), H)
+
+
+# -- the compile-cache fingerprint ------------------------------------------------------------
+
+
+def _fingerprint(monkeypatch, mode):
+    import vllm_neuron.vllm.inductor_cache as IC
+
+    if mode is None:
+        monkeypatch.delenv(C.EMBED_DTYPE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(C.EMBED_DTYPE_ENV, mode)
+    for name, value in dict(
+        _collect_buckets={"b": [1]}, _kv_cache_sizing={}, _prefix_match_unit=128,
+        _platform_target="trn2", _compiler_options={}, _versions={}, _neff_cache_dir="",
+    ).items():
+        monkeypatch.setattr(IC, name, lambda *a, _v=value, **k: _v)
+    inputs = IC.build_fingerprint_inputs(types.SimpleNamespace(compute_hash=lambda: "h"), None)
+    return inputs, IC.compute_fingerprint(inputs)
+
+
+def test_fingerprint_follows_the_embedding_switch_and_the_default_is_unchanged(monkeypatch):
+    base_inputs, base = _fingerprint(monkeypatch, None)
+    assert "model_switches" not in base_inputs  # the key set of a run that does not use the switch
+    for same in ("", "fp32", "FP32", "float32"):
+        assert _fingerprint(monkeypatch, same)[1] == base
+    bf_inputs, bf = _fingerprint(monkeypatch, "bf16")
+    assert bf_inputs["model_switches"] == {C.EMBED_DTYPE_ENV: "bf16"}
+    assert bf != base
+    assert _fingerprint(monkeypatch, " BFloat16 ")[1] == bf  # the spellings the switch accepts agree
 
 
 # -- loading and the converted-weight cache --------------------------------------------------

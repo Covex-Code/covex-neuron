@@ -1417,7 +1417,9 @@ class ErgoModel(nn.Module):
             embed_dim=config.hidden_size,
             dtype=embed_dtype(),
             tp_group=self.tp_group.device_group,
-        )  # vocab-sharded; FP32 unless VLLM_NEURON_ERGO_EMBED_DTYPE=bf16; the module sets its own loader
+            reduce_dtype=torch.float32,
+        )  # vocab-sharded; the table is FP32 unless VLLM_NEURON_ERGO_EMBED_DTYPE=bf16; the sum over ranks
+        # (one nonzero row plus zeros) and the output are FP32 in both cases; the module sets its own loader
         self.layers = nn.ModuleList(
             [ErgoDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
