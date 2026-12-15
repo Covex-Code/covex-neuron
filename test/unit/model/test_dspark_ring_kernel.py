@@ -451,3 +451,29 @@ def test_ring_bytes_per_rank(window, slots):
     want = 2 * 5 * rows * 128 * 2 + rows * 4
     assert got == want
     print(f"window {window}, {slots} slots: ring {got / 2**20:.0f} MiB per rank")
+
+
+# -- the launch grid at LNC 2 -------------------------------------------------------------------
+
+
+def test_device_call_launches_with_the_grid_of_the_lnc_degree(monkeypatch):
+    """neuronx-cc refuses a grid-1 NKI kernel in a graph compiled at LNC 2 (NCC_EVRF066): the off-device compile
+    of the drafter at LNC 2 failed on it. The device path must launch with a grid equal to the LNC degree; the CPU
+    path keeps grid 1."""
+    grids = []
+
+    class Recorder:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(ra, "_wrapped_kernel", Recorder())
+    monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 2, raising=False)
+    monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "0")
+    ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
+    monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 1, raising=False)
+    ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
+    monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "1")
+    monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 2, raising=False)
+    ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
+    assert grids == [2, 1, 1]

@@ -127,3 +127,22 @@ def test_compiles_and_matches_reference(shape):
     err = rel_err(out, ref)
     print(f"BIRSim B{B} N{N} R{R}: relative max err {err:.2e}")
     assert err < REL
+
+
+@pytest.mark.parametrize("shape", [SHAPES[2], SHAPES[8]], ids=["B4-R4104-lnc2", "B4-R32776-lnc2"])
+def test_compiles_at_lnc_two_and_matches_reference(shape):
+    """The serving compile is LNC 2. At LNC 2 the kernel compiles (both cores have the same control flow) and the
+    output, which program 0 alone writes, is the reference. With program 0 writing its spare buffer instead, BIRSim
+    produces no output and this test fails."""
+    B, N, R, window, hist, slots = shape
+    q, kr, vr, rp, qpos = make_ring(B, 1, 1, N, R, hist, slots, window, seed=B + R, extra_slots=2)
+    vis = (rp[slots][:, None, :] <= qpos[:, :, None]) & (rp[slots][:, None, :] > qpos[:, :, None] - window)
+    mask = ra.build_ring_mask(torch.from_numpy(vis), R).float().numpy().astype(BF)
+    row_base = ra.ring_attention_row_base(torch.tensor(slots), R).numpy()
+    n_tiles = ra.ring_attention_n_tiles(torch.from_numpy(qpos.max(axis=1)), R).numpy()
+    func = getattr(ra.ring_attention_kernel, "func", ra.ring_attention_kernel)
+    kernel = StandaloneKernel(func=func, lnc=2, target="trn2", _enable_simulation=True)
+    out = np.asarray(kernel(q=q, k_ring=kr, v_ring=vr, mask=mask, row_base=row_base, n_tiles=n_tiles, scale=SCALE), np.float32)
+    ref = reference(q, kr, vr, rp, qpos, slots, window)
+    assert not np.isnan(out).any()
+    assert rel_err(out, ref) < REL

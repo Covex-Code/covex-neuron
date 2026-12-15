@@ -39,6 +39,9 @@ from typing import Optional
 
 import torch
 
+from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
 logger = logging.getLogger(__name__)
 
 TILE = 512  # key positions per step: one PSUM bank of FP32 scores
@@ -133,6 +136,14 @@ if _NKI_AVAILABLE:
         i32 = nl.int32
 
         out = nl.ndarray((B, NKV, M, D), dtype=q.dtype, buffer=nl.shared_hbm)
+        # At LNC 2 the launch grid is 2 and both programs trace this body. neuronx-cc requires the same control
+        # flow on both cores (NCC_IXGM002: the same basic blocks), and the tile loop below is dynamic, so program 1
+        # cannot return early. It runs the same loops and writes its copy to a buffer of its own core; program 0
+        # alone writes ``out``, so the two programs never write one output row.
+        spare = nl.ndarray((B, NKV, M, D), dtype=q.dtype, buffer=nl.private_hbm)
+        dst = out
+        if nl.program_ndim() != 0 and nl.program_id(axis=0) == 1:
+            dst = spare
         k2 = k_ring.reshape((S1 * R, row_w))
         v2 = v_ring.reshape((S1 * R, row_w))
 
@@ -271,7 +282,7 @@ if _NKI_AVAILABLE:
                 nisa.reciprocal(dst=inv_l, data=l_run)
                 o_sb = nl.ndarray((M, D), dtype=q.dtype, buffer=nl.sbuf)
                 nisa.tensor_scalar(dst=o_sb, data=acc, op0=nl.multiply, operand0=inv_l)
-                nisa.dma_copy(dst=out[b, h], src=o_sb)
+                nisa.dma_copy(dst=dst[b, h], src=o_sb)
         return out
 
 
@@ -289,7 +300,9 @@ if _NKI_AVAILABLE:
 
 def ring_attention_call(q, k_ring, v_ring, mask, row_base, n_tiles, scale: float):
     """Launch the kernel from torch (compiled graph on the device). Returns ``[B, NKV, M, D]``."""
-    # One program (grid 1) does the whole call, on one physical core. The two programs of an LNC-2 grid must
-    # not write one output tensor and need equal trip counts; this kernel's trip counts follow each request's
-    # history, so it stays on one program until a device run shows a batch split is safe.
-    return _wrapped_kernel[1](q, k_ring, v_ring, mask, row_base, n_tiles, scale=scale)
+    # The grid must equal the compile's LNC degree: neuronx-cc rejects a grid-1 kernel in an LNC-2 graph
+    # (NCC_EVRF066). Program 0 writes the whole output; program 1 runs the same loops into a buffer of its own
+    # core (see the kernel). This kernel's trip counts follow each request's history, so the batch is not split
+    # across the two programs until a device run shows a split is safe.
+    grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+    return _wrapped_kernel[grid](q, k_ring, v_ring, mask, row_base, n_tiles, scale=scale)
