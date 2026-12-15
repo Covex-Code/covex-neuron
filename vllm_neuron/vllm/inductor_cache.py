@@ -302,6 +302,14 @@ def build_fingerprint_inputs(
         "neff_cache_dir": _neff_cache_dir(),
     }
     switches = _model_graph_switches()
+    spec = getattr(vllm_config, "speculative_config", None)
+    if (
+        os.environ.get("VLLM_NEURON_DSPARK_K_TABLE", "").strip()
+        and getattr(spec, "method", None) == "dspark"
+    ):
+        # The vLLM config hash leaves the drafts per step out, and the K table sets it per server: it shapes the
+        # verify and drafter graphs, so it is listed while the table is on (the default key does not change).
+        switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
     if switches:  # absent when unset, so the default fingerprint does not change
         inputs["model_switches"] = switches
     return inputs

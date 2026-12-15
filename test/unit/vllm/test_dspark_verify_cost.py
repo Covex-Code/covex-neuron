@@ -209,3 +209,27 @@ def test_the_block_verify_graph_has_its_own_compile_cache_key(monkeypatch):
     block_inputs, block = _fingerprint(monkeypatch, "block")
     assert block_inputs["model_switches"] == {"VLLM_NEURON_ERGO_VERIFY_ATTN": "block"}
     assert block != base
+
+
+def test_the_k_table_enters_the_compile_cache_key_with_the_final_k(monkeypatch):
+    import vllm_neuron.vllm.inductor_cache as IC
+
+    for name in ("VLLM_NEURON_ERGO_HEAD_ROWS", "VLLM_NEURON_ERGO_ROUTE_LOCAL", "VLLM_NEURON_ERGO_EMBED_DTYPE"):
+        monkeypatch.delenv(name, raising=False)
+    _, base = _fingerprint(monkeypatch)
+
+    def key(table, k):
+        if table is None:
+            monkeypatch.delenv("VLLM_NEURON_DSPARK_K_TABLE", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_NEURON_DSPARK_K_TABLE", table)
+        spec = types.SimpleNamespace(method="dspark", num_speculative_tokens=k)
+        config = types.SimpleNamespace(compute_hash=lambda: "h", speculative_config=spec)
+        inputs = IC.build_fingerprint_inputs(config, None)
+        return inputs, IC.compute_fingerprint(inputs)
+
+    assert key(None, 7)[1] == base  # table off: the key does not change
+    on7, k7 = key("default", 7)
+    _, k3 = key("default", 3)
+    assert on7["model_switches"]["DSPARK_NUM_SPECULATIVE_TOKENS"] == "7"
+    assert len({base, k7, k3}) == 3
