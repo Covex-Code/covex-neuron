@@ -255,6 +255,13 @@ def test_exact_step_on_a_table_wider_than_the_rows(per_thread_groups, monkeypatc
         torch.testing.assert_close(new[rank][0].float(), old[rank][0].float(), atol=3e-2, rtol=3e-2)
 
 
+def test_the_step_refuses_exact_without_flat(per_thread_groups, monkeypatch):
+    """EXACT=1 with FLAT=0 must stop the step, not run the old path silently."""
+    monkeypatch.setenv(C.DECODE_EXACT_ENV, "1")
+    with pytest.raises(ValueError, match="needs VLLM_NEURON_ERGO_DECODE_FLAT=1"):
+        _run_flat(_case([30, 61], 1))
+
+
 def test_a_layer_the_kernel_does_not_fit_keeps_the_library_call(per_thread_groups, monkeypatch):
     monkeypatch.setenv(C.DECODE_FLAT_ENV, "1")
     monkeypatch.setenv(C.DECODE_EXACT_ENV, "1")

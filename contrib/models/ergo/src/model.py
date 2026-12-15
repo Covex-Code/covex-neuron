@@ -1235,6 +1235,7 @@ class ErgoAttention(nn.Module):
         self._write_kv(k, v, slot_mapping, block_size)
 
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
+        decode_exact()  # raises when VLLM_NEURON_ERGO_DECODE_EXACT=1 is set without VLLM_NEURON_ERGO_DECODE_FLAT=1
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
         block_size = md["block_size"]
