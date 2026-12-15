@@ -40,6 +40,7 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.utils import prefill_pack
 from vllm_neuron.vllm.core.eviction_log import EvictionLog
 from vllm_neuron.vllm.core.hit_first import CacheVersion, move_hit_blocks_to_mru
 from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
@@ -374,8 +375,13 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit: 1, or VLLM_NEURON_PREFILL_PACK requests that share one chunk
+        # (see vllm_neuron/utils/prefill_pack.py).
+        self._pack: int = prefill_pack.pack_size()
+        self.max_prefills_per_batch: int = self._pack
+        self._dcp_stride: int = dcp_stride
+        # While the base scheduler fills a packed prefill chunk: the stride a cut piece must end on.
+        self._pack_cut_stride: int = 0
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -2006,6 +2012,33 @@ class NeuronScheduler(Scheduler):
             for req in self.running
         )
 
+    def _num_prefills_in_running(self) -> int:
+        """Count the prefills of the running queue (the ones ``has_prefill_in_running`` looks for)."""
+        return sum(
+            1
+            for req in self.running
+            if self._is_prefill_request(req) and not self._is_bench_last_token_recompute(req)
+        )
+
+    def _reserve_prefill_lookahead(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """End a piece that the row budget cuts on the ownership stride (packed prefill chunks only).
+
+        The base scheduler calls this for every piece it schedules. A packed chunk holds the next pieces of several
+        requests; the budget that is left cuts the last one wherever it ends, and the next piece of that request
+        must start on the stride (DCP size x KV block size). A piece that reaches the end of its prefill is not cut.
+        A result of 0 leaves the request for the next step.
+        """
+        num_new_tokens = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        if self._pack_cut_stride and num_new_tokens > 0:
+            num_new_tokens = prefill_pack.cut_to_stride(
+                num_computed_tokens, num_new_tokens, request.num_tokens, self._pack_cut_stride
+            )
+        return num_new_tokens
+
     def _is_bench_last_token_recompute(self, request: Request) -> bool:
         """Report whether a request's only prompt work is the decode-bench last-token recompute.
 
@@ -2623,13 +2656,19 @@ class NeuronScheduler(Scheduler):
         if self.at_capacity:
             return False
 
-        # There is already an active prefill request in the running queue
-        if self.has_prefill_in_running:
-            return False
+        if self._pack > 1:
+            # Packed prefill: the prefills of the running queue and the waiters that may start share one
+            # chunk, at most max_prefills_per_batch of them.
+            if self._num_prefills_in_running() + len(self.waiting) >= self.max_prefills_per_batch:
+                return False
+        else:
+            # There is already an active prefill request in the running queue
+            if self.has_prefill_in_running:
+                return False
 
-        # Check prefill batch capacity (only 1 prefill at a time)
-        if len(self.waiting) >= self.max_prefills_per_batch:
-            return False
+            # Check prefill batch capacity (only 1 prefill at a time)
+            if len(self.waiting) >= self.max_prefills_per_batch:
+                return False
 
         # The KV cache stopped the last prefill. Let the running requests free
         # blocks first, or the prefill step schedules nothing again.
@@ -2901,6 +2940,7 @@ class NeuronScheduler(Scheduler):
         prefill_count = 0
         decode_count = 0
         total_padding_this_batch = 0
+        packed_pieces: list[tuple[str, int]] = []
 
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             request = self.requests.get(req_id)
@@ -2948,6 +2988,11 @@ class NeuronScheduler(Scheduler):
                     continue
 
                 prefill_count += 1
+                if self._pack > 1:
+                    # Packed prefill: the pieces share one chunk and one bucket, padded below.
+                    packed_pieces.append((req_id, num_tokens))
+                    scheduler_output.num_scheduled_tokens_padded[req_id] = num_tokens
+                    continue
                 padded_tokens = self._calculate_padded_count(num_tokens)
                 padding_added = padded_tokens - num_tokens
 
@@ -2984,6 +3029,29 @@ class NeuronScheduler(Scheduler):
                 logger.debug(
                     "Decode request %s: %d tokens (no padding)", req_id, num_tokens
                 )
+
+        if packed_pieces:
+            # First fill the chunk with the pieces, then take the smallest bucket that holds all their rows. The
+            # last piece also holds the padding rows, so the rows of the chunk follow each other.
+            actual = [n for _, n in packed_pieces]
+            bucket = self._calculate_padded_count(sum(actual))
+            for (req_id, _), padded in zip(
+                packed_pieces, prefill_pack.spread_padding(actual, bucket)
+            ):
+                scheduler_output.num_scheduled_tokens_padded[req_id] = padded
+            padding_added = bucket - sum(actual)
+            NUM_BATCHED_TOKENS_PADDING.labels(
+                model_name=self.model_name, bucket_name=f"prefill_s{bucket}"
+            ).observe(bucket)
+            self.total_padding_tokens += padding_added
+            self.total_scheduled_tokens += sum(actual)
+            total_padding_this_batch += padding_added
+            logger.debug(
+                "PADDING: packed prefill chunk of %d request(s): %s -> %d rows",
+                len(actual),
+                actual,
+                bucket,
+            )
 
         # Log batch summary
         if prefill_count > 0 and total_padding_this_batch > 0:
@@ -3369,10 +3437,12 @@ class NeuronScheduler(Scheduler):
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
         self._failed_kv_allocation = None
+        self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
         try:
             with self._prefill_chunk_budget(prefill_only_step):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
+            self._pack_cut_stride = 0
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
         self._note_prefill_refusal(running_holdback, scheduler_output)
