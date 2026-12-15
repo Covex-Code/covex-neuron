@@ -2788,22 +2788,70 @@ class NeuronPlatform(Platform):
         from vllm_neuron.vllm.spec_decode.dflash import dflash_checkpoint_block_size
         from vllm_neuron.vllm.spec_decode.dspark import dspark_num_speculative_tokens
 
+        from vllm_neuron import envs
+        from vllm_neuron.vllm.spec_decode.dspark import parse_k_table
+
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        table_text = envs.VLLM_NEURON_DSPARK_K_TABLE
+        k_table = parse_k_table(table_text) if table_text else None
+        block_size = dflash_checkpoint_block_size(spec.draft_model_config.hf_config)
         k = dspark_num_speculative_tokens(
-            spec.num_speculative_tokens,
-            dflash_checkpoint_block_size(spec.draft_model_config.hf_config),
-            max_num_seqs,
+            spec.num_speculative_tokens, block_size, max_num_seqs
         )
-        if k != spec.num_speculative_tokens:
-            logger.warning(
-                "DSpark: num_speculative_tokens %s -> %d, so that max_num_seqs=%d "
-                "verifies at most 256 tokens per step.",
-                spec.num_speculative_tokens,
-                k,
-                max_num_seqs,
-            )
-            spec.num_speculative_tokens = k
+        k_fitted = dspark_num_speculative_tokens(
+            spec.num_speculative_tokens, block_size, max_num_seqs, k_table
+        )
+        if k_fitted != spec.num_speculative_tokens:
+            if k_fitted != k:
+                logger.warning(
+                    "DSpark: num_speculative_tokens %s -> %d from VLLM_NEURON_DSPARK_K_TABLE=%r "
+                    "for max_num_seqs=%d.",
+                    spec.num_speculative_tokens,
+                    k_fitted,
+                    table_text,
+                    max_num_seqs,
+                )
+            else:
+                logger.warning(
+                    "DSpark: num_speculative_tokens %s -> %d, so that max_num_seqs=%d "
+                    "verifies at most 256 tokens per step.",
+                    spec.num_speculative_tokens,
+                    k_fitted,
+                    max_num_seqs,
+                )
+            spec.num_speculative_tokens = k_fitted
+        cls._fit_dspark_verify_buckets(vllm_config)
         cls._fit_dspark_synthetic_acceptance(vllm_config)
+
+    @classmethod
+    def _fit_dspark_verify_buckets(cls, vllm_config) -> None:
+        """With VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1, add the small request buckets to an explicit
+        ``num_seqs_buckets`` list (see ``verify_row_buckets``). No list in the config: the defaults are
+        powers of two already, and nothing changes. Both the scheduler and the runner read the list
+        from ``additional_config``, so one edit here reaches both."""
+        from vllm_neuron import envs
+        from vllm_neuron.vllm.spec_decode.dspark import verify_row_buckets
+
+        if not envs.VLLM_NEURON_DSPARK_VERIFY_BUCKETS:
+            return
+        neuron_config = (vllm_config.additional_config or {}).get("neuron_config") or {}
+        buckets = neuron_config.get("num_seqs_buckets")
+        if not buckets:
+            return
+        spec = vllm_config.speculative_config
+        wanted = verify_row_buckets(
+            list(buckets),
+            spec.num_speculative_tokens,
+            vllm_config.scheduler_config.max_num_seqs,
+        )
+        if wanted != list(buckets):
+            logger.info(
+                "DSpark: num_seqs_buckets %s -> %s (VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1: verify steps of at "
+                "most 64 rows get their own graphs; each bucket is more graphs to compile and load).",
+                list(buckets),
+                wanted,
+            )
+            neuron_config["num_seqs_buckets"] = wanted
 
     @classmethod
     def _fit_dspark_synthetic_acceptance(cls, vllm_config) -> None:

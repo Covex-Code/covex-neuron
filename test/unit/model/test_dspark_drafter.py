@@ -503,7 +503,7 @@ def _proposer(m, slots, monkeypatch):
 
 
 def _spec_vs_plain(
-    tmp_path, monkeypatch, force_accept=None, corrupt=False, bypass_verifier=False
+    tmp_path, monkeypatch, force_accept=None, corrupt=False, bypass_verifier=False, k=K
 ):
     """Run speculative decoding of three requests (one ring slot each, so the batch is
     at max_num_seqs) against the plain greedy sequences.
@@ -523,6 +523,7 @@ def _spec_vs_plain(
     ck, target = _checkpoint(11), _target(11)
     m = _drafter(tmp_path, ck, target, window=window, slots=3)
     p = _proposer(m, 3, monkeypatch)
+    m.num_speculative_tokens = p.num_speculative_tokens = k
     g = torch.Generator().manual_seed(12)
     aux_tok, aux_pos = (
         torch.randn(V, NAUX * H, generator=g),
@@ -555,9 +556,9 @@ def _spec_vs_plain(
             out.append(target_next(cur))
             cur.append(out[-1])
         wrong = (target_next(cur) + 1) % V  # never the target's token at that position
-        return out + [wrong] * (K - accept)
+        return out + [wrong] * (k - accept)
 
-    accept_lens, stats = [], SpecStepStats(K)
+    accept_lens, stats = [], SpecStepStats(k)
     rids = list(prompts)
     n = len(rids)
     seqs = {r: list(prompts[r]) for r in rids}
@@ -585,7 +586,7 @@ def _spec_vs_plain(
             ),
             cur_num_draft_tokens=None
             if step == 0
-            else torch.full((n,), K, dtype=torch.int32),
+            else torch.full((n,), k, dtype=torch.int32),
             req_ids=order,
         )
         if force_accept is not None or corrupt:
@@ -601,16 +602,16 @@ def _spec_vs_plain(
             d = drafts[b].tolist()
             base = len(seqs[r]) - 1
             rows[r] = [(base + j, t) for j, t in enumerate([seqs[r][-1]] + d)]
-            outs += [target_next(seqs[r] + d[:j]) for j in range(K + 1)]
+            outs += [target_next(seqs[r] + d[:j]) for j in range(k + 1)]
         meta = types.SimpleNamespace(
             draft_token_ids=drafts.reshape(-1).to(torch.int32),
-            cu_num_draft_tokens=torch.arange(1, n + 1) * K,
-            max_spec_len=K,
+            cu_num_draft_tokens=torch.arange(1, n + 1) * k,
+            max_spec_len=k,
         )
         if bypass_verifier:  # every draft taken as right, then the last target output
             accepted = torch.tensor(
                 [
-                    drafts[b].tolist() + [outs[b * (K + 1) + K]]
+                    drafts[b].tolist() + [outs[b * (k + 1) + k]]
                     for b in range(n)
                 ],
                 dtype=torch.int32,
@@ -633,7 +634,7 @@ def _spec_vs_plain(
             seqs[r] += emitted
             accept_lens.append(len(emitted) - 1)
             step_emitted.append(emitted)
-        stats.record_step([K] * n, step_emitted)
+        stats.record_step([k] * n, step_emitted)
         step += 1
     p.release_requests(rids)
     assert sorted(p._free_slots) == [0, 1, 2]
@@ -1044,3 +1045,29 @@ def test_proposer_logs_the_window_record_and_warns_below_the_shipped_window():
     src = inspect.getsource(mod.DSparkProposer.compile_and_load_draft_model)
     assert 'logger.info("DSPARK_WINDOW_RECORD %s"' in src
     assert 'record["meets_shipped_window"]' in src and "logger.warning" in src
+
+
+@pytest.mark.parametrize("k", [1, 2, 3])
+@pytest.mark.parametrize("accept", [0, 1, 3])
+def test_a_server_with_fewer_drafts_than_the_block_still_emits_plain_greedy(
+    tmp_path, monkeypatch, k, accept
+):
+    """The K table gives a busier server a smaller K than the drafter's block (here 4). Oracle drafts that are
+    right for ``accept`` positions and wrong after (capped at ``k``): every step accepts exactly that many, and the
+    sequence is the plain greedy one."""
+    accept = min(accept, k)
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(
+        tmp_path, monkeypatch, force_accept=accept, k=k
+    )
+    _assert_matches_plain(seqs, greedy)
+    assert set(accept_lens) == {accept}
+
+
+def test_the_equality_check_sees_a_broken_verifier_at_a_smaller_k(tmp_path, monkeypatch):
+    """The planted fault at k = 2: drafts taken without comparing them with the target must fail the check."""
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(
+        tmp_path, monkeypatch, corrupt=True, bypass_verifier=True, k=2
+    )
+    assert set(accept_lens) == {2}
+    with pytest.raises(AssertionError, match="differs from plain greedy"):
+        _assert_matches_plain(seqs, greedy)

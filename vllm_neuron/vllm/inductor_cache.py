@@ -261,6 +261,9 @@ def _model_graph_switches() -> dict[str, str]:
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
             switches[name] = "1"
+    if os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower() == "block":
+        # a DSpark verify block as requests of K + 1 tokens: another decode graph; "rows" (the default) is not listed
+        switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = "block"
     return switches
 
 
