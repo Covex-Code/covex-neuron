@@ -52,6 +52,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import ErgoConfig, last_layer_attn_only
+from . import decode_opt as _decode_opt
 from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
 from .mxfp4 import expert_fp8_format
@@ -1523,6 +1524,44 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         from vllm_neuron.nn.rejection_sampler import resolve_synthetic_conditional_rates
 
         self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
+        self._log_decode_opt_level()
+
+    def _log_decode_opt_level(self) -> None:
+        """Check VLLM_NEURON_DECODE_OPT_LEVEL at construction, so a typo fails before the
+        weights load, and say once what the switch does."""
+        level = _decode_opt.decode_opt_level()
+        if level is None:
+            return
+        explicit = False
+        try:
+            from vllm.config import get_current_vllm_config
+
+            explicit = bool(
+                getattr(get_current_vllm_config(), "_neuron_optimization_level_explicit", False)
+            )
+        except Exception:  # noqa: BLE001 (no engine config, e.g. host tests)
+            pass
+        if explicit:
+            logger.warning(
+                "[ergo] %s=%d has no effect: --optimization-level was given, so every graph "
+                "keeps that level.", _decode_opt.ENV_VAR, level,
+            )
+        else:
+            logger.warning(
+                "[ergo] decode graphs compile at -O%d (%s); prefill and the other graphs keep "
+                "the base level. The NEFF cache key may not include the compiler flags, so a "
+                "cache directory that holds NEFFs of another level can serve them here or be "
+                "overwritten. Use an empty TORCH_NEURONX_NEFF_CACHE_DIR (now %r) for this level "
+                "only.", level, _decode_opt.ENV_VAR,
+                os.environ.get("TORCH_NEURONX_NEFF_CACHE_DIR", "(unset: backend default)"),
+            )
+
+    def compiler_args_for(self, graph_type, example_inputs, base):
+        """Per-graph neuronx-cc arguments (the runner calls this unless ``--optimization-level``
+        is given). ``None`` means "base arguments": every graph but the plain decode graph, and
+        the decode graph too while ``VLLM_NEURON_DECODE_OPT_LEVEL`` is unset (see
+        ``decode_opt.py``)."""
+        return _decode_opt.compiler_args_for(graph_type, base)
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
