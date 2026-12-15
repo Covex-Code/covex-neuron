@@ -2954,7 +2954,7 @@ class NeuronPlatform(Platform):
         # verify with a different row layout, and none was checked with the host tier.
         # Whether DCP itself allows DSpark on this target is the check further down in
         # _validate_dcp_config; this one only keeps the other methods out of the
-        # offloading configuration.
+        # offloading configuration. Under DCP the copy mode "auto" resolves to sync.
         speculative_config = getattr(vllm_config, "speculative_config", None)
         method = getattr(speculative_config, "method", None)
         if speculative_config is not None and method != "dspark":
@@ -2964,19 +2964,9 @@ class NeuronPlatform(Platform):
                 "remove the CPU offloading connector (kv_transfer_config or "
                 "--kv-offloading-size), or disable speculative decoding."
             )
-        # The method-specific refusals above come first so each configuration gets the most specific message;
-        # what is left (DSpark, with the sync or the async copy mode) is refused by the batch decision below.
-        if vllm_config.speculative_config is not None:
-            # Decision of the device batch of 2026-12-15 (offload plan section 5, item 2): the connector copies
-            # blocks of the target's groups only; a speculative verify step writes K/V of draft rows that a
-            # rejection leaves behind, and the DSpark draft ring is per-request state no connector job knows.
-            # Neither is covered by a test, so offloading stays BF16 and without speculation.
-            raise ValueError(
-                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) does not support "
-                "speculative decoding in this build: DCP does not support speculative decoding together with a KV "
-                "connector (the connector's tests cover plain decode only). Drop the speculative config or the "
-                "offloading connector."
-            )
+        # DSpark with the sync copy mode is allowed: test_offloading_dcp_spec.py runs the scheduler and the host
+        # manager with drafts that cross block boundaries and are rejected, and checks that only confirmed full
+        # blocks are stored. The explicit async mode with any speculative method was refused above.
         parallel_config = vllm_config.parallel_config
         for name, label in (
             ("pipeline_parallel_size", "pipeline parallelism"),

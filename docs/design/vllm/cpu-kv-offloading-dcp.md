@@ -487,11 +487,10 @@ Decision (C9): support it, by structure and by the tests below, and refuse every
 other method. `_validate_dcp_offloading_config` refuses a speculative method other
 than `dspark` with a message that names the method and the three ways out (DSpark,
 no offloading connector, no speculative decoding). Whether DCP allows DSpark on the
-target stays the single decision of the DCP gate: in this branch that gate still
-refuses every method ("DCP does not support speculative decoding"), so a DSpark
-server with the host tier is refused at start-up here, and passes the offloading
-check once the DSpark branch replaces the gate. The test that pins the old gate is
-skipped when `_dcp_spec_allowed` exists. EAGLE3, DFlash and MTP keep draft layers
+target stays the single decision of the DCP gate (`_dcp_spec_allowed`), and a DSpark
+server with the host tier in the sync copy mode passes the offloading check. The
+explicit async mode is refused with any speculative method. The CPU tests below
+cover the combination; a device has not run it. EAGLE3, DFlash and MTP keep draft layers
 in the paged cache or verify without the row layout; none was checked with the host
 tier, so they are refused.
 
