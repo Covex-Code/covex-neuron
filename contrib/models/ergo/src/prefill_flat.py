@@ -144,3 +144,68 @@ def flat_global_prefill(
     o, m, l = flat_attention_partial((q * scale).to(q.dtype), k, v, bmin, bmax)
     out = merge(o, m, l, cp_group, cp_world_size)
     return out.transpose(1, 2) if tp_out else out
+
+
+# -- sliding-window layers ---------------------------------------------------------------------------------
+
+
+def window_blocks(rows: int, block_size: int, window: int, table_width: int) -> int:
+    """Blocks of a request that a chunk of ``rows`` rows can read in a sliding-window layer: the earliest row reads
+    ``window - 1`` keys before the chunk, the last row sits ``rows - 1`` after its start, and the first block may
+    start up to ``block_size - 1`` keys before the earliest key."""
+    return min(table_width, -(-(rows + window - 1) // block_size) + 1)
+
+
+def window_ranges(q_lens, prior, rows: int, nbw: int, block_size: int, window: int):
+    """Per chunk row: ``(lower, upper)`` bounds in the window buffer (fp32 ``[rows]``) and the first block read
+    from each request's table (int64 ``[R]``).
+
+    The buffer holds ``nbw`` blocks per request, from block ``first_j = max(0, prior_j - window + 1) // block_size`` of
+    its table, one request after another. A row at position ``p`` of request ``j`` reads the keys ``p - window + 1 ..
+    p``, which sit at ``j * nbw * block_size + (position - first_j * block_size)``. Padding rows get an empty range.
+    """
+    q_lens = q_lens.to(torch.int64).reshape(-1)
+    prior = prior.to(torch.int64).reshape(-1)
+    r = q_lens.shape[0]
+    row = torch.arange(rows, device=q_lens.device, dtype=torch.int64)
+    end = torch.cumsum(q_lens, dim=0)
+    req = (row.unsqueeze(1) >= end.unsqueeze(0)).sum(dim=1)
+    live = req < r
+    req = req.clamp(max=r - 1)
+    start = end - q_lens
+    pos = prior[req] + row - start[req]
+    first = torch.div((prior - (window - 1)).clamp(min=0), block_size, rounding_mode="floor")
+    base = req * (nbw * block_size) - first[req] * block_size
+    lo = base + (pos - (window - 1)).clamp(min=0)
+    hi = torch.where(live, base + pos + 1, lo)
+    return lo.to(torch.float32), hi.to(torch.float32), first
+
+
+def flat_window_prefill(q, k_cache, v_cache, block_tables, prior_tokens, q_lens, block_size, window, scale, tp_out=True):
+    """Attention of one chunk's rows of a sliding-window layer over the blocks of their own windows.
+
+    Same idea as ``flat_global_prefill`` for a layer that keeps the whole KV on every core: the blocks the chunk's
+    rows can read are gathered once into one flat buffer (``window_blocks`` per request, so its size does not depend
+    on how long the context is), and plain attention runs over it with a per-row key range. No merge is needed.
+
+    Args:
+        q: ``[Nh, S, D]`` this core's query heads for the whole chunk.
+        k_cache, v_cache: BF16 cache, standard layout ``[blocks, Hkv, block_size, D]``.
+        block_tables: ``[R, NB]`` table per request (a block that left the window may be the null block).
+        prior_tokens: ``[R]`` tokens cached before the chunk.
+        q_lens: ``[R]`` rows per request, in order; rows after their sum are padding.
+    Returns ``[Nh, D, S]`` (``tp_out``) or ``[Nh, S, D]``, BF16.
+    """
+    nh, s, d = q.shape
+    r, nb = block_tables.shape
+    nbw = window_blocks(s, block_size, window, nb)
+    lo, hi, first = window_ranges(q_lens, prior_tokens, s, nbw, block_size, window)
+    idx = (first.unsqueeze(1) + torch.arange(nbw, device=first.device, dtype=torch.int64)).clamp(max=nb - 1)
+    ids = block_tables.to(torch.int64).gather(1, idx)
+    flat = flat_keys(r, nbw, block_size)
+    k, v = gather_flat(k_cache, v_cache, ids, lambda a, b: (a, b), flat)
+    bmin = lo.view(1, s, 1).expand(nh, s, 1).contiguous()
+    bmax = hi.view(1, s, 1).expand(nh, s, 1).contiguous()
+    o, _, l = flat_attention_partial((q * scale).to(q.dtype), k, v, bmin, bmax)
+    out = (o / l.clamp(min=1e-30).unsqueeze(-1)).to(torch.bfloat16)
+    return out.transpose(1, 2) if tp_out else out

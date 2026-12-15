@@ -44,6 +44,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+from vllm_neuron.utils.prefill_pack import pack_size
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -1006,6 +1007,8 @@ class ErgoAttention(nn.Module):
 
     def forward_prefill(self, hidden_states, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
+        if md.get("prefill_query_lens") is not None and self.sliding_window and self.num_kv_heads_per_rank != 1:
+            raise RuntimeError("a packed prefill chunk needs one KV head per core in the sliding-window layers")
         tokens = hidden_states.shape[0]
         cos, sin = self._rope(position_embeddings)
 
@@ -1043,6 +1046,12 @@ class ErgoAttention(nn.Module):
             if prefill_global_flat() and self._flat_prefill_fits(md, tokens):
                 out = self._flat_prefill_out(q, md, prior, tokens)
                 return self._prefill_o_proj(out)
+            if md.get("prefill_query_lens") is not None:
+                raise RuntimeError(
+                    "a packed prefill chunk (VLLM_NEURON_PREFILL_PACK) needs the flat prefill path of the global "
+                    "layers: set VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1 and keep the request tables within the flat "
+                    "key buffer"
+                )
             k_cache, v_cache, fp8_packed = self.k_cache, self.v_cache, self.fp8_packed
             block_tables = md["block_table_tensor"]
             if fp8_packed and _FP8_PREFILL_BF16:
@@ -1068,6 +1077,16 @@ class ErgoAttention(nn.Module):
                 k_scale=self.k_dequant if fp8_packed else None,
                 v_scale=self.v_dequant if fp8_packed else None,
             )
+        elif md.get("prefill_query_lens") is not None and self.sliding_window:
+            # a packed chunk: the rows of several requests, each over the blocks of its own window
+            if self.fp8_packed:
+                raise RuntimeError("a packed prefill chunk needs a BF16 cache in the sliding-window layers")
+            out = _prefill_flat.flat_window_prefill(
+                q, self.k_cache, self.v_cache, md["block_table_tensor"], md["prefill_prior_tokens"],
+                md["prefill_query_lens"], md["block_size"], self.sliding_window, self.scaling / self.k_scale_float,
+            )
+            if self.v_scale_float != 1.0:
+                out = out / self.v_scale_float
         elif kv_segment_size:
             out = NF.segmented_attention(
                 q,
@@ -1131,8 +1150,10 @@ class ErgoAttention(nn.Module):
             tables = tables[:1]
             q_lens = torch.full((1,), tokens, dtype=torch.int64, device=q.device)
             prior = torch.zeros(1, dtype=torch.int64, device=q.device) if prior is None else prior.reshape(-1)[:1]
-        elif prior is None:
-            prior = torch.zeros_like(q_lens)
+        else:
+            prior = md.get("prefill_prior_tokens")
+            if prior is None:
+                prior = torch.zeros_like(q_lens)
         return _prefill_flat.flat_global_prefill(
             q, self.k_cache, self.v_cache, tables, prior, q_lens, md["block_size"],
             self.dcp_group.rank_in_group_tensor, self.dcp_size, self.dcp_group, self.scaling,
@@ -1636,6 +1657,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             raise ValueError(
                 f"layer_types has {len(config.layer_types)} entries for "
                 f"{config.num_hidden_layers} layers"
+            )
+        if pack_size() > 1 and not prefill_global_flat():
+            raise ValueError(
+                "VLLM_NEURON_PREFILL_PACK needs VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1: the global layers read "
+                "several requests' priors in one chunk only through the flat prefill path"
             )
         if os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip():
             logger.warning(

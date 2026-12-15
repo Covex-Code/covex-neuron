@@ -829,6 +829,9 @@ class NeuronWorker(WorkerBase):
             self.device = torch.device(f"neuron:{self.local_rank}")
 
         # Create model runner with vllm_config and device
+        from vllm_neuron.utils.prefill_pack import refuse_v2_runner
+
+        refuse_v2_runner(bool(self.vllm_config.use_v2_model_runner))
         if self.vllm_config.use_v2_model_runner:
             if self.vllm_config.is_mm_encoder_only:
                 from .neuron_mm_encoder_model_runner_v2 import (

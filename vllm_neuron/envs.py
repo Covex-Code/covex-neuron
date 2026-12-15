@@ -84,6 +84,10 @@ if TYPE_CHECKING:
     # scheduler, the runner and the warm-up all read it through resolve_num_batched_tokens_buckets.
     # Unset: the configured buckets only. See vllm_neuron/utils/bucket_utils.py.
     VLLM_NEURON_PREFILL_TAIL_BUCKETS: Optional[str] = None
+    # Several requests in one prefill chunk: the most requests one chunk carries. Unset, empty,
+    # 0 or 1: one request per chunk (stock). Needs the Ergo flat prefill path. See
+    # vllm_neuron/utils/prefill_pack.py.
+    VLLM_NEURON_PREFILL_PACK: Optional[str] = None
     # Give the draft model the target's embedding and LM head before the draft weights load, so
     # the load allocates no placeholder copies of them. Default 0: the placeholders, aliased later.
     # See vllm_neuron/vllm/spec_decode/dflash.py.
@@ -492,6 +496,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Extra prefill row buckets, comma separated; unset or empty adds none.
     "VLLM_NEURON_PREFILL_TAIL_BUCKETS": lambda: (
         os.getenv("VLLM_NEURON_PREFILL_TAIL_BUCKETS", "").strip() or None
+    ),
+    # Most requests in one prefill chunk; unset or empty is one per chunk.
+    "VLLM_NEURON_PREFILL_PACK": lambda: (
+        os.getenv("VLLM_NEURON_PREFILL_PACK", "").strip() or None
     ),
     # The draft takes the target's embedding and LM head before its own weights load; 0 is stock.
     "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: os.getenv(
