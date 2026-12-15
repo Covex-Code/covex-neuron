@@ -53,6 +53,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import (
     ErgoConfig,
+    decode_exact,
     decode_flat,
     embed_dtype,
     head_rows,
@@ -60,6 +61,7 @@ from .config import (
     prefill_global_flat,
     route_local,
 )
+from . import decode_exact as _decode_exact
 from . import decode_opt as _decode_opt
 from . import prefill_flat as _prefill_flat
 from . import reduce as _reduce
@@ -72,6 +74,7 @@ _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 2  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
 _DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (VLLM_NEURON_ERGO_DECODE_FLAT)
+_DCP_EXACT_KEY = "_ergo_dcp_exact_work"  # per-step work lists of the exact decode kernel (VLLM_NEURON_ERGO_DECODE_EXACT)
 # The decode kernel splits the table's slots over the 2 cores of an LNC 2 pair, and each core walks its half in flash tiles of 8,192
 # slots. The loop bound only means something when a core has more than one tile, and the kernel refuses it unless a core's half is a
 # whole number of tiles: the table must be wider than 16,384 slots and a multiple of 16,384.
@@ -1300,6 +1303,7 @@ class ErgoAttention(nn.Module):
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         masks = None
         owner_k = ctx_bound = None
+        exact = False
         # VLLM_NEURON_ERGO_DECODE_FLAT: a one-token row (plain decode, or a verify block run as rows) reads the full-width
         # table with the prior mask built on the chip from its own filled-slot count, and the flash loop stops after the
         # tiles the longest row fills. The graph no longer depends on the context bucket.
@@ -1310,7 +1314,10 @@ class ErgoAttention(nn.Module):
                 masks = self._dcp_verify_masks(positions, attn_metadata, chunks, B, S, block_size, s_prior)
             elif flat:
                 pos_k, owner_k, bound = self._dcp_flat_state(positions, attn_metadata, B, S, block_size)
-                if s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
+                exact = self._decode_exact_applies(block_size, block_table)
+                if exact:
+                    pass  # our kernel takes the rows whole: no loop bound, no calls of 8 rows
+                elif s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
                     ctx_bound = bound
                     heads = self.num_heads_per_rank * self.dcp_size
                     if max(chunks) * heads >= _BOUND_Q_ROWS_LIMIT:
@@ -1339,6 +1346,18 @@ class ErgoAttention(nn.Module):
         if v_cache.dim() == 4:
             v_cache = v_cache.squeeze(1)
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
+
+        if exact:
+            # VLLM_NEURON_ERGO_DECODE_EXACT: our own attention over the rows' own pages (decode_exact.py)
+            out, k_rows, v_rows = self._decode_exact_out(
+                hidden_states.to(self.dtype).view(B, hidden), block_table, pos_k, owner_k, k_cache, v_cache, fp8_kv,
+                block_size, attn_metadata,
+            )
+            if not verify:
+                self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
+            if self.world_size > 1:
+                out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
+            return out
 
         x3 = hidden_states.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
@@ -1374,6 +1393,54 @@ class ErgoAttention(nn.Module):
         if self.world_size > 1:
             out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
         return out
+
+    def _decode_exact_applies(self, block_size: int, block_table) -> bool:
+        """Whether this global layer's flat decode step takes our own kernel (VLLM_NEURON_ERGO_DECODE_EXACT); else the
+        library path stays. One KV head per core, a global layer, and a cache the kernel's page layout fits."""
+        if not decode_exact() or self.sliding_window is not None or self.num_kv_heads_per_rank != 1:
+            return False
+        view = getattr(self, "_kv_view", None)
+        pages = (self._k_store if view is not None else self.k_cache).shape[0]
+        return _decode_exact.eligible(
+            block_size, self.head_dim, self.num_heads_per_rank * self.dcp_size, block_table.shape[1], self.fp8_packed,
+            pages,
+        )
+
+    def _decode_exact_out(
+        self, x, block_table, local_filled, owner, k_cache, v_cache, fp8_kv, block_size, attn_metadata
+    ):
+        """Attention block of one flat decode step on our kernel: returns (output ``[B, hidden]`` before the TP
+        reduction, K rows, V rows for the cache write). See decode_exact.py for the steps."""
+        from vllm_neuron.functional.attention.attention_decode import _torch_rms_norm_heads
+
+        B, D, hpr = x.shape[0], self.head_dim, self.num_heads_per_rank
+        q, k, v = torch.tensor_split(x @ self.qkv_proj_weight, self.qkv_split, dim=-1)
+        q = _torch_rms_norm_heads(q.reshape(B, hpr, D), self.eps, self.q_norm_weight)
+        k = _torch_rms_norm_heads(k.reshape(B, D), self.eps, self.k_norm_weight)
+        v = v.reshape(B, D)
+        if fp8_kv:
+            view = getattr(self, "_kv_view", None)
+            f8 = view[0] if view is not None else self.k_cache.dtype
+            k_rows = (k * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)  # scaled, as the library kernel returns it
+            v_rows = (v * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+            k_new, v_new = k_rows.to(f8).to(self.dtype), v_rows.to(f8).to(self.dtype)  # what the cache will hold
+        else:
+            k_rows, v_rows, k_new, v_new = k, v, k, v
+        qs = (q.float() * (self.scaling / self.k_scale_float)).to(self.dtype)
+        qg = self.dcp_group.all_gather(qs.contiguous(), dim=1) if self.dcp_size > 1 else qs  # [B, Hg, D]
+        # the work list depends on the table and the fills only: the layers of a step share one
+        held = attn_metadata.get(_DCP_EXACT_KEY)
+        if held is None or held[0] is not block_table or held[1] is not local_filled:
+            held = attn_metadata[_DCP_EXACT_KEY] = (block_table, local_filled, {})
+        o, m, l = _decode_exact.partial_attention(
+            qg, k_cache, v_cache, block_table.to(torch.int32), local_filled.reshape(-1), block_size, self.fp8_packed,
+            held[2],
+        )
+        score = torch.einsum("bhd,bd->bh", qg.float(), k_new.float())
+        o, m, l = _decode_exact.add_new_token(o, m, l, score, v_new, owner.reshape(-1))
+        attn = _decode_exact.merge_group(o, m, l, self.dcp_group, self.dcp_size).reshape(B, -1)
+        w_out = self.o_proj_weight / self.v_scale_float
+        return (attn @ w_out).to(self.dtype), k_rows, v_rows
 
     def _attention_decode_call(
         self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv,
