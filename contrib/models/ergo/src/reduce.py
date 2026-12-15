@@ -38,8 +38,9 @@ def describe(world_size: int, num_layers: int, num_dense: int) -> str:
     """One log line naming the accumulation dtype of every reduction per phase (run-log evidence).
 
     Per layer: one attention o_proj reduction, plus the dense MLP reduction (dense layers) or
-    the routed + shared reduction (MoE layers). The embedding reductions are FP32 already
-    (its table and output are FP32) and the DCP combines are inside library kernels.
+    the routed + shared reduction (MoE layers). The embedding reduction is FP32 in both table
+    dtypes (the lookup is cast up before the collective; VLLM_NEURON_ERGO_EMBED_DTYPE=bf16 only
+    stores the table in BF16) and the DCP combines are inside library kernels.
     """
     if world_size == 1:
         return "Ergo reductions: TP world 1, no cross-chip reduction"

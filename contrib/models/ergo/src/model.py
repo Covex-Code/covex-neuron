@@ -51,7 +51,7 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .config import ErgoConfig, last_layer_attn_only
+from .config import ErgoConfig, embed_dtype, last_layer_attn_only
 from . import decode_opt as _decode_opt
 from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
@@ -1416,9 +1416,11 @@ class ErgoModel(nn.Module):
         self.embed_tokens = VocabDimShardedEmbedding(
             vocab_size=config.vocab_size,
             embed_dim=config.hidden_size,
-            dtype=torch.float32,
+            dtype=embed_dtype(),
             tp_group=self.tp_group.device_group,
-        )  # fp32 table, vocab-sharded; the module sets its own loader
+            reduce_dtype=torch.float32,
+        )  # vocab-sharded; the table is FP32 unless VLLM_NEURON_ERGO_EMBED_DTYPE=bf16; the sum over ranks
+        # (one nonzero row plus zeros) and the output are FP32 in both cases; the module sets its own loader
         self.layers = nn.ModuleList(
             [ErgoDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
@@ -1694,14 +1696,16 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
     def _shard_cache_path(self, checkpoint_path: str) -> str | None:
         """Per-rank cache of converted weights (MXFP4->FP8 done once), opt-in
         via VLLM_NEURON_ERGO_SHARD_CACHE=<dir>. Keyed by the checkpoint and the
-        expert FP8 format (VLLM_NEURON_ERGO_EXPERT_FP8), so another checkpoint
-        or format never loads these. Bump _SHARD_LAYOUT when a loader
+        expert FP8 format (VLLM_NEURON_ERGO_EXPERT_FP8) and the embedding dtype
+        (VLLM_NEURON_ERGO_EMBED_DTYPE; the tag of the default FP32 is unchanged), so
+        another checkpoint or format never loads these. Bump _SHARD_LAYOUT when a loader
         changes what it produces."""
         root = os.environ.get("VLLM_NEURON_ERGO_SHARD_CACHE")
         if not root:
             return None
         tag = (
             f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}_{expert_fp8_format()}"
+            f"{'_embbf16' if self.model.embed_tokens.weight.dtype == torch.bfloat16 else ''}"
             f"_{_checkpoint_fingerprint(checkpoint_path)}"
         )
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")

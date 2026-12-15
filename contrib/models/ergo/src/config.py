@@ -21,6 +21,24 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 
 NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
 ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
+EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
+
+
+def embed_dtype() -> torch.dtype:
+    """Storage dtype of the vocabulary embedding table: ``VLLM_NEURON_ERGO_EMBED_DTYPE``
+    = ``fp32`` (default, the checkpoint's own dtype) or ``bf16``. The published Ergo precision
+    policy (row "Embedding": BF16 or FP32, native FP32) allows both. ``bf16`` halves the table
+    (128 -> 64 MiB per TP rank at TP 64); the checkpoint's FP32 values are rounded to BF16 once
+    at load. The sum over ranks stays FP32 (the lookup is cast up before the collective), so the
+    reduction keeps "BF16 input, FP32 accumulation". Read when the model is built: a compiled
+    graph keeps the dtype of its trace. The LM head is BF16 in both modes (policy: must match
+    native)."""
+    raw = os.environ.get(EMBED_DTYPE_ENV, "").strip().lower()
+    if raw in ("", "fp32", "float32"):
+        return torch.float32
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    raise ValueError(f"{EMBED_DTYPE_ENV}={raw!r} must be fp32 or bf16")
 
 
 def last_layer_attn_only() -> bool:
