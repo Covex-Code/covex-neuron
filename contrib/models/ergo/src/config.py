@@ -24,6 +24,7 @@ ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
 EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
 HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
 ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
+PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
 
 
 def _flag(name: str) -> bool:
@@ -45,6 +46,14 @@ def route_local() -> bool:
     """``VLLM_NEURON_ERGO_ROUTE_LOCAL=1``: prefill MoE layers route each core's own token rows and
     gather the routing, not route every row on every core. Off by default. Read when the graph is traced."""
     return _flag(ROUTE_LOCAL_ENV)
+
+
+def prefill_global_flat() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1``: prefill of the global-attention layers gathers the
+    request's local KV blocks once into a flat buffer and runs plain attention with a per-query
+    upper bound (``prefill_flat.py``), not the segmented kernel. Off by default. Read when the
+    graph is traced."""
+    return _flag(PREFILL_GLOBAL_FLAT_ENV)
 
 
 def embed_dtype() -> torch.dtype:
