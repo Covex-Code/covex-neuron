@@ -202,3 +202,124 @@ def test_cli_reads_a_config_file(tmp_path):
     p.write_text(json.dumps({"model_type": "ergo", "num_hidden_layers": 64}))
     assert hb.main(["--config", str(p), "--mem", "0.82"]) == 0
     assert hb.main(["--calibrate"]) == 0
+
+
+# ------------------------------------------------------------------ the profile of the build at ec27f42
+#
+# Device figures copied from the records of the two starts (neuron-monitor report at ready, fullest logical core,
+# bytes per category) and from the driver's counters after the largest shapes; not computed from the tool.
+
+MONITOR_12_12 = dict(constants=224809852, model_code=2373992960, model_shared_scratchpad=603979776,
+                     runtime_memory=17093376, tensors=21175566812)  # build e561879, MEM 0.82
+MONITOR_EC27F42 = dict(constants=224826708, model_code=1655243648, model_shared_scratchpad=603979776,
+                       runtime_memory=17093376, tensors=21177664012)  # build ec27f42, MEM 0.82
+PEAK_EC27F42_GIB = 22.370  # driver peak counter, fullest core, after one 524K prompt, 32 at once, 31 decodes + 1 long
+NEW = "bf16-ec27f42"
+
+
+def _new(mem, **over):
+    s = hb.Settings(cfg=CFG, mem=mem, profile=NEW)
+    for k, v in over.items():
+        setattr(s, k, v)
+    return hb.compute_budget(s, CALIB)
+
+
+def test_only_model_code_differs_between_the_two_builds():
+    same = [k for k in MONITOR_12_12 if k != "model_code"]
+    for k in same:  # within 20 KiB (constants) and 2.1 MB (tensors)
+        assert abs(MONITOR_12_12[k] - MONITOR_EC27F42[k]) < 2.2e6, k
+    assert (MONITOR_12_12["model_code"] - MONITOR_EC27F42["model_code"]) / hb.MIB == pytest.approx(685.4, abs=0.1)
+
+
+def test_default_profile_is_still_the_12_12_build():
+    s = hb.Settings(cfg=CFG, mem=0.82)
+    assert hb.compute_budget(s, CALIB)["profile"] == "bf16"
+    assert hb.compute_budget(s, CALIB)["margin"] / GIB == pytest.approx(0.686, abs=0.001)
+    s.mem = 0.84
+    assert hb.compute_budget(s, CALIB)["margin"] / GIB == pytest.approx(0.206, abs=0.001)
+    assert hb.main(["--mem", "0.84", "--min-margin-gib", "0.5"]) == 1  # the refusal that started the refit
+
+
+def test_old_profile_matches_the_12_12_monitor_within_one_percent_of_the_non_tensor_part():
+    mon = sum(v for k, v in MONITOR_12_12.items() if k != "tensors") / hb.MIB
+    pred, _ = hb.nontensor_mib(CALIB["profiles"]["bf16"], 19)
+    assert abs(pred - mon) < 0.01 * mon  # 3079.2 (failure table) against 3070.7 (monitor at ready)
+
+
+def test_new_profile_reproduces_the_monitor_and_the_peak_of_its_start():
+    res = _new(0.82)
+    mon = sum(MONITOR_EC27F42.values()) / GIB
+    assert (res["tensors"] + res["nontensor"]) / GIB == pytest.approx(mon, abs=0.002)  # 22.053 at ready
+    assert res["total"] / GIB == pytest.approx(PEAK_EC27F42_GIB, abs=0.002)
+    assert res["kv"]["tokens"] == 2332374
+    # the 12-12 profile misses this build by 0.44 GiB at the peak: the reason for the refit
+    old = hb.compute_budget(hb.Settings(cfg=CFG, mem=0.82), CALIB)
+    assert (old["total"] / GIB - PEAK_EC27F42_GIB) > 0.4
+
+
+@pytest.mark.parametrize("mem, blocks, margin, passes", [
+    (0.82, 11046, 1.130, True),
+    (0.83, 12029, 0.890, True),
+    (0.84, 13012, 0.650, True),
+    (0.85, 13995, 0.410, False),  # under the unchanged 0.5 GiB gate
+])
+def test_new_profile_predictions_and_the_unchanged_gate(mem, blocks, margin, passes, capsys):
+    res = _new(mem)
+    assert res["kv"]["num_blocks"] == blocks
+    assert res["margin"] / GIB == pytest.approx(margin, abs=0.002)
+    rc = hb.main(["--mem", str(mem), "--profile", NEW, "--min-margin-gib", "0.5"])
+    assert (rc == 0) == passes
+    assert f"profile: {NEW}" in capsys.readouterr().out
+
+
+def test_each_step_of_mem_costs_exactly_the_kv_pool_step():
+    # The model puts everything but the KV pool at its measured size; a step of MEM moves the pool only.
+    m = [_new(x)["margin"] for x in (0.82, 0.83, 0.84, 0.85)]
+    steps = [(a - b) / GIB for a, b in zip(m, m[1:])]
+    assert all(0.235 < s < 0.245 for s in steps), steps
+
+
+def test_the_peak_growth_term_is_what_keeps_the_prediction_honest():
+    calib = copy.deepcopy(CALIB)
+    calib["profiles"][NEW]["serving_growth_mib"] = 0.0  # a model that stops at 'ready'
+    _, ok = hb.calibrate(calib, CFG, hb.DSPARK_DRAFTER)
+    assert not ok
+    s = hb.Settings(cfg=CFG, mem=0.85, profile=NEW)
+    assert hb.compute_budget(s, calib)["margin"] / GIB > 0.5  # would have passed 0.85 against a measured peak
+    assert hb.compute_budget(s, CALIB)["margin"] / GIB < 0.5
+
+
+def test_calibration_fails_when_the_new_profile_is_the_old_one():
+    calib = copy.deepcopy(CALIB)
+    calib["profiles"][NEW] = copy.deepcopy(CALIB["profiles"]["bf16"])
+    rows, ok = hb.calibrate(calib, CFG, hb.DSPARK_DRAFTER)
+    assert not ok
+    bad = {c["name"] for r in rows if r["run"] == "bf16-ec27f42-0.82" for c in r["checks"] if not c["ok"]}
+    assert {"used at ready", "used at the peak"} <= bad
+
+
+def test_profile_fitted_on_one_start_is_exact_at_its_graph_count_only():
+    prof = CALIB["profiles"][NEW]
+    at19, notes = hb.nontensor_mib(prof, 19)
+    assert notes == [] and at19 == pytest.approx(2385.3, abs=0.05)
+    more, notes_more = hb.nontensor_mib(prof, 22)
+    assert more == pytest.approx(at19 + 3 * prof["graph_mib"]) and "upper bound" in notes_more[0]
+    fewer, notes_fewer = hb.nontensor_mib(prof, 4)
+    assert fewer == at19 and "no credit" in notes_fewer[0]
+    # a profile without fitted_graphs keeps the linear rule of the older profiles
+    lin, _ = hb.nontensor_mib(CALIB["profiles"]["bf16"], 4)
+    assert lin < hb.nontensor_mib(CALIB["profiles"]["bf16"], 19)[0]
+
+
+def test_new_profile_with_more_buckets_costs_more_and_says_so(capsys):
+    base = _new(0.82)
+    wide = _new(0.82, num_seqs_buckets=[1, 2, 4, 8, 16, 32, 64])
+    assert wide["graphs"]["total"] == 22 and wide["notes"]
+    assert (base["margin"] - wide["margin"]) / GIB == pytest.approx(3 * 93.0 / 1024, abs=0.002)
+    narrow = _new(0.82, num_seqs_buckets=[32])
+    assert narrow["margin"] == base["margin"] and narrow["notes"]
+
+
+def test_unknown_profile_names_the_known_ones():
+    with pytest.raises(ValueError, match="bf16-ec27f42"):
+        hb.compute_budget(hb.Settings(cfg=CFG, profile="nope"), CALIB)
