@@ -72,13 +72,13 @@ if TYPE_CHECKING:
     # wrapped. See vllm_neuron/vllm/worker/host_step_trace.py.
     VLLM_NEURON_HOST_TRACE: Optional[str] = None
     # Re-add an evicted request to the runner's persistent batch from numpy arrays kept
-    # from its first add, not from its Python lists. 0 builds the stock InputBatch. See
+    # from its first add, not from its Python lists. Default 0: the stock InputBatch. See
     # vllm_neuron/vllm/worker/neuron_input_batch.py.
-    VLLM_NEURON_INPUT_BATCH_CACHE: bool = True
+    VLLM_NEURON_INPUT_BATCH_CACHE: bool = False
     # The scheduler hands the runner the output tail of a request it does not hold, not a
-    # copy of the whole prompt and output. 0 gives the full copy. See
+    # copy of the whole prompt and output. Default 0: the full copy. See
     # NeuronScheduler._make_cached_request_data.
-    VLLM_NEURON_TAIL_TOKEN_IDS: bool = True
+    VLLM_NEURON_TAIL_TOKEN_IDS: bool = False
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -462,12 +462,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_HOST_TRACE": lambda: os.getenv("VLLM_NEURON_HOST_TRACE") or None,
     # Cached arrays for re-adding an evicted request to the persistent batch; 0 is stock.
     "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: os.getenv(
-        "VLLM_NEURON_INPUT_BATCH_CACHE", "1"
+        "VLLM_NEURON_INPUT_BATCH_CACHE", "0"
     ).strip()
     not in ("0", "false", "False", ""),
     # Output tail, not the whole token list, in the cached-request data; 0 is stock.
     "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: os.getenv(
-        "VLLM_NEURON_TAIL_TOKEN_IDS", "1"
+        "VLLM_NEURON_TAIL_TOKEN_IDS", "0"
     ).strip()
     not in ("0", "false", "False", ""),
     # tp_barrier timeout in seconds (raise for long serial warmups)

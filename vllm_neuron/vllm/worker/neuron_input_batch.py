@@ -17,7 +17,7 @@ the new tail and never rebuilt, unless the list object was replaced or no longer
 The rows written are the same as stock ``add_request`` writes, which the unit test checks
 by comparing every array of both batches.
 
-``VLLM_NEURON_INPUT_BATCH_CACHE=0`` builds the stock ``InputBatch`` again.
+Used with ``VLLM_NEURON_INPUT_BATCH_CACHE=1``; the default (0) builds the stock ``InputBatch``.
 """
 
 from __future__ import annotations

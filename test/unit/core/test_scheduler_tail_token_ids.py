@@ -148,7 +148,7 @@ def test_the_tail_is_a_snapshot(model_dir, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "value, expected", [(None, True), ("1", True), ("0", False), ("false", False)]
+    "value, expected", [(None, False), ("1", True), ("0", False), ("false", False)]
 )
 def test_the_environment_variable(monkeypatch, value, expected):
     from vllm_neuron import envs

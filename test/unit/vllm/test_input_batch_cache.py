@@ -243,7 +243,7 @@ def _kwargs():
     )
 
 
-@pytest.mark.parametrize("value, expected", [(None, True), ("1", True), ("0", False), ("false", False)])
+@pytest.mark.parametrize("value, expected", [(None, False), ("1", True), ("0", False), ("false", False)])
 def test_the_environment_variable(monkeypatch, value, expected):
     from vllm_neuron import envs
 
