@@ -358,3 +358,14 @@ def test_the_row_list_enters_the_compile_cache_key(monkeypatch, clean_env):
     assert on["model_switches"]["VLLM_NEURON_DSPARK_ROWS"] == "32,64,128"
     assert len({base, a, b, c}) == 4
     assert key("32,64,128", method="eagle3")[1] == base  # only DSpark has row graphs
+
+
+def test_only_the_step_just_planned_gets_the_row_to_slot_tensor():
+    """Metadata of another step (jump-forward, warm-up) must not pick up the layout of an earlier verify step."""
+    f = Fake()
+    lay = f._rows_plan_step(np.array([3, 2]), 4, True, False)  # 32 rows
+    got = f._rows_row_req_for(lay.graph_rows, "cpu")
+    assert got is not None and got.tolist() == lay.row_req.tolist()
+    assert f._rows_row_req_for(8, "cpu") is None  # a step of other rows (the layout is stale for it)
+    f._rows_plan_step(np.array([1, 1]), 4, False, False)  # a plain step clears the layout
+    assert f._rows_row_req_for(lay.graph_rows, "cpu") is None

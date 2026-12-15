@@ -3947,6 +3947,7 @@ class NeuronModelRunner(
             padded_num_reqs: The DP-synchronized decode batch bucket, using the max.
             max_decode_ctx_len: max decode context len among DP group
         """
+        self._rows_step = None  # VLLM_NEURON_DSPARK_ROWS: this is not a verify step of the row graphs
         num_reqs = self.input_batch.num_reqs
         jf_max = self.neuron_config.max_jump_forward_tokens
         tokens_per_req = 1 + jf_max
@@ -6029,11 +6030,10 @@ class NeuronModelRunner(
                 )
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
-            if self._rows_step is not None:
+            row_req = self._rows_row_req_for(total_num_scheduled_tokens, self.device)
+            if row_req is not None:
                 # VLLM_NEURON_DSPARK_ROWS: the request slot of each row of the step
-                attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(
-                    self._rows_step, self.device
-                )
+                attn_metadata_i["verify_row_req"] = row_req
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i

@@ -122,6 +122,17 @@ class DSparkRowsRunnerMixin:
         """One new tensor for each KV cache group: the compiled graph refuses a tensor that appears twice."""
         return torch.from_numpy(layout.row_req.astype(np.int64)).to(device)
 
+    def _rows_row_req_for(self, total_tokens: int, device) -> torch.Tensor | None:
+        """The row-to-slot tensor for the metadata of a step of ``total_tokens`` rows, or None.
+
+        Only the step that was just planned has one: another builder of metadata (the jump-forward step, a warm-up)
+        must not pick up the layout of an earlier step, so the row count has to match the graph's.
+        """
+        layout = self._rows_step
+        if layout is None or layout.graph_rows != total_tokens:
+            return None
+        return self._rows_row_req_tensor(layout, device)
+
     def _rows_replicate_params(
         self, per_seq_params: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
     ) -> torch.Tensor | None:
