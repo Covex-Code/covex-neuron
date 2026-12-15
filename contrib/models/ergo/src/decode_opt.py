@@ -19,10 +19,18 @@ Caveats:
 * The runner asks the model only when the server was started without
   ``--optimization-level``. With that option every graph keeps the level it names and this
   switch has no effect (the model logs a warning at construction).
-* Decode NEFFs compiled at another level are separate cache entries: AWS documents the NEFF
-  cache key as including the compiler flags, and the native backend refuses to reuse one graph
-  key with two different argument lists in one process. A cache filled by a server without the
-  switch still serves its prefill NEFFs. Not yet run on a device.
+* Compile cache: give a server with this switch on its own, empty NEFF cache directory
+  (``TORCH_NEURONX_NEFF_CACHE_DIR``) and never share it with a server at another level. The
+  native backend's own source says its NEFF key covers the graph structure and the input and
+  output shapes, not the compiler flags, and that the persistent NEFF cache and the in-process
+  executors use that same key. The decode graph of one batch and context bucket has the same key
+  at every level, so a NEFF compiled at -O2 may be served for an -O3 request, and an -O3 compile
+  may overwrite the -O2 file. Only a key index beside the cache adds the compiler flags, the
+  target and the compiler version. How the C++ library derives the persistent key cannot be read
+  from the installed packages, so this is not settled either way; the model logs a warning
+  whenever the switch is on. Within one process the backend raises if one key is compiled with
+  two argument lists. An empty directory means prefill compiles again too. Not yet run on a
+  device.
 * Read at call time, not at import, so the level can differ between processes of a test.
 """
 

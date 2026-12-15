@@ -1547,9 +1547,13 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
                 "keeps that level.", _decode_opt.ENV_VAR, level,
             )
         else:
-            logger.info(
+            logger.warning(
                 "[ergo] decode graphs compile at -O%d (%s); prefill and the other graphs keep "
-                "the base level.", level, _decode_opt.ENV_VAR,
+                "the base level. The NEFF cache key may not include the compiler flags, so a "
+                "cache directory that holds NEFFs of another level can serve them here or be "
+                "overwritten. Use an empty TORCH_NEURONX_NEFF_CACHE_DIR (now %r) for this level "
+                "only.", level, _decode_opt.ENV_VAR,
+                os.environ.get("TORCH_NEURONX_NEFF_CACHE_DIR", "(unset: backend default)"),
             )
 
     def compiler_args_for(self, graph_type, example_inputs, base):

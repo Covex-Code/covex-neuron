@@ -8,7 +8,13 @@ Checked on CPU, through the runner's own resolver and the libtorch scope the com
    the encoder, an untagged graph and every other tag still get None;
  - the level the base already has gives None (no second list to hash);
  - a wrong value raises, at model construction and at resolve time;
- - --optimization-level given: a warning that the switch has no effect.
+ - --optimization-level given: a warning that the switch has no effect;
+ - switch on without it: one warning that names the NEFF cache directory (a shared directory may
+   serve or overwrite NEFFs of another level);
+ - the model's own __init__ runs the check (tests build the model, so removing the call fails).
+
+Not exercised here: the runner's load_model (it finds the policy by getattr on the model or its
+_orig_mod; the tests rebuild the state it leaves) and any compile.
 """
 
 import logging
@@ -152,13 +158,55 @@ def test_explicit_optimization_level_is_reported_as_overriding_the_switch(monkey
     assert len(warned) == 1 and "no effect" in warned[0].getMessage()
 
 
-def test_switch_on_without_explicit_level_logs_what_it_does(monkeypatch, caplog):
+def test_switch_on_without_explicit_level_warns_about_the_cache_directory(monkeypatch, caplog):
     monkeypatch.setenv(ENV, "3")
+    monkeypatch.setenv("TORCH_NEURONX_NEFF_CACHE_DIR", "/some/o3/cache")
     _engine_config(monkeypatch, explicit=False)
     with caplog.at_level(logging.INFO, logger=M.logger.name):
         M.ErgoForCausalLM._log_decode_opt_level(types.SimpleNamespace())
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert any("-O3" in r.getMessage() for r in caplog.records)
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1
+    assert "-O3" in warned[0] and "empty TORCH_NEURONX_NEFF_CACHE_DIR" in warned[0]
+    assert "/some/o3/cache" in warned[0]
+
+
+def test_warning_names_an_unset_cache_directory(monkeypatch, caplog):
+    monkeypatch.setenv(ENV, "2")
+    monkeypatch.delenv("TORCH_NEURONX_NEFF_CACHE_DIR", raising=False)
+    _engine_config(monkeypatch, explicit=False)
+    with caplog.at_level(logging.INFO, logger=M.logger.name):
+        M.ErgoForCausalLM._log_decode_opt_level(types.SimpleNamespace())
+    assert any("unset" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def _build_model(monkeypatch):
+    """ErgoForCausalLM built by its own __init__ (decoder body, LM head and sampler stubbed)."""
+    from test_ergo_synthetic_acceptance import _build
+
+    return _build(monkeypatch, rejection_sample_method="standard")
+
+
+def test_model_construction_refuses_a_typo_before_weights_load(monkeypatch):
+    monkeypatch.setenv(ENV, "O3")
+    with pytest.raises(ValueError, match=ENV):
+        _build_model(monkeypatch)
+
+
+def test_model_construction_with_the_switch_off_is_silent_and_exposes_the_policy(monkeypatch, caplog):
+    with caplog.at_level(logging.DEBUG, logger=M.logger.name):
+        lm = _build_model(monkeypatch)
+    assert not [r for r in caplog.records if "decode graphs compile" in r.getMessage()]
+    assert lm.compiler_args_for("decode", None, BASE) is None
+
+
+def test_model_built_with_the_switch_on_gives_the_decode_override_and_the_warning(monkeypatch, caplog):
+    monkeypatch.setenv(ENV, "3")
+    _engine_config(monkeypatch, explicit=False)
+    with caplog.at_level(logging.INFO, logger=M.logger.name):
+        lm = _build_model(monkeypatch)
+    assert any(r.levelno == logging.WARNING and "-O3" in r.getMessage() for r in caplog.records)
+    assert lm.compiler_args_for("decode", None, BASE) == [a if a != "-O2" else "-O3" for a in BASE]
+    assert lm.compiler_args_for("prefill", None, BASE) is None
 
 
 def test_switch_off_logs_nothing(monkeypatch, caplog):
