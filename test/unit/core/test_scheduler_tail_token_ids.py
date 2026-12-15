@@ -35,6 +35,9 @@ def run(model_dir, monkeypatch, value, async_mode):
     s = make_scheduler(
         model_dir, async_scheduling=async_mode, prefill_chunks_per_decode_step=1
     )
+    # The V1 runner's scheduler. Another test can leave the runner decision cached as V2,
+    # which sends no token lists at all.
+    s.use_v2_model_runner = False
     steps = []
     real = s.schedule
 
@@ -107,6 +110,7 @@ def test_switch_off_keeps_the_full_copy(model_dir, monkeypatch):
 def test_the_tail_is_a_snapshot(model_dir, monkeypatch):
     monkeypatch.setenv("VLLM_NEURON_TAIL_TOKEN_IDS", "1")
     s = make_scheduler(model_dir, prefill_chunks_per_decode_step=1)
+    s.use_v2_model_runner = False
     s.add_request(make_request("a", tokens(1, 40), 30))
     s.add_request(make_request("b", tokens(2, 900), 3))
     found = None
