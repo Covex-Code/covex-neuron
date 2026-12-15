@@ -170,6 +170,12 @@ if TYPE_CHECKING:
     # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
     # filled). Same math on the same BF16 ring.
     VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # 1 = a DSpark server with an explicit num_seqs_buckets list also gets the small request buckets whose verify
+    # steps stay at 64 rows or fewer (batch x (K + 1)), so a step with few requests does not pad to the largest one.
+    VLLM_NEURON_DSPARK_VERIFY_BUCKETS: int = 0
+    # DSpark drafts per step from the server's max_num_seqs, from a static table of "max_running:K" pairs, for
+    # example "8:7,32:3". "default" = that table; empty = off (K as configured).
+    VLLM_NEURON_DSPARK_K_TABLE: str = ""
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -417,6 +423,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
     ),
+    "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_VERIFY_BUCKETS", "0")
+    ),
+    "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),
