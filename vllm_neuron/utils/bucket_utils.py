@@ -579,6 +579,26 @@ def segmented_prefill_supports_q_len(q_len: int) -> bool:
     return q_len % _ATTENTION_KERNEL_PMAX == 0
 
 
+def flat_decode_requested() -> bool:
+    """True when ``VLLM_NEURON_ERGO_DECODE_FLAT`` is on (1, true or yes).
+
+    The Ergo decode graph then does not depend on the context length, so the runner drops
+    ``decode_context_length_buckets`` and compiles one decode graph per batch size at
+    ``max_model_len``. Off by default.
+
+    Example:
+        >>> flat_decode_requested()  # doctest: +SKIP
+        False
+    """
+    import os
+
+    return os.environ.get("VLLM_NEURON_ERGO_DECODE_FLAT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def validate_decode_context_length_buckets(
     buckets: Any,
     max_model_len: int,
