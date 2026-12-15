@@ -261,6 +261,7 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_HEAD_ROWS",
         "VLLM_NEURON_ERGO_ROUTE_LOCAL",
         "VLLM_NEURON_ERGO_DECODE_FLAT",
+        "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT",
     ):
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):

@@ -51,8 +51,17 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .config import ErgoConfig, decode_flat, embed_dtype, head_rows, last_layer_attn_only, route_local
+from .config import (
+    ErgoConfig,
+    decode_flat,
+    embed_dtype,
+    head_rows,
+    last_layer_attn_only,
+    prefill_global_flat,
+    route_local,
+)
 from . import decode_opt as _decode_opt
+from . import prefill_flat as _prefill_flat
 from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
 from .mxfp4 import expert_fp8_format
@@ -1031,6 +1040,9 @@ class ErgoAttention(nn.Module):
                 raise RuntimeError(
                     "packed FP8 KV cache without dequant scales; set them with set_kv_cache_scales"
                 )
+            if prefill_global_flat() and self._flat_prefill_fits(md, tokens):
+                out = self._flat_prefill_out(q, md, prior, tokens)
+                return self._prefill_o_proj(out)
             k_cache, v_cache, fp8_packed = self.k_cache, self.v_cache, self.fp8_packed
             block_tables = md["block_table_tensor"]
             if fp8_packed and _FP8_PREFILL_BF16:
@@ -1086,10 +1098,46 @@ class ErgoAttention(nn.Module):
                 tp_out=True,
             )
 
+        return self._prefill_o_proj(out)
+
+    def _prefill_o_proj(self, out):
         out = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
             out = _reduce.reduce_scatter(self.tp_group, out, is_decode=False, dim=0)
         return out
+
+    def _flat_prefill_fits(self, md, tokens) -> bool:
+        """Whether the flat key buffer of this chunk fits the library kernel (shapes are static).
+
+        The gathered query heads map to the KV heads by blocks, which holds for one KV head per core (the served
+        layout); any other layout keeps the segmented kernel."""
+        if self.num_kv_heads_per_rank != 1:
+            return False
+        tables = md["block_table_tensor"]
+        n = md["prefill_query_lens"].shape[0] if md.get("prefill_query_lens") is not None else 1
+        return _prefill_flat.eligible(n, tables.shape[1], md["block_size"], self.num_heads_per_rank * self.dcp_size)
+
+    def _flat_prefill_out(self, q, md, prior, tokens):
+        """Global-layer prefill attention over a flat key buffer (``prefill_flat.py``); ``q`` [Nh, S, D].
+
+        One request per chunk unless the metadata carries ``prefill_query_lens`` ([R] rows per request, in
+        order; ``block_table_tensor`` [R, NB] and ``cached_seq_len`` [R] then hold one entry per request).
+        """
+        if self.fp8_packed and (self.k_dequant is None or self.v_dequant is None):
+            raise RuntimeError("packed FP8 KV cache without dequant scales; set them with set_kv_cache_scales")
+        tables = md["block_table_tensor"]
+        q_lens = md.get("prefill_query_lens")
+        if q_lens is None:
+            tables = tables[:1]
+            q_lens = torch.full((1,), tokens, dtype=torch.int64, device=q.device)
+            prior = torch.zeros(1, dtype=torch.int64, device=q.device) if prior is None else prior.reshape(-1)[:1]
+        elif prior is None:
+            prior = torch.zeros_like(q_lens)
+        return _prefill_flat.flat_global_prefill(
+            q, self.k_cache, self.v_cache, tables, prior, q_lens, md["block_size"],
+            self.dcp_group.rank_in_group_tensor, self.dcp_size, self.dcp_group, self.scaling,
+            to_bf16=self._prefill_bf16_cache if self.fp8_packed else None,
+        )
 
     def _dcp_decode_mask(self, positions, attn_metadata, B, S, block_size, s_prior):
         """Prior-slot mask for this rank's interleaved token shard; shared by

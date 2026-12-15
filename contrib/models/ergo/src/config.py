@@ -25,6 +25,7 @@ EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
 HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
 ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
 DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
+PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
 
 
 def _flag(name: str) -> bool:
@@ -55,6 +56,14 @@ def decode_flat() -> bool:
     fills. Off by default. Read when the graph is traced; the runner reads the same variable to drop
     the context buckets."""
     return _flag(DECODE_FLAT_ENV)
+
+
+def prefill_global_flat() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1``: prefill of the global-attention layers gathers the
+    request's local KV blocks once into a flat buffer and runs plain attention with a per-query
+    upper bound (``prefill_flat.py``), not the segmented kernel. Off by default. Read when the
+    graph is traced."""
+    return _flag(PREFILL_GLOBAL_FLAT_ENV)
 
 
 def embed_dtype() -> torch.dtype:
