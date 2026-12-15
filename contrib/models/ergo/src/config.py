@@ -24,6 +24,7 @@ ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
 EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
 HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
 ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
+DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
 
 
 def _flag(name: str) -> bool:
@@ -45,6 +46,15 @@ def route_local() -> bool:
     """``VLLM_NEURON_ERGO_ROUTE_LOCAL=1``: prefill MoE layers route each core's own token rows and
     gather the routing, not route every row on every core. Off by default. Read when the graph is traced."""
     return _flag(ROUTE_LOCAL_ENV)
+
+
+def decode_flat() -> bool:
+    """``VLLM_NEURON_ERGO_DECODE_FLAT=1``: plain decode uses one graph per batch size for every
+    context length. The global layers read a full-width block table and build the prior mask on
+    the chip from each row's own length, and the flash loop stops after the tiles the longest row
+    fills. Off by default. Read when the graph is traced; the runner reads the same variable to drop
+    the context buckets."""
+    return _flag(DECODE_FLAT_ENV)
 
 
 def embed_dtype() -> torch.dtype:

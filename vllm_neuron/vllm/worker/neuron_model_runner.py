@@ -1068,6 +1068,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Parse num_batched_tokens_buckets from config or compute defaults
         # This must happen before InputBatch creation to ensure buffers are sized correctly
         from vllm_neuron.utils.bucket_utils import (
+            flat_decode_requested,
             get_default_kv_segment_size_buckets,
             get_default_num_seqs_buckets,
             resolve_num_batched_tokens_buckets,
@@ -1149,7 +1150,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Parse decode_context_length_buckets — opt-in feature that compiles a
         # 2D bucket grid (batch, seq). Default None preserves today's
         # behavior of compiling decode at max_model_len.
-        if "decode_context_length_buckets" in neuron_config_dict:
+        if flat_decode_requested():
+            # One decode graph per batch size at max_model_len (Ergo flat decode).
+            self.neuron_config.decode_context_length_buckets = None
+            logger.info("Flat decode: decode_context_length_buckets are not used")
+        elif "decode_context_length_buckets" in neuron_config_dict:
             self.neuron_config.decode_context_length_buckets = (
                 validate_decode_context_length_buckets(
                     neuron_config_dict["decode_context_length_buckets"],

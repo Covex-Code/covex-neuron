@@ -51,7 +51,7 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .config import ErgoConfig, embed_dtype, head_rows, last_layer_attn_only, route_local
+from .config import ErgoConfig, decode_flat, embed_dtype, head_rows, last_layer_attn_only, route_local
 from . import decode_opt as _decode_opt
 from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
@@ -62,6 +62,16 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 2  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
+_DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (VLLM_NEURON_ERGO_DECODE_FLAT)
+# The decode kernel splits the table's slots over the 2 cores of an LNC 2 pair, and each core walks its half in flash tiles of 8,192
+# slots. The loop bound only means something when a core has more than one tile, and the kernel refuses it unless a core's half is a
+# whole number of tiles: the table must be wider than 16,384 slots and a multiple of 16,384.
+_FLASH_ROUND_SLOTS = 2 * 8192
+# nkilib 2.34 attention_block_tkg with CP and the loop bound (max_context_len): a call with 128 or more query rows (rows x the 8 heads
+# gathered over the DCP group, so 16 rows at DCP 8) returns NaN, while 15 or fewer rows and the same call without the bound are right
+# (test_nki_sim_decode_flat.py, strict xfail). Such a batch runs in calls of 8 rows (64 query rows) when the bound is used.
+_BOUND_Q_ROWS_LIMIT = 128
+_BOUND_CALL_ROWS = 8
 # Global-layer prefill with a packed FP8 KV cache. On trn2 the KV-parallel segmented
 # kernel's packed-FP8 read gave a degenerate first token for every prompt past the
 # first 256 tokens (2026-12-13), while the same kernel on a BF16 cache is correct.
@@ -439,6 +449,26 @@ def _kernel_call_fits_one_tile(rows: int, q_heads: int, s_prior: int, s_active: 
         return False
     group = max(1, _KERNEL_PMAX // qs)  # QK swap rounds the batch tile down to whole groups
     return per_core <= group or per_core % group == 0
+
+
+def _dcp_row_state(positions, B, S, block_size, W, dcp_group):
+    """A DCP rank's filled slots and its owner gate for each decode row, both float32 [B, 1].
+
+    The cache is dealt out in blocks over the ``W`` DCP ranks. Row b holds ``n`` prior tokens: this rank has
+    ``local_filled`` of them, and the new token goes to the rank on which ``owner`` is 1.
+
+    Example (2 ranks, block 32, a row with 100 prior tokens; blocks 0 and 2 on rank 0, blocks 1 and 3 on rank 1):
+        rank 0 holds tokens 0..31 and 64..95: local_filled 64, owner 0;
+        rank 1 holds tokens 32..63 and 96..99: local_filled 36, owner 1 (token 100 goes to block 3).
+    """
+    n = positions.view(B, S)[:, 0:1].to(torch.float32)  # prior tokens per line
+    R = dcp_group.rank_in_group_tensor.to(torch.float32)
+    vblock = block_size * W
+    full = torch.div(n, vblock, rounding_mode="trunc")
+    rem = n - full * vblock
+    local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
+    owner = torch.div(rem, block_size, rounding_mode="trunc") % W
+    return local_filled, (owner == R).float()
 
 
 def dcp_row_chunks(rows: int, q_heads: int, s_prior: int, s_active: int = 1) -> list[int]:
@@ -1067,27 +1097,37 @@ class ErgoAttention(nn.Module):
         mask = attn_metadata.get(_DCP_MASK_KEY)
         if mask is not None:
             return mask
-        n = positions.view(B, S)[:, 0:1].to(torch.float32)  # prior tokens per line
-        W = self.dcp_size
-        R = self.dcp_group.rank_in_group_tensor.to(torch.float32)
-        vblock = block_size * W
-        full = torch.div(n, vblock, rounding_mode="trunc")
-        rem = n - full * vblock
-        local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
-        owner = torch.div(rem, block_size, rounding_mode="trunc") % W
+        local_filled, owner = _dcp_row_state(positions, B, S, block_size, self.dcp_size, self.dcp_group)
         mask = NF.gen_attention_decode_mask(
             pos_ids=positions.view(1, B * S).to(torch.float32),
             bs=B,
-            q_head=self.num_heads_per_rank * W,
+            q_head=self.num_heads_per_rank * self.dcp_size,
             s_active=S,
             s_prior=s_prior,
             start_pos=None,
             block_len=block_size,
             local_filled_slots=local_filled,
-            dcp_active_mask=(owner == R).float(),
+            dcp_active_mask=owner,
         )
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
+
+    def _dcp_flat_state(self, positions, attn_metadata, B, S, block_size):
+        """Inputs of the flat decode graph, shared by all global layers of a step: the rows' filled slots, the owner
+        gate, and the loop bound ``max_context_len`` (int32 [1]).
+
+        The bound is the same on every rank: the slots the longest row would fill if its block ended on this
+        rank's last block. It never falls below a rank's real fill, so no row loses a key."""
+        state = attn_metadata.get(_DCP_FLAT_KEY)
+        if state is not None:
+            return state
+        local_filled, owner = _dcp_row_state(positions, B, S, block_size, self.dcp_size, self.dcp_group)
+        n = positions.view(B, S)[:, 0:1].to(torch.float32)
+        vblock = block_size * self.dcp_size
+        bound = (torch.div(n + (vblock - 1), vblock, rounding_mode="trunc") * block_size).max()
+        state = (local_filled, owner, bound.to(torch.int32).view(1))
+        attn_metadata[_DCP_FLAT_KEY] = state
+        return state
 
     def _dcp_verify_masks(self, positions, attn_metadata, chunks, B, S, block_size, s_prior):
         """Masks of a verify block of S tokens per request, one per kernel call (``chunks`` requests each).
@@ -1211,13 +1251,28 @@ class ErgoAttention(nn.Module):
         if rows or block:
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         masks = None
+        owner_k = ctx_bound = None
+        # VLLM_NEURON_ERGO_DECODE_FLAT: a one-token row (plain decode, or a verify block run as rows) reads the full-width
+        # table with the prior mask built on the chip from its own filled-slot count, and the flash loop stops after the
+        # tiles the longest row fills. The graph no longer depends on the context bucket.
+        flat = self.dcp_size > 1 and S == 1 and not block and decode_flat()
         if self.dcp_size > 1:
             assert S == 1 or block, "DCP decode takes one token per row"
             if block:
                 masks = self._dcp_verify_masks(positions, attn_metadata, chunks, B, S, block_size, s_prior)
+            elif flat:
+                pos_k, owner_k, bound = self._dcp_flat_state(positions, attn_metadata, B, S, block_size)
+                if s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
+                    ctx_bound = bound
+                    heads = self.num_heads_per_rank * self.dcp_size
+                    if max(chunks) * heads >= _BOUND_Q_ROWS_LIMIT:
+                        # The kernel's loop bound gives NaN once a call holds 128 query rows (see the note at the constant):
+                        # run the batch in calls of _BOUND_CALL_ROWS rows. Rows are independent, so the answer is the same.
+                        chunks = [_BOUND_CALL_ROWS] * (B // _BOUND_CALL_ROWS) + ([B % _BOUND_CALL_ROWS] if B % _BOUND_CALL_ROWS else [])
             else:
                 mask = self._dcp_decode_mask(positions, attn_metadata, B, S, block_size, s_prior)
-            pos_k = None  # the full mask replaces on-chip mask generation
+            if not flat:
+                pos_k = None  # the full mask replaces on-chip mask generation
             # A rank can hold no keys yet (fewer than block * (dcp - 1) tokens):
             # its softmax max is -inf and the merge turns that into NaN. A sink
             # logit of -1e4 gives every rank a finite max and adds exp(-1e4 - m)
@@ -1241,22 +1296,28 @@ class ErgoAttention(nn.Module):
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
             out, K_new, V_new = self._attention_decode_call(
-                x3, cos_k, sin_k, table, masks[0] if masks else mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv
+                x3, cos_k, sin_k, table, masks[0] if masks else mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv,
+                owner_k, ctx_bound,
             )
         else:
-            outs, i = [], 0
+            outs, ks, vs, i = [], [], [], 0
             for c, n in enumerate(chunks):
                 j = i + n
-                part, _, _ = self._attention_decode_call(
+                part, k_part, v_part = self._attention_decode_call(
                     x3[i:j], cos_k[:, i:j], sin_k[:, i:j], table[i:j],
                     masks[c] if masks else (None if mask is None else mask[:, i:j]),
                     None if pos_k is None else pos_k[i:j],
                     None if swa_k is None else swa_k[i:j],
                     sink, k_cache, v_cache, fp8_kv,
+                    None if owner_k is None else owner_k[i:j], ctx_bound,
                 )
                 outs.append(part)
+                ks.append(k_part)
+                vs.append(v_part)
                 i = j
             out = torch.cat(outs, dim=0)
+            if not verify:  # plain decode in chunks (flat decode): the new tokens of every chunk, in row order
+                K_new, V_new = torch.cat(ks, dim=1), torch.cat(vs, dim=0)
         if not verify:  # a verify block already wrote its K/V before the read
             # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
             k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
@@ -1266,8 +1327,14 @@ class ErgoAttention(nn.Module):
             out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
         return out
 
-    def _attention_decode_call(self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv):
-        """One fused decode-attention kernel call (QKV projection, attention, output projection) over x's rows."""
+    def _attention_decode_call(
+        self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv,
+        owner=None, ctx_bound=None,
+    ):
+        """One fused decode-attention kernel call (QKV projection, attention, output projection) over x's rows.
+
+        ``owner`` and ``ctx_bound`` belong to the flat decode graph (mask on the chip from ``pos_k``): the rows'
+        owner gate and the loop bound."""
         return NF.attention_decode(
             X=x,
             X_hidden_dim_actual=self.hidden_size,
@@ -1305,6 +1372,9 @@ class ErgoAttention(nn.Module):
             kv_needs_a2a=False,
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
+            dcp_active_owner=owner,
+            fp8_fused_mask_allowed=owner is not None,
+            max_context_len=ctx_bound,
         )
 
 
