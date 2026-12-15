@@ -277,6 +277,7 @@ class DFlashProposer:
         target_hidden_size: int | None = None,
         target_hidden_pad_groups: int = 1,
         compile_options: dict | None = None,
+        target_model: nn.Module | None = None,
     ) -> None:
         """Load and compile the DFlash draft model.
 
@@ -286,6 +287,10 @@ class DFlashProposer:
                 DFlash supports only the tail-padded layout (1).
             compile_options: Target model's torch.compile options, so the draft
                 NEFF is built with the same compiler args.
+            target_model: The loaded target. Read only with
+                ``VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD=1``: the draft then takes its
+                embedding and LM head before its own weights load, so the load
+                allocates no placeholder copy of either.
 
         Example:
             >>> proposer.load_model(target_hidden_size=4096)
@@ -316,6 +321,7 @@ class DFlashProposer:
             start_layer_idx=target_num_layers,
             target_hidden_size=target_hidden_size,
             compile_options=compile_options,
+            target_model=target_model,
         )
         logger.info("Completed compilation for DFlash draft model.")
 
@@ -481,6 +487,7 @@ class DFlashProposer:
         start_layer_idx: int,
         target_hidden_size: int | None = None,
         compile_options: dict | None = None,
+        target_model: nn.Module | None = None,
     ) -> nn.Module:
         """Compile and load the DFlash model implementation."""
         draft_model_arch = self.draft_model_config.architecture
@@ -515,6 +522,17 @@ class DFlashProposer:
                 neuron_config=neuron_config,
             )
         self.model.num_speculative_tokens = self.num_speculative_tokens
+
+        if (
+            envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD
+            and target_model is not None
+            and not envs.VLLM_NEURON_CPU_COMPILE
+        ):
+            # Still on meta: the draft shares the target's embedding and LM head now,
+            # so the load skips them and the placeholders (one vocabulary-sized table
+            # each, per rank) are never allocated. The later alias is then a no-op.
+            self.model.alias_target_head(target_model)
+            self._target_weights_aliased = True
 
         load_start = time.perf_counter()
         if not envs.VLLM_NEURON_CPU_COMPILE:

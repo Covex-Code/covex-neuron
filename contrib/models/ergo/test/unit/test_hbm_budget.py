@@ -331,3 +331,43 @@ def test_new_profile_refuses_a_drafter_and_flags_fp8_kv():
     res = _new(0.84, kv_dtype="fp8-global")
     assert any("fitted with bf16 KV" in n for n in res["notes"])
     assert not any("fitted with" in n for n in _new(0.84)["notes"])
+
+
+# ---- FP32 audit and the draft placeholder tables -------------------------------------------------------------
+
+MIB = hb.MIB
+
+
+def test_fp32_audit_agrees_with_the_weight_table_it_sits_beside():
+    """Two separate sums over the same modules: the audit's FP32 rows must equal the matching rows of the budget."""
+    rows = {r["name"]: r for r in hb.fp32_resident_bytes(CFG, 64)}
+    w = hb.target_weight_bytes(CFG, 64)
+    assert rows["embedding table"]["bytes"] == w["embedding (fp32, vocab-sharded)"] == 128 * MIB
+    assert rows["norm weights and residual gates"]["bytes"] == w["norms and residual gates (fp32)"]
+    assert rows["rotary tables"]["bytes"] == w["rope tables (fp32 buffers)"]
+    # The expert group of the budget holds FP8 weights plus these three FP32 groups.
+    n_moe, El, H, I = 63, 4, CFG["hidden_size"], CFG["moe_intermediate_size"]
+    fp8 = n_moe * 2 * El * H * I
+    fp32 = sum(rows[n]["bytes"] for n in ("expert scales", "expert output norms"))
+    assert fp8 + fp32 == w["routed experts (fp8 + scales + norm)"]
+
+
+def test_only_the_embedding_has_a_smaller_form_and_the_switch_halves_it():
+    rows = hb.fp32_resident_bytes(CFG, 64)
+    smaller = [r for r in rows if r["bf16_bytes"] is not None]
+    assert [r["name"] for r in smaller] == ["embedding table"]
+    assert smaller[0]["bf16_bytes"] * 2 == smaller[0]["bytes"] == 128 * MIB
+
+
+def test_draft_placeholder_tables_are_two_vocabulary_tables_in_bf16():
+    got = hb.draft_placeholder_bytes(hb.DSPARK_DRAFTER, 64, CFG["vocab_size"], CFG["hidden_size"])
+    assert got == 128 * MIB
+    # The budget counts the same two tables in the drafter's weights.
+    d = hb.drafter_weight_bytes(hb.DSPARK_DRAFTER, 64, CFG["vocab_size"], CFG["hidden_size"])
+    assert d["drafter embedding (bf16 placeholder)"] + d["drafter lm_head (bf16 placeholder)"] == got
+
+
+def test_fp32_audit_cli_prints_the_list(capsys):
+    assert hb.main(["--fp32-audit"]) == 0
+    out = capsys.readouterr().out
+    assert "embedding table" in out and "128.00 MiB" in out and "draft placeholder tables" in out

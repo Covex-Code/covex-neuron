@@ -159,6 +159,49 @@ def target_weight_bytes(cfg: dict, tp: int) -> dict[str, int]:
     return out
 
 
+def fp32_resident_bytes(cfg: dict, tp: int) -> list[dict]:
+    """FP32 tensors the target keeps on one rank, with the bytes a BF16 table would take and what is done.
+
+    Read from the fork's modules, not measured. Every FP32 tensor here is read by the graphs as FP32: the
+    tree holds no BF16 twin of any of them (the router matrix, the projections and the LM head are BF16
+    only). ``bf16_bytes`` is what the tensor would take stored in BF16 (None: it must stay FP32).
+    """
+    H, V, hd = cfg["hidden_size"], cfg["vocab_size"], cfg["head_dim"]
+    n_layers, n_dense = cfg["num_hidden_layers"], cfg["num_dense_blocks"]
+    n_moe = n_layers - n_dense
+    E, I = cfg["num_experts"], cfg["moe_intermediate_size"]
+    El = E // tp
+    f32 = 4
+    return [
+        {"name": "embedding table", "bytes": V * H * f32 // tp, "bf16_bytes": V * H * 2 // tp,
+         "state": "VLLM_NEURON_ERGO_EMBED_DTYPE=bf16 stores it in BF16 (off by default)"},
+        {"name": "norm weights and residual gates", "bytes": n_layers * 8 * H * f32 + H * f32, "bf16_bytes": None,
+         "state": "read as FP32 by the sandwich norms and the gated residual; no twin"},
+        {"name": "expert scales", "bytes": n_moe * (El * I + El * H) * f32, "bf16_bytes": None,
+         "state": "FP32 row scales of the FP8 experts; the kernels read FP32"},
+        {"name": "expert output norms", "bytes": n_moe * El * H * f32, "bf16_bytes": None,
+         "state": "read as FP32; no twin"},
+        {"name": "shared expert output norms", "bytes": n_moe * H * f32, "bf16_bytes": None,
+         "state": "read as FP32; no twin"},
+        {"name": "router bias", "bytes": n_moe * E * f32, "bf16_bytes": None,
+         "state": "the bias picks experts in FP32; no twin"},
+        {"name": "rotary tables", "bytes": 4 * 1024 * (hd // 2) * f32, "bf16_bytes": None,
+         "state": "built once in float64 and kept FP32 so positions to 1M stay exact"},
+    ]
+
+
+def draft_placeholder_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: int) -> int:
+    """Bytes of the two vocabulary tables a DSpark / DFlash draft allocates and then drops for the target's.
+
+    The load allocates them on the device; the alias to the target's embedding and LM head frees them, but that
+    runs after the KV cache is sized, so the pool is sized with them held. VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD=1
+    aliases first, so they are never allocated.
+    """
+    H = dcfg.get("hidden_size", hidden_size)
+    V = dcfg.get("vocab_size", vocab_size)
+    return 2 * V * H * 2 // tp
+
+
 def drafter_weight_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: int) -> dict[str, int]:
     """Parameters of a DSpark drafter on one rank (its embedding and head are bf16 placeholders)."""
     H = dcfg.get("hidden_size", hidden_size)
@@ -554,6 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reserved-headroom-gib", type=float, help="VLLM_NEURON_RESERVED_HEADROOM_GIB")
     p.add_argument("--min-margin-gib", type=float, default=0.0, help="exit 1 unless the margin is at least this")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--fp32-audit", action="store_true",
+                   help="list the FP32 tensors the target keeps per rank, and the draft's placeholder tables")
     return p
 
 
@@ -590,6 +635,17 @@ def main(argv: list[str] | None = None) -> int:
         rows, ok = calibrate(calib, ergo_config(None), DSPARK_DRAFTER)
         print(json.dumps(rows, indent=1) if a.json else render_calibration(rows))
         return 0 if ok else 1
+    if a.fp32_audit:
+        cfg = ergo_config(load_json(a.config) if a.config else None)
+        rows = fp32_resident_bytes(cfg, a.tp)
+        for r in rows:
+            b16 = "-" if r["bf16_bytes"] is None else f"{r['bf16_bytes'] / MIB:8.2f}"
+            print(f"{r['name']:34s} {r['bytes'] / MIB:9.2f} MiB   as BF16 {b16}   {r['state']}")
+        print(f"{'total FP32 per rank':34s} {sum(r['bytes'] for r in rows) / MIB:9.2f} MiB")
+        ph = draft_placeholder_bytes(DSPARK_DRAFTER, a.tp, cfg["vocab_size"], cfg["hidden_size"])
+        print(f"{'draft placeholder tables (BF16)':34s} {ph / MIB:9.2f} MiB   "
+              "freed by VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD=1 (held until the alias otherwise)")
+        return 0
     s, warns = settings_from_args(a)
     res = compute_budget(s, calib)
     if a.json:

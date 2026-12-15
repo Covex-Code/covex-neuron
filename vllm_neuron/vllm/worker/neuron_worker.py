@@ -3111,6 +3111,12 @@ class NeuronWorker(WorkerBase):
         if decode_ctx_buckets is None:
             return [(b, max_model_len) for b in num_seqs_buckets]
 
+        grid = getattr(self.model_runner.neuron_config, "decode_grid_buckets", None)
+        if grid:
+            # Only the named pairs are built and loaded (see resolve_decode_ctx for
+            # the pair a step runs when its own is not named).
+            return [(b, s) for b, s in grid]
+
         ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
         return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
 

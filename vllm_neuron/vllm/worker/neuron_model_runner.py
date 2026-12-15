@@ -1072,6 +1072,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             get_default_num_seqs_buckets,
             resolve_num_batched_tokens_buckets,
             validate_decode_context_length_buckets,
+            validate_decode_grid_buckets,
             validate_kv_segment_size_buckets,
             validate_num_seqs_buckets,
         )
@@ -1159,6 +1160,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             logger.info(
                 "Using decode_context_length_buckets from config: %s",
                 self.neuron_config.decode_context_length_buckets,
+            )
+
+        # decode_grid_buckets: the (batch, ctx) pairs to build. Off unless named.
+        if "decode_grid_buckets" in neuron_config_dict:
+            self.neuron_config.decode_grid_buckets = validate_decode_grid_buckets(
+                neuron_config_dict["decode_grid_buckets"],
+                self.neuron_config.num_seqs_buckets,
+                self.neuron_config.decode_context_length_buckets,
+                self.max_model_len,
+            )
+            logger.info(
+                "Using decode_grid_buckets from config: %s",
+                self.neuron_config.decode_grid_buckets,
             )
 
         # kv_segment_size_buckets: user-provided or default-generated.
@@ -2371,6 +2385,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 target_hidden_size=target_hidden_size,
                 target_hidden_pad_groups=target_hidden_pad_groups,
                 compile_options=self.compile_options,
+                **(
+                    {"target_model": self.model}
+                    if envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD
+                    and isinstance(self.drafter, DFlashProposer)
+                    else {}
+                ),
             )
             self._weight_load_intervals.extend(self.drafter._weight_load_intervals)
             logger.info("Draft model loading complete (moved to device and compiled)")
@@ -5629,6 +5649,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self,
         max_decode_ctx_len: int,
         max_num_draft_tokens: int,
+        batch_bucket: int | None = None,
     ) -> int | None:
         """Pick the ctx-length bucket *boundary* for a non-SWA decode group.
 
@@ -5665,16 +5686,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # plus the K + 1 rows of a verify block.
             block_size = self.vllm_config.cache_config.block_size
             needed_seq += (self._dcp_size - 1) * block_size + max_num_draft_tokens + 1
-        return get_bucket_for_count(
+        ctx_bucket = get_bucket_for_count(
             needed_seq,
             self.neuron_config.decode_context_length_buckets + [self.max_model_len],
         )
+        grid = getattr(self.neuron_config, "decode_grid_buckets", None)
+        if grid and batch_bucket is not None:
+            # Only the named (batch, ctx) graphs are loaded: a pair left out runs
+            # the next larger context named for the same batch bucket.
+            from vllm_neuron.utils.bucket_utils import resolve_decode_ctx
+
+            ctx_bucket = resolve_decode_ctx(grid, batch_bucket, ctx_bucket)
+        return ctx_bucket
 
     def _decode_ctx_blocks_from_max_decode_ctx_len(
         self,
         max_decode_ctx_len: int,
         block_size: int,
         max_num_draft_tokens: int,
+        batch_bucket: int | None = None,
     ) -> int:
         """Pick max_blocks_per_seq for a non-SWA decode group from a max ctx length.
 
@@ -5686,7 +5716,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         contract.
         """
         ctx_bucket = self._decode_ctx_bucket_from_max_decode_ctx_len(
-            max_decode_ctx_len, max_num_draft_tokens
+            max_decode_ctx_len, max_num_draft_tokens, batch_bucket
         )
         # With DCP, each rank stores only ctx_for_blocks / dcp_size tokens.
         dcp_block_size = block_size * max(self._dcp_size, 1)
@@ -5864,6 +5894,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     max_decode_ctx_len=max_decode_ctx_len,
                     block_size=block_size,
                     max_num_draft_tokens=max_num_draft_tokens,
+                    batch_bucket=padded_num_reqs,
                 )
                 if bucket_blocks < blk_table_tensor.shape[1]:
                     # index_select rather than a slice: dynamo guards check
@@ -8071,7 +8102,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     ctx_bucket = None
                     if self._step_max_decode_ctx_len > 0:
                         ctx_bucket = self._decode_ctx_bucket_from_max_decode_ctx_len(
-                            self._step_max_decode_ctx_len, num_spec
+                            self._step_max_decode_ctx_len,
+                            num_spec,
+                            self._step_dummy_draft_batch,
                         )
                     self._dispatch_dummy_draft(self._step_dummy_draft_batch, ctx_bucket)
                 is_decode_server = (
@@ -10285,7 +10318,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 else 0
             )
             ctx_bucket = self._decode_ctx_bucket_from_max_decode_ctx_len(
-                max_decode_ctx_len, max_num_draft_tokens
+                max_decode_ctx_len, max_num_draft_tokens, batch_size
             )
 
         # Make idle rank run JF NEFF if we're running JF NEFF on the DP group.

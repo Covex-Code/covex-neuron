@@ -131,12 +131,13 @@ class DSparkProposer(DFlashProposer):
         start_layer_idx: int,
         target_hidden_size: int | None = None,
         compile_options: dict | None = None,
+        target_model: torch.nn.Module | None = None,
     ) -> torch.nn.Module:
         hf = self.draft_model_config.hf_config
         hf.dspark_window = self.window
         hf.dspark_ring_slots = self.num_slots
         compiled = super().compile_and_load_draft_model(
-            start_layer_idx, target_hidden_size, compile_options
+            start_layer_idx, target_hidden_size, compile_options, target_model
         )
         # super() leaves the uncompiled model in self.model.
         ring_device = (
