@@ -424,3 +424,14 @@ def test_the_counter_wraps_this_scheduler_pool_only(model_dir):
     other = make_scheduler(model_dir, num_blocks=64, waiting_order="hit_first")
     assert s.kv_cache_manager.block_pool._hit_first_version is s._cache_version
     assert not hasattr(other.kv_cache_manager.block_pool, "_hit_first_version")
+
+
+def test_state_of_an_aborted_waiting_request_is_dropped(model_dir):
+    from vllm.v1.request import RequestStatus
+
+    s = blocked_scene(model_dir)
+    started_order(s, 6, until="S")
+    assert "R" in s._skip_needs and "R" in s._arrival
+    s.finish_requests(["R", "S"], RequestStatus.FINISHED_ABORTED)
+    for table in (s._skip_needs, s._arrival, s._hit_memo):
+        assert "R" not in table and "S" not in table, table
