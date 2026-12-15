@@ -107,6 +107,8 @@ from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
 from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gate
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.spec_decode import step_timing
+from vllm_neuron.vllm.worker import host_step_trace
+from vllm_neuron.vllm.worker.neuron_input_batch import make_input_batch
 from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
@@ -1340,6 +1342,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Per-step time split, only when VLLM_NEURON_SPEC_STEP_TIMING names a file prefix.
         step_timing.install(self)
+        # Per-step host time, only when VLLM_NEURON_HOST_TRACE names a file prefix.
+        self._host_step_trace = host_step_trace.install(self)
 
         # InputBatch is initialized in initialize_kv_cache once KV cache groups are known
         self.input_batch = None
@@ -11285,7 +11289,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         # Initialize InputBatch with block_sizes list matching the number of KV cache groups
-        self.input_batch = InputBatch(
+        self.input_batch = make_input_batch(
+            envs.VLLM_NEURON_INPUT_BATCH_CACHE,
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
             max_num_batched_tokens=self.max_num_batched_tokens,
