@@ -40,6 +40,7 @@ from vllm_neuron.utils.bucket_utils import (
     validate_num_seqs_buckets,
 )
 from vllm_neuron.vllm.core.eviction_log import EvictionLog
+from vllm_neuron.vllm.core.hit_first import CacheVersion, move_hit_blocks_to_mru
 from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
@@ -528,7 +529,15 @@ class NeuronScheduler(Scheduler):
             # uncached / boost seconds, so large requests reach the front at
             # different times (waiting_order_age_s is not used).
             # "fcfs" (default) keeps the arrival order.
+            # "hit_first": the request with the deepest cached prefix (HBM plus
+            # host tier) first, arrival order among equals; with
+            # waiting_order_age_s > 0 the aged requests go first and keep that
+            # order among themselves. A request whose KV blocks do not fit may be
+            # passed by others for waiting_skip_s seconds (0: never passed); after
+            # that nothing passes it. The cached blocks of the request about to
+            # start, and of the ones passing it, are kept out of LRU eviction.
             "waiting_order": _scheduler_option(neuron_config, "waiting_order", "fcfs"),
+            "waiting_skip_s": _scheduler_option(neuron_config, "waiting_skip_s", 600.0),
             "waiting_order_age_s": _scheduler_option(
                 neuron_config, "waiting_order_age_s", 0.0
             ),
@@ -539,6 +548,19 @@ class NeuronScheduler(Scheduler):
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
         self._prefix_refreshed_at: float | None = None
+        # waiting_order hit_first: request id -> (cached prefix tokens, cache
+        # version when looked up); the version moves when a block is cached,
+        # evicted or the cache is reset (HBM), or a host chunk is stored or
+        # evicted. Arrival number of each request. Request id -> free blocks it
+        # needed when the KV cache refused it. Last protection pass.
+        self._cache_version = CacheVersion()
+        self._hit_memo: dict[str, tuple[int, tuple[int, int]]] = {}
+        self._arrival_no = 0
+        self._arrival: dict[str, int] = {}
+        self._skip_needs: dict[str, tuple[int, ...]] = {}
+        self._protected: tuple | None = None
+        self.hit_first_blocks_protected = 0
+        self.hit_first_lookups = 0
         self._optional_failed: set[str] = set()
         self.prefix_refresh_blocks_moved = 0
         self._refresh_calls = 0
@@ -636,11 +658,14 @@ class NeuronScheduler(Scheduler):
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
         refresh_s = float(options.get("prefix_refresh_s", 0.0))
         order = str(options.get("waiting_order", "fcfs")).strip().lower()
-        if order not in ("fcfs", "uncached_first", "aged_cost"):
+        if order not in ("fcfs", "uncached_first", "aged_cost", "hit_first"):
             raise ValueError(
-                "waiting_order must be fcfs, uncached_first or aged_cost, "
-                f"got {order!r}"
+                "waiting_order must be fcfs, uncached_first, aged_cost or "
+                f"hit_first, got {order!r}"
             )
+        skip_s = float(options.get("waiting_skip_s", 600.0))
+        if not (skip_s >= 0 and math.isfinite(skip_s)):
+            raise ValueError(f"waiting_skip_s must be >= 0 and finite, got {skip_s}")
         order_boost = float(options.get("waiting_order_boost", 1000.0))
         if not (order_boost > 0 and math.isfinite(order_boost)):
             raise ValueError(
@@ -667,6 +692,7 @@ class NeuronScheduler(Scheduler):
         self.waiting_order = order
         self.waiting_order_age_s = order_age_s
         self.waiting_order_boost = order_boost
+        self.waiting_skip_s = skip_s
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -703,6 +729,16 @@ class NeuronScheduler(Scheduler):
                     "waiting_order_age_s=%g is not used with aged_cost.",
                     self.waiting_order_age_s,
                 )
+        elif self.waiting_order == "hit_first":
+            logger.info(
+                "Waiting requests ordered hit_first when a prefill may start: deepest "
+                "cached prefix first%s; a request the KV cache refused is passed by "
+                "others for at most %g s (waiting_skip_s).",
+                f", after those waiting {self.waiting_order_age_s:g} s or more"
+                if self.waiting_order_age_s
+                else "",
+                self.waiting_skip_s,
+            )
         elif self.waiting_order != "fcfs":
             logger.info(
                 "Waiting requests ordered %s when a prefill may start%s.",
@@ -825,6 +861,9 @@ class NeuronScheduler(Scheduler):
             return
         if self.has_prefill_in_running:
             return
+        if self.waiting_order == "hit_first":
+            self._order_hit_first()
+            return
         manager = self.kv_cache_manager
         now = self._clock()
         fixed, movable = [], []
@@ -889,6 +928,191 @@ class NeuronScheduler(Scheduler):
                 }
             )
 
+    def _hit_first_eligible(self, req) -> bool:
+        """Whether hit_first may move req: not started, not preempted, no grammar
+        wait and not deferred (the same requests the other orders move)."""
+        return (
+            req.num_computed_tokens == 0
+            and req.num_preemptions == 0
+            and not self._is_structured_output_grammar_waiter(req)
+            and req not in self.deferred_waiting
+        )
+
+    def _connector_children(self) -> list:
+        if self.connector is None:
+            return []
+        return getattr(self.connector, "_connectors", None) or [self.connector]
+
+    def _hit_cache_version(self) -> tuple[int, int]:
+        """(HBM prefix cache version, host tier version): changes when the
+        contents of either cache change. Attaches the counter to the current
+        block pools, so a replaced KV cache manager is followed."""
+        self._cache_version.attach_manager(self.kv_cache_manager)
+        host = 0
+        for child in self._connector_children():
+            host += int(getattr(child, "host_cache_version", 0) or 0)
+        return (self._cache_version.value, host)
+
+    def _prefix_hit_tokens(self, req) -> int:
+        """Prompt tokens of req that are cached: the HBM prefix hit plus the
+        host-tier hit past it."""
+        self.hit_first_lookups += 1
+        if not (self._lookup_enabled(req) and req.block_hashes):
+            return 0
+        hbm = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+            req.block_hashes, req.num_tokens - 1
+        )[1]
+        return hbm + self._host_hit_tokens(req, hbm)
+
+    def _within_skip(self, req, now: float) -> bool:
+        """Whether req has waited less than waiting_skip_s: others may still
+        pass it when the KV cache refuses it."""
+        waited = now - self._waiting_seen.get(req.request_id, now)
+        return self.waiting_skip_s > 0 and waited < self.waiting_skip_s
+
+    def _refusal_unmet(self, rid: str) -> bool:
+        """Whether the free blocks are still fewer than the refusal of rid needed."""
+        need = self._skip_needs.get(rid)
+        if need is None:
+            return False
+        return any(free < n for free, n in zip(self._free_kv_blocks(), need))
+
+    def _another_may_pass(self, refused: Request) -> bool:
+        """waiting_order hit_first: whether the KV cache refused ``refused``, it is
+        within waiting_skip_s and another waiting request has not been refused
+        for blocks that are still missing. Then the next step tries that one."""
+        if (
+            not self._hit_first_eligible(refused)
+            or not self._within_skip(refused, self._clock())
+        ):
+            return False
+        for queue in (self.waiting, self.holdback_queue):
+            for req in queue:
+                if (
+                    req is not refused
+                    and self._hit_first_eligible(req)
+                    and not self._refusal_unmet(req.request_id)
+                ):
+                    return True
+        return False
+
+    def _order_hit_first(self) -> None:
+        """waiting_order hit_first: put the waiting requests that have not started
+        in order of the deepest cached prefix (HBM plus host tier), arrival order
+        among equals. Requests waiting waiting_order_age_s or more go first, in the
+        same order among themselves; those waiting twice that go before them, oldest
+        first, so that hits arriving later cannot keep a cold request waiting. A request the KV cache refused, still within
+        waiting_skip_s and with the missing blocks still missing, goes last, so
+        others pass it; after waiting_skip_s it keeps its place and nothing is
+        tried behind it. A request's prefix lookup is kept until the cache version
+        changes."""
+        fixed, movable = [], []
+        for req in self.waiting:
+            (movable if self._hit_first_eligible(req) else fixed).append(req)
+        waiting_ids = {req.request_id for req in self.waiting}
+        self._skip_needs = {
+            rid: need for rid, need in self._skip_needs.items() if rid in waiting_ids
+        }
+        if "ttft_guard" in self._optional_failed:
+            self._track_waiting()
+        if len(movable) < 2:
+            self._hit_memo = {}
+            return
+        now = self._clock()
+        version = self._hit_cache_version()
+        live: dict[str, tuple[int, tuple[int, int]]] = {}
+        for req in movable:
+            entry = self._hit_memo.get(req.request_id)
+            if entry is None or entry[1] != version:
+                entry = (self._prefix_hit_tokens(req), version)
+            live[req.request_id] = entry
+        self._hit_memo = live
+        age = self.waiting_order_age_s
+        seen = self._waiting_seen
+        arrival = self._arrival
+        last = len(arrival) + 1
+        passed = set()
+        for req in movable:
+            rid = req.request_id
+            if rid in self._skip_needs:
+                if not self._refusal_unmet(rid):
+                    del self._skip_needs[rid]
+                elif self._within_skip(req, now):
+                    passed.add(rid)
+
+        def key(req):
+            rid = req.request_id
+            if rid in passed:
+                return (3, 0, arrival.get(rid, last))
+            waited = now - seen.get(rid, now)
+            if age and waited >= 2 * age:
+                # Oldest first: a request that hits keep passing cannot wait longer.
+                return (0, 0, arrival.get(rid, last))
+            return (
+                1 if age and waited >= age else 2,
+                -live[rid][0],
+                arrival.get(rid, last),
+            )
+
+        movable.sort(key=key)
+        self.waiting.clear()
+        self.waiting.extend(fixed + movable)
+        if self._eviction_log is not None:
+            self._eviction_log.note_waiting_order(
+                {
+                    req.request_id: bool(age and now - seen.get(req.request_id, now) >= age)
+                    for req in movable
+                }
+            )
+
+    def _protect_hit_paths(self) -> None:
+        """waiting_order hit_first: keep the cached blocks on the hit path of the
+        request that starts next, and of the requests that were refused and may be
+        passed, out of LRU eviction: they move to the MRU end of the free queue (the
+        next request last). The host chunks of the same hit are marked recently
+        used in the host tier. Nothing is held, the free count does not change.
+        Skipped while neither the waiting requests, the cache contents nor the
+        free count changed since the last pass."""
+        if self.waiting_order != "hit_first" or not self.waiting:
+            return
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return
+        eligible = [req for req in self.waiting if self._hit_first_eligible(req)]
+        if not eligible:
+            return
+        want = [eligible[0]] + [
+            req for req in eligible[1:] if req.request_id in self._skip_needs
+        ]
+        pool = manager.block_pool
+        stamp = (
+            tuple(req.request_id for req in want),
+            self._hit_cache_version(),
+            pool.free_block_queue.num_free_blocks,
+        )
+        if stamp == self._protected:
+            return
+        hits = []
+        touchers = [
+            touch
+            for touch in (
+                getattr(child, "touch_host_hit", None)
+                for child in self._connector_children()
+            )
+            if callable(touch)
+        ]
+        for req in want:
+            if not (self._lookup_enabled(req) and req.block_hashes):
+                continue
+            blocks, hbm_tokens = manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )[:2]
+            hits.append(blocks)
+            for touch in touchers:
+                touch(req, hbm_tokens)
+        self.hit_first_blocks_protected += move_hit_blocks_to_mru(pool, hits)
+        self._protected = stamp
+
     def _refresh_waiting_prefixes(self) -> None:
         """prefix_refresh_s: move the free cached blocks of every waiting
         request's prompt prefix to the MRU end of the free queue, the request at
@@ -908,14 +1132,12 @@ class NeuronScheduler(Scheduler):
             return
         started = time.perf_counter()
         pool = manager.block_pool
-        queue = pool.free_block_queue
-        # block_id -> block, in the order they go back to the queue. Requests can
-        # share prefix blocks (system prompt, a parent's context): such a block
-        # is taken off the queue once and ends where the request nearest the
-        # head puts it. Every lookup runs first and the queue is changed only
+        # Requests can share prefix blocks (system prompt, a parent's context): such
+        # a block is taken off the queue once and ends where the request nearest
+        # the head puts it. Every lookup runs first and the queue is changed only
         # after all of them, so a failing lookup leaves the queue as it was.
-        moved: dict[int, object] = {}
-        for req in reversed(list(self.waiting)):
+        hits = []
+        for req in self.waiting:
             if (
                 req.num_computed_tokens
                 or not req.block_hashes
@@ -924,24 +1146,12 @@ class NeuronScheduler(Scheduler):
                 continue
             # HBM blocks only: a host-tier hit is loaded into new blocks at admission,
             # so there is nothing in the free queue to protect for it.
-            hit = manager.coordinator.find_longest_cache_hit(
-                req.block_hashes, req.num_tokens - 1
+            hits.append(
+                manager.coordinator.find_longest_cache_hit(
+                    req.block_hashes, req.num_tokens - 1
+                )[0]
             )
-            blocks_per_group = hit[0]
-            for group in blocks_per_group:
-                for block in reversed(group):
-                    if (
-                        block.ref_cnt == 0
-                        and not block.is_null
-                        and getattr(block, "pool", None) in (None, pool)
-                    ):
-                        moved.pop(block.block_id, None)
-                        moved[block.block_id] = block
-        if moved:
-            for block in moved.values():
-                queue.remove(block)
-            queue.append_n(list(moved.values()))
-            self.prefix_refresh_blocks_moved += len(moved)
+        self.prefix_refresh_blocks_moved += move_hit_blocks_to_mru(pool, hits)
         # prefix_refresh_s refreshes blocks of the global pool only (not the split sliding pool).
         # Its cost on the scheduler thread, logged once a minute.
         self._refresh_calls += 1
@@ -1030,7 +1240,7 @@ class NeuronScheduler(Scheduler):
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
             "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
-            "waiting_order_age_s=%g waiting_order_boost=%g",
+            "waiting_order_age_s=%g waiting_order_boost=%g waiting_skip_s=%g",
             self._control_file,
             new[0],
             self._diag_state(),
@@ -1042,6 +1252,7 @@ class NeuronScheduler(Scheduler):
             self.waiting_order,
             self.waiting_order_age_s,
             self.waiting_order_boost,
+            self.waiting_skip_s,
         )
         self._log_scheduler_options()
 
@@ -1387,6 +1598,8 @@ class NeuronScheduler(Scheduler):
                     "jump-forward decoding is enabled (max_jump_forward_tokens="
                     f"{self.max_jump_forward_tokens})."
                 )
+        self._arrival_no += 1
+        self._arrival[request.request_id] = self._arrival_no
         super().add_request(request)
 
     def _free_request(self, request, delay_free_blocks: bool = False):
@@ -1400,6 +1613,9 @@ class NeuronScheduler(Scheduler):
 
         TODO(vLLM PR #40695): remove this override (see __init__).
         """
+        self._arrival.pop(request.request_id, None)
+        self._skip_needs.pop(request.request_id, None)
+        self._hit_memo.pop(request.request_id, None)
         # clear jf tokens at req_id for removed request.
         self._pending_jf_tokens.pop(request.request_id, None)
         self._resumed_prefill_end.pop(request.request_id, None)
@@ -2167,6 +2383,8 @@ class NeuronScheduler(Scheduler):
             need = (free[0] + shortfall,) + (0,) * (len(free) - 1)
         self._refused_prefill = request
         self._refused_prefill_need = need
+        if self.waiting_order == "hit_first":
+            self._skip_needs[request.request_id] = need
         if not self._prefill_refusal_warned:
             logger.warning(
                 "Prefill deferred: the KV cache has too few free blocks for the "
@@ -2224,7 +2442,12 @@ class NeuronScheduler(Scheduler):
             and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and any(free < blocks for free, blocks in zip(self._free_kv_blocks(), need))
         ):
-            return True
+            # hit_first: another waiting request may go ahead of the refused one
+            # for waiting_skip_s; the refusal stays recorded.
+            return not (
+                self.waiting_order == "hit_first"
+                and self._another_may_pass(request)
+            )
         self._refused_prefill = None
         self._refused_prefill_need = None
         return False
@@ -2852,6 +3075,8 @@ class NeuronScheduler(Scheduler):
             order_started = time.perf_counter()
             self._run_optional("waiting_order", self._order_waiting)
             self._step_trace.note_order_waiting(time.perf_counter() - order_started)
+        if self.waiting_order == "hit_first":
+            self._run_optional("hit_first_protect", self._protect_hit_paths)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
