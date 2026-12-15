@@ -212,6 +212,17 @@ def test_the_caller_keeps_its_lists():
     assert s.block_ids is blocks and all(type(ids) is list for ids in blocks)
 
 
+def test_logits_processors_get_the_prompt_list_not_the_cached_array():
+    for cls in (InputBatch, nib.NeuronInputBatch):
+        batch = _batch(cls)
+        s = _state(0, 64, 4)
+        prompt = s.prompt_token_ids
+        batch.add_request(s)
+        index, _, handed, outputs = batch.batch_update_builder.added[-1]
+        assert index == 0 and handed is prompt and type(handed) is list, cls
+        assert outputs is s.output_token_ids
+
+
 def test_the_switch_off_builds_the_stock_class():
     assert type(nib.make_input_batch(False, **_kwargs())) is InputBatch
     assert type(nib.make_input_batch(True, **_kwargs())) is nib.NeuronInputBatch

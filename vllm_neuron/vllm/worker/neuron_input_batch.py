@@ -119,9 +119,15 @@ class NeuronInputBatch(InputBatch):
                 else ids
                 for g, ids in enumerate(block_ids)
             )
-            return super().add_request(request)
+            index = super().add_request(request)
         finally:
             request.prompt_token_ids, request.block_ids = prompt, block_ids
+        # Stock hands the logits processors the request's own prompt list; they keep it
+        # until the next batch update, so give them that list and not the cached array.
+        added = self.batch_update_builder.added
+        if added and added[-1][0] == index and added[-1][2] is not prompt:
+            added[-1] = (added[-1][0], added[-1][1], prompt, added[-1][3])
+        return index
 
 
 def make_input_batch(enabled: bool, **kwargs: Any) -> InputBatch:
