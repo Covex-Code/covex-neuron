@@ -239,6 +239,25 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_DECODE_OPT_LEVEL` | unset | `1`, `2` or `3` compiles only the plain decode graphs (every decode batch and context bucket) at that neuronx-cc `-O` level; prefill and every other graph keep the server's base level (`-O2` on the native route). Unset: the compiler arguments are unchanged. No effect when the server is started with `--optimization-level`. Any other value is refused at start. Needs its own empty NEFF cache directory (`TORCH_NEURONX_NEFF_CACHE_DIR`), never shared with a server at another level: the backend's source says the NEFF key covers graph and shapes, not the compiler flags, so an `-O2` NEFF in a shared directory may be served for the `-O3` decode graph or be overwritten by it (not settled from the installed code; the model logs a warning whenever the switch is on). With an empty directory prefill compiles again too. Compile time: 18 of the 19 trace jobs of a full server are decode graphs (6 batch sizes x 3 context buckets) and all of them change, so expect a cold compile (the 19-job parallel trace took about 2,365 to 2,411 s on a cold start of this model and about 746 to 786 s with a warm cache, at the base level); the compiler's own help says `-O3` can cost more compile time and memory, and an `-O3` compile of the largest decode graphs may fail. Not yet run on a device ([src/decode_opt.py](src/decode_opt.py)) |
 | `VLLM_NEURON_ERGO_EMBED_DTYPE` | `fp32` | Storage dtype of the vocabulary embedding table: `fp32` (the checkpoint's own dtype) or `bf16`. Both are allowed for the embedding by the precision policy; the LM head is BF16 either way. `bf16` rounds the checkpoint's FP32 values to BF16 once at load and stores the table in half the bytes (128 -> 64 MiB per rank at TP 64). The lookup is cast to FP32 before the embedding collective, so the sum over ranks and the stream into the layers are FP32 in both modes ("BF16 input, FP32 accumulation" holds without argument, and the collective sends the same bytes as before; the cost against a BF16 collective is at most 0.1 % of a prefill chunk by estimate, not measured). Changes the graphs (a new compile) and the output by the one rounding, so run the golden gate before serving with it. The converted-weight cache of the two modes is kept apart, and the switch is part of the compile-cache fingerprint (`model_switches`, present only while set), so a precompile package of the other mode is not restored. The DSpark drafter borrows this table and runs its own lookup in the table dtype, then casts to BF16 (`vllm_neuron/model/qwen3/dspark_model.py`): it gets the same BF16 values in both modes; acceptance not measured |
 
+### Host time between steps
+
+Where host time goes with decode and prefill steps interleaved at 64 requests of 125,000 tokens (block 16, chunk 2,048,
+DCP 8: 977 block ids per request and KV group), measured on a CPU, not on a device. Median of the steps of each kind, in
+milliseconds, with the switch off and on:
+
+| Part | Off | On | Switch |
+|---|---|---|---|
+| `schedule()`, prefill step | 3.15 | 0.20 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| `schedule()`, decode step | 7.68 | 0.20 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| `schedule()`, decode step, p90 | 14.72 | 0.29 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| Runner: re-add of 64 evicted requests (one prefill/decode switch) | 111.2 | 2.3 | `VLLM_NEURON_INPUT_BATCH_CACHE` |
+
+Reproduce with `benchmarks/agentx/host_gap_scheduler.py` and `benchmarks/agentx/host_gap_batch.py`. Not changed and still
+there: building the request (prompt block hashing, SHA-256) costs about 13 ms per 125,000-token prompt in the engine
+process, before any step; and the runner waits for the last step's tokens on the host when the batch changes (a prefill/decode switch), unless the
+in-graph input reorder is usable; `VLLM_NEURON_HOST_TRACE` shows that wait as `materialize_ms`. Both need a device run to
+judge.
+
 ### Layer trace: where two runs first differ
 
 To find the first layer and stage where two device runs of the same prompt disagree (for example FP8 against BF16
