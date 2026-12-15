@@ -2758,8 +2758,9 @@ class NeuronPlatform(Platform):
         """Refuse VLLM_NEURON_KV_SPLIT_POOL=1 with a configuration it cannot serve.
 
         The split pool (see ``patches/split_kv_pool_patch.py``) needs FP8 global layers
-        with BF16 sliding layers, and refuses a KV connector (offloading, NIXL), Model
-        Runner V2 and speculative decoding. With the flag unset this does nothing.
+        with BF16 sliding layers. It covers the CPU offloading connector (sync copy mode,
+        DCP above 1) and refuses any other KV connector (NIXL), Model Runner V2 and
+        speculative decoding. With the flag unset this does nothing.
 
         Raises:
             ValueError: For any refused case, with the cause.

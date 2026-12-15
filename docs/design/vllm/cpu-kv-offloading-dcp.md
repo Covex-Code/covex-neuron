@@ -840,7 +840,12 @@ step stall; the lock limits of a 64-rank host.
   with the offloading connector it is refused at start-up (`_validate_dcp_offloading_config`): the connector's tests
   cover plain decode only, and neither the K/V rows a rejection leaves behind nor the per-request draft ring are known
   to a copy job. Offloading is for the BF16 path without speculation.
-- The split KV pool refuses every connector (its two block pools overlap in id space, a connector addresses one).
+- The split KV pool (`VLLM_NEURON_KV_SPLIT_POOL=1`) works with this connector in sync mode (`batched_copy` on or
+  off) with DCP above 1; async mode, DCP 1 and other connectors are refused at start-up. Its two block pools both
+  number blocks from 0, so the scheduler side of the connector turns each block id into a unique one before the
+  offloading scheduler sees it (a global id as it is, a sliding id plus G, the null block stays 0) and the worker turns
+  it back per group before it copies. The regions of the two pools share host pages, so the host tier is the size of
+  the unsplit one. No new switch.
 - Transfer totals at info level, per worker and direction: jobs, blocks, device calls, MiB, copy time, the time a
   load waited for the KV writers (async: the gate wait), and the cost per block, per MiB and per call. One line per
   direction every 30 s while jobs run (the interval since the last line) and the totals at shutdown. They answer what
