@@ -2,12 +2,16 @@
 """CPU end-to-end test of DSpark on the served stack, through the real vLLM engine (``VLLM_NEURON_DSPARK_STACK=1``).
 
 The tiny random-weight Ergo of ``ergo_tiny_ckpt`` (TP 2, DCP 2, KV block 32, so one DCP stride is 64 tokens) runs
-with everything the served server turns on, in two engines over the same requests in the same order:
+with everything the served server turns on, in three engines over the same requests in the same order:
 
   * ``plain``: no speculation (the reference);
   * ``k7``: DSpark, 7 drafts per step, with a drafter whose Markov head follows the target's own greedy bigrams
     (``ergo_tiny_dspark_ckpt``), so several drafts are accepted per step and a rejection falls in the middle of a
-    block. ``ERGO_E2E_DSPARK_STACK_RUNS=plain,k7,k3`` adds ``k3`` (a random drafter: nothing is accepted).
+    block;
+  * ``k7_rows``: the same drafter with ``VLLM_NEURON_DSPARK_ROWS=16``, so four decoding requests share 16 verify rows
+    (``k7`` gives them 32) and their blocks have unequal lengths.
+
+``ERGO_E2E_DSPARK_STACK_RUNS=plain,k7,k3`` picks the engines; ``k3`` is a random drafter (nothing is accepted).
 
 Both engines have: the FP8 global KV with the BF16 sliding KV in a split pool (``VLLM_NEURON_KV_SPLIT_POOL``), the
 host KV tier through the offloading connector in the batched sync copy mode (every copied block read back and
@@ -68,8 +72,10 @@ MAX_TOKENS = dspark_e2e.MAX_TOKENS
 HOST_BYTES = 256 << 20
 OUT = e2e.OUT
 
-RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k3": (3, "random")}
-RUN_NAMES = [r for r in os.environ.get("ERGO_E2E_DSPARK_STACK_RUNS", "plain,k7").split(",") if r]
+RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k7_rows": (7, "bigram"), "k3": (3, "random")}
+RUN_NAMES = [r for r in os.environ.get("ERGO_E2E_DSPARK_STACK_RUNS", "plain,k7,k7_rows").split(",") if r]
+ROW_BUDGET = 16
+RUN_ENV = {"k7_rows": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET)}}
 
 STACK_ENV = {
     "VLLM_NEURON_FP8_KV_CARRIER": "separate_fp8",
@@ -162,7 +168,7 @@ def _run_engine(name, ckpt, draft_dir, k) -> dict:
     import ergo_neuron.moe as ergo_moe
     from vllm_neuron.vllm.patches import split_kv_pool_patch as sp
 
-    env = dict(e2e._ENV_OVERRIDES) | STACK_ENV
+    env = dict(e2e._ENV_OVERRIDES) | STACK_ENV | RUN_ENV.get(name, {})
     if os.environ.get("ERGO_E2E_MOE_REFERENCE") == "1":
         env["VLLM_NEURON_ERGO_MOE_REFERENCE"] = "1"
     os.makedirs(OUT, exist_ok=True)
@@ -306,7 +312,7 @@ def _flow(runs, name, flow):
 
 
 def _spec_runs(runs):
-    return [n for n in ("k7", "k3") if n in runs]
+    return [n for n in ("k7", "k7_rows", "k3") if n in runs]
 
 
 @pytest.mark.parametrize("flow", ["wave", "host"])
@@ -340,13 +346,24 @@ def test_the_stack_really_ran(runs):
         assert run["_probes"], f"{name}: no probe answered"
 
 
-def test_the_drafter_proposed_and_the_target_accepted(runs):
-    if "k7" not in runs:
-        pytest.skip("k7 not selected")
+def test_the_row_budget_was_kept_and_shared(runs):
+    if "k7_rows" not in runs:
+        pytest.skip("k7_rows not selected")
+    for rank, probe in enumerate(runs["k7_rows"]["_probes"] or []):
+        assert probe["exact_rows"] == ROW_BUDGET, f"worker {rank}: widest step {probe['exact_rows']} rows"
+    wave = runs["k7_rows"]["_counters"]["wave"]
+    drafts, tokens = wave["vllm:spec_decode_num_drafts"], wave["vllm:spec_decode_num_draft_tokens"]
+    assert 0 < tokens < 7 * drafts, f"{tokens} draft tokens in {drafts} drafts: no block was cut to fit the budget"
+
+
+@pytest.mark.parametrize("name", ["k7", "k7_rows"])
+def test_the_drafter_proposed_and_the_target_accepted(runs, name):
+    if name not in runs:
+        pytest.skip(f"{name} not selected")
     drafts = accepted = 0
-    for flow, c in runs["k7"].get("_counters", {}).items():
+    for flow, c in runs[name].get("_counters", {}).items():
         drafts += c.get("vllm:spec_decode_num_drafts", 0)
         accepted += c.get("vllm:spec_decode_num_accepted_tokens", 0)
-        print(f"[k7] {flow}: {c}")
+        print(f"[{name}] {flow}: {c}")
     assert drafts > 0, "no draft step ran"
     assert accepted > 0, "the target accepted no draft: the verify path was not exercised past the first row"
