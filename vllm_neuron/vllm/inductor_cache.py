@@ -272,6 +272,11 @@ def _model_graph_switches() -> dict[str, str]:
     if pack_size() > 1:
         # a packed prefill graph takes one request slot per request of the chunk: another graph shape
         switches["VLLM_NEURON_PREFILL_PACK"] = str(pack_size())
+    from vllm_neuron.utils import dspark_stack
+
+    if dspark_stack.enabled():
+        # DSpark with packed prefill or the split pool: the drafter's prefill graph takes one slot per packed request
+        switches[dspark_stack.ENV] = "1"
     if os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower() == "block":
         # a DSpark verify block as requests of K + 1 tokens: another decode graph; "rows" (the default) is not listed
         switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = "block"

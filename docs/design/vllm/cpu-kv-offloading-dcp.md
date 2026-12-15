@@ -844,7 +844,9 @@ step stall; the lock limits of a 64-rank host.
   number blocks from 0, so the scheduler side of the connector turns each block id into a unique one before the
   offloading scheduler sees it (a global id as it is, a sliding id plus G, the null block stays 0) and the worker turns
   it back per group before it copies. The regions of the two pools share host pages, so the host tier is the size of
-  the unsplit one. No new switch.
+  the unsplit one. No new switch. With DSpark (`VLLM_NEURON_DSPARK_STACK=1`) the same holds: the rejected rows of a
+  verify step are rolled back by the scheduler in both pools, and only confirmed full blocks are stored
+  (`test/unit/vllm/test_offloading_split_pool_spec.py`).
 - Transfer totals at info level, per worker and direction: jobs, blocks, device calls, MiB, copy time, the time a
   load waited for the KV writers (async: the gate wait), and the cost per block, per MiB and per call. One line per
   direction every 30 s while jobs run (the interval since the last line) and the totals at shutdown. They answer what

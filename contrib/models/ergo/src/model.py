@@ -76,6 +76,7 @@ _SHARD_LAYOUT = 2  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
 _DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (VLLM_NEURON_ERGO_DECODE_FLAT)
 _DCP_EXACT_KEY = "_ergo_dcp_exact_work"  # per-step work lists of the exact decode kernel (VLLM_NEURON_ERGO_DECODE_EXACT)
+_DCP_ROWS_TABLE_KEY = "_ergo_dcp_verify_rows_table"  # per-step table of a verify step's rows (with VLLM_NEURON_ERGO_DECODE_EXACT)
 # The decode kernel splits the table's slots over the 2 cores of an LNC 2 pair, and each core walks its half in flash tiles of 8,192
 # slots. The loop bound only means something when a core has more than one tile, and the kernel refuses it unless a core's half is a
 # whole number of tiles: the table must be wider than 16,384 slots and a multiple of 16,384.
@@ -420,6 +421,22 @@ def verify_attn_mode() -> str:
     if mode not in ("rows", "block"):
         raise ValueError(f"VLLM_NEURON_ERGO_VERIFY_ATTN must be 'rows' or 'block', got {mode!r}")
     return mode
+
+
+def warn_block_verify_with_flat() -> bool:
+    """Log (and return True) when ``VLLM_NEURON_ERGO_DECODE_FLAT=1`` meets ``VLLM_NEURON_ERGO_VERIFY_ATTN=block``.
+
+    A plain decode step is then flat, but a DSpark verify block keeps the mask of the whole table width: the flat
+    step builds its mask on the chip from one-token rows only. The default ``rows`` form serves verify steps through
+    the flat path and, with ``VLLM_NEURON_ERGO_DECODE_EXACT=1``, through the exact kernel."""
+    if not (decode_flat() and verify_attn_mode() == "block"):
+        return False
+    logger.warning(
+        "[ergo] VLLM_NEURON_ERGO_DECODE_FLAT=1 with VLLM_NEURON_ERGO_VERIFY_ATTN=block: a plain decode step is flat, "
+        "but a DSpark verify block keeps the mask of the whole table width, without the flat or exact gain. "
+        "VLLM_NEURON_ERGO_VERIFY_ATTN=rows (the default) serves verify steps through both."
+    )
+    return True
 
 
 # nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
@@ -1295,7 +1312,7 @@ class ErgoAttention(nn.Module):
         if verify:
             self._write_block_kv(hidden_states, slot_mapping, block_size)
         if rows:
-            block_table = block_table.repeat_interleave(S, dim=0)
+            block_table = self._verify_rows_table(attn_metadata, block_table, S)
             B, S = B * S, 1
 
         cos, sin = self._rope(position_embeddings)
@@ -1415,6 +1432,21 @@ class ErgoAttention(nn.Module):
         if self.world_size > 1:
             out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
         return out
+
+    def _verify_rows_table(self, attn_metadata, block_table, S: int):
+        """Block table of a verify step's one-token rows: each request's table once for each of its ``S`` rows.
+
+        With VLLM_NEURON_ERGO_DECODE_EXACT=1 the table is built once for the step and the global layers share the
+        object, because the exact kernel keeps its work list for as long as the table object stays the same (see
+        ``_decode_exact_out``): every row then reads its own request's pages from a list built once per step, not
+        once per layer. Without the switch each layer builds its own, as before."""
+        if not decode_exact():
+            return block_table.repeat_interleave(S, dim=0)
+        key = f"{_DCP_ROWS_TABLE_KEY}_{S}"
+        held = attn_metadata.get(key)
+        if held is None or held[0] is not block_table:
+            held = attn_metadata[key] = (block_table, block_table.repeat_interleave(S, dim=0))
+        return held[1]
 
     def _decode_exact_applies(self, block_size: int, block_table) -> bool:
         """Whether this global layer's flat decode step takes our own kernel (VLLM_NEURON_ERGO_DECODE_EXACT); else the
@@ -1731,6 +1763,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
                 "VLLM_NEURON_PREFILL_PACK needs VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1: the global layers read "
                 "several requests' priors in one chunk only through the flat prefill path"
             )
+        warn_block_verify_with_flat()
         if os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip():
             logger.warning(
                 "[ergo] VLLM_NEURON_ERGO_NUM_LAYERS is set: building only the first %d decoder "

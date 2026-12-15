@@ -1161,3 +1161,101 @@ def test_the_equality_check_sees_a_broken_verifier_at_a_smaller_k(tmp_path, monk
     assert set(accept_lens) == {2}
     with pytest.raises(AssertionError, match="differs from plain greedy"):
         _assert_matches_plain(seqs, greedy)
+
+
+# -- a packed prefill chunk (VLLM_NEURON_PREFILL_PACK) --------------------------------------------------------------
+
+
+def _packed_prefill(m, reqs, slots, pad_rows=3):
+    """One prefill chunk of several requests, laid out as the runner does: the rows of the requests one after
+    another, the padding rows last, the sampled rows padded to ``slots`` by repeating the last real row, and the
+    ring slot of an empty request slot the scratch slot. Returns (drafts [slots, K], base logits)."""
+    n = len(reqs)
+    pos, aux, last = [], [], []
+    for r in reqs:
+        for p, a in r.rows:
+            pos.append(p)
+            aux.append(a)
+        last.append(len(pos) - 1)
+    g = torch.Generator().manual_seed(98)
+    for _ in range(pad_rows):  # bucket padding: garbage that must not reach any ring
+        pos.append(3)
+        aux.append(100 * torch.randn(NAUX * H, generator=g))
+    last += [last[-1]] * (slots - n)
+    raw = torch.tensor([r.raw for r in reqs] + [reqs[-1].raw] * (slots - n), dtype=torch.int32)
+    ring_slots = [r.slot for r in reqs] + [m.model.scratch_slot] * (slots - n)
+    out, drafts, base = m(
+        target_positions=torch.tensor(pos),
+        target_hidden_states=torch.stack(aux),
+        last_token_indices=torch.tensor(last),
+        attn_metadata={},
+        raw_sampled_token_ids=raw,
+        prev_sampled_token_ids=None,
+        prev_num_draft_tokens=None,
+        req_indices_per_token=None,
+        cur_num_draft_tokens=None,
+        ring_slots=torch.tensor(ring_slots, dtype=torch.int32),
+    )
+    for r in reqs:
+        for p, a in r.rows:
+            r.history[p] = a
+    return drafts, base
+
+
+def _same_requests():
+    """Three requests that a chunk may carry: a prompt longer than the ring (it wraps), a short one, and one whose
+    first 4 tokens came from the prefix cache (the target computed no states for them)."""
+    return [
+        _Req(slot=2, prompt_len=20, seed=11),
+        _Req(slot=0, prompt_len=5, seed=12),
+        _Req(slot=1, prompt_len=9, seed=13, cached=4),
+    ]
+
+
+@pytest.mark.parametrize("slots", [3, 5])
+def test_a_packed_prefill_chunk_fills_the_ring_of_every_request(tmp_path, slots):
+    """The ring after one packed chunk equals the ring after the same requests prefilled one at a time, the drafts
+    equal the reference built from what the target computed, and the next verify step still matches the reference.
+    ``slots`` 5 leaves two request slots empty (their ring slot is scratch)."""
+    ck, target = _checkpoint(31), _target(31)
+    window = 8  # ring of 12 rows: the 20-token prompt wraps it
+    packed = _drafter(tmp_path / "packed", ck, target, window=window, slots=3)
+    single = _drafter(tmp_path / "single", ck, target, window=window, slots=3)
+    reqs, twin = _same_requests(), _same_requests()
+    drafts, base = _packed_prefill(packed, reqs, slots)
+    for r in twin:
+        _step(single, [r])
+    for b, r in enumerate(reqs):
+        ref_base, ref_drafts = reference(ck, target, r.history, r.anchor, r.anchor_pos, window)
+        torch.testing.assert_close(base[b], ref_base, atol=2e-4, rtol=2e-4)
+        assert drafts[b].tolist() == ref_drafts, f"request {b}"
+    for slot in range(3):  # every real slot, K and V of every layer, and the stored positions
+        assert torch.equal(packed.model.ring_pos[slot], single.model.ring_pos[slot]), f"positions of slot {slot}"
+        for layer in range(L):
+            for name in ("k_ring", "v_ring"):
+                a, b = getattr(packed.model, name)[layer][slot], getattr(single.model, name)[layer][slot]
+                torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5, msg=f"{name} layer {layer} slot {slot}")
+    # the prefix-cache hit left its first 4 positions empty, the others are filled
+    cached_slot = reqs[2].slot
+    held = {int(p) for p in packed.model.ring_pos[cached_slot] if p != RING_EMPTY}
+    # (the drafter's own block rows sit after the context, so the ring holds those positions too)
+    assert not held & set(range(4)) and set(range(4, 9)) <= held
+    # a verify step of the three requests, drafts accepted in part, still matches the reference
+    for r, accept in zip(reqs, (2, 0, 3)):
+        r.verify(drafts[reqs.index(r)].tolist(), accept)
+    out, drafts2, base2 = _step(packed, reqs, verify=True)
+    for b, r in enumerate(reqs):
+        ref_base, ref_drafts = reference(ck, target, r.history, r.anchor, r.anchor_pos, window)
+        torch.testing.assert_close(base2[b], ref_base, atol=2e-4, rtol=2e-4)
+        assert drafts2[b].tolist() == ref_drafts, f"verify, request {b}"
+
+
+def test_padding_rows_and_empty_slots_of_a_packed_chunk_write_no_real_slot(tmp_path):
+    ck, target = _checkpoint(32), _target(32)
+    m = _drafter(tmp_path, ck, target, window=8, slots=3)
+    before = m.model.ring_pos.clone()
+    reqs = [_Req(slot=0, prompt_len=6, seed=21), _Req(slot=1, prompt_len=7, seed=22)]
+    _packed_prefill(m, reqs, slots=4, pad_rows=5)
+    assert torch.equal(m.model.ring_pos[2], before[2]), "the unused real slot was written"
+    assert set(range(6)) <= {int(p) for p in m.model.ring_pos[0] if p != RING_EMPTY}
+    assert set(range(7)) <= {int(p) for p in m.model.ring_pos[1] if p != RING_EMPTY}

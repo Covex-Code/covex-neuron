@@ -2688,7 +2688,8 @@ class NeuronPlatform(Platform):
           whatever the entries are.
         - With an FP8 cache, entries must be "sliding_window" or layer indices.
         - Only Model Runner V1 applies the flag; V2 is refused.
-        - Speculative decoding is refused: drafter layers keep the cache dtype.
+        - Speculative decoding is refused: drafter layers keep the cache dtype. DSpark keeps
+          no layer in this cache and is accepted with VLLM_NEURON_DSPARK_STACK=1.
         - With DCP > 1, the "uni" executor and an explicit
           --cp-kv-cache-interleave-size are refused. The engine core sets
           ``cache_config.block_size`` to the smallest group block size (16)
@@ -2724,11 +2725,15 @@ class NeuronPlatform(Platform):
                 f"{flag} is implemented only on Neuron Model Runner V1. Unset "
                 "VLLM_USE_V2_MODEL_RUNNER, or drop the flag."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
+        from vllm_neuron.utils import dspark_stack
+
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if speculative is not None and not dspark_stack.covers(speculative):
             raise ValueError(
                 f"{flag} is not supported with speculative decoding on Neuron: "
                 "drafter layers keep the --kv-cache-dtype cache. Drop the flag or "
-                "the speculative config."
+                "the speculative config. (DSpark has no layer in this cache: it runs with "
+                f"the flag when {dspark_stack.ENV}=1.)"
             )
         parallel_config = vllm_config.parallel_config
         dcp_size = parallel_config.decode_context_parallel_size
