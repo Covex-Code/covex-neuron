@@ -565,7 +565,11 @@ def test_dcp_1_and_another_connector_are_refused(geometry):
     assert sp.split_pool_connector_problem(config) is None
 
 
-def test_the_platform_check_accepts_the_covered_combination_and_refuses_async(geometry):
+def test_the_platform_check_accepts_the_covered_combination_and_refuses_async(
+    geometry, monkeypatch
+):
+    # The stand-in model may be given either runner; the split pool is for V1, which serves Ergo.
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     config = cfg(geometry)
     config.cache_config.cache_dtype = "fp8_e4m3"
     config.cache_config.kv_cache_dtype_skip_layers = ["sliding_window"]
