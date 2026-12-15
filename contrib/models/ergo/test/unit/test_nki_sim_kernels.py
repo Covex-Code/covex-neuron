@@ -43,9 +43,11 @@ nki = pytest.importorskip("nki")
 ml_dtypes = pytest.importorskip("ml_dtypes")
 
 import vllm_neuron.functional.attention.attention_segmented_cte as A  # noqa: E402
+from nki.compiler.target import resolve_target, target_to_nc_version  # noqa: E402
 
 BF16 = ml_dtypes.bfloat16
-FP8 = ml_dtypes.float8_e4m3fn
+# Trn2 takes only the legacy e4m3 (the served path casts to it, UNSAFE_FP8FNCAST); trn3 takes the OCP e4m3fn.
+FP8 = ml_dtypes.float8_e4m3fn if target_to_nc_version(resolve_target()) >= 4 else ml_dtypes.float8_e4m3
 D = 128
 ATOL = 0.1
 
