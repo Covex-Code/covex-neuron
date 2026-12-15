@@ -88,6 +88,9 @@ if TYPE_CHECKING:
     # 0 or 1: one request per chunk (stock). Needs the Ergo flat prefill path. See
     # vllm_neuron/utils/prefill_pack.py.
     VLLM_NEURON_PREFILL_PACK: Optional[str] = None
+    # DSpark together with the split KV pool and packed prefill, which refuse speculative decoding while
+    # this is off. Default 0. See vllm_neuron/utils/dspark_stack.py.
+    VLLM_NEURON_DSPARK_STACK: bool = False
     # Give the draft model the target's embedding and LM head before the draft weights load, so
     # the load allocates no placeholder copies of them. Default 0: the placeholders, aliased later.
     # See vllm_neuron/vllm/spec_decode/dflash.py.
@@ -501,6 +504,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_PREFILL_PACK": lambda: (
         os.getenv("VLLM_NEURON_PREFILL_PACK", "").strip() or None
     ),
+    # DSpark with the split pool and packed prefill; 0 keeps their refusals.
+    "VLLM_NEURON_DSPARK_STACK": lambda: os.getenv("VLLM_NEURON_DSPARK_STACK", "0")
+    .strip()
+    .lower()
+    in ("1", "true", "yes", "on"),
     # The draft takes the target's embedding and LM head before its own weights load; 0 is stock.
     "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: os.getenv(
         "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0"

@@ -114,7 +114,7 @@ from vllm_neuron.vllm.worker.neuron_input_batch import make_input_batch
 from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
-from vllm_neuron.utils import prefill_pack
+from vllm_neuron.utils import dspark_stack, prefill_pack
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
     get_max_num_batched_tokens,
@@ -4855,6 +4855,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             logits_indices=logits_indices,
         )
 
+    def _drafter_prefill_slots(self) -> int:
+        """Request slots of the drafter's prefill graph: one per packed request (``VLLM_NEURON_PREFILL_PACK``), 1
+        without packing. The target's prefill graph has the same count, and the drafter reads the same per-request
+        vectors (last row, sampled token and ring slot of each slot), so the warm-up must build the same shape."""
+        return max(1, self._pack)
+
     def _decode_token_threshold(self) -> int:
         """Largest `max_query_len` still classified as decode.
 
@@ -6377,7 +6383,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             self.drafter.graph_extract(
                 num_tokens=bucket_size,
-                num_reqs=1,
+                num_reqs=self._drafter_prefill_slots(),
                 attn_metadata=kwargs["attn_metadata"],
                 device=device,
             )
@@ -6482,7 +6488,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             self.drafter.warmup(
                 num_tokens=bucket_size,
-                num_reqs=1,
+                num_reqs=self._drafter_prefill_slots(),
                 attn_metadata=warmup_kwargs["attn_metadata"],
             )
 
@@ -11388,17 +11394,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         A packed chunk reads the priors of several requests through the flat prefill path of the global layers,
         which keeps one key buffer of ``slots x table width x block size`` keys; the library kernel takes 131,072.
-        The rest is not covered: speculative decoding (the drafter prefills one request), structured outputs
+        The rest is not covered: speculative decoding other than DSpark with VLLM_NEURON_DSPARK_STACK=1 (the
+        DSpark drafter fills its ring for every request of the chunk), structured outputs
         (the logit mask has one row per request), multimodal inputs (the encoder gather reads one request), and
         a server without DCP (the flat path is the DCP branch).
         """
-        if self._pack <= 1:
+        if getattr(self, "_pack", 1) <= 1:
             return
         problems = []
         if self._dcp_size <= 1:
             problems.append("needs decode context parallelism (DCP > 1)")
-        if self.speculative_config is not None:
-            problems.append("is not supported with speculative decoding")
+        if self.speculative_config is not None and not dspark_stack.covers(self.speculative_config):
+            problems.append(
+                "is not supported with speculative decoding "
+                f"(DSpark runs with it when {dspark_stack.ENV}=1)"
+            )
         if self.neuron_config.enable_structured_outputs:
             problems.append("is not supported with structured outputs")
         if self.supports_mm_inputs:

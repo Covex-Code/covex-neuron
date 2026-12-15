@@ -73,7 +73,8 @@ chunk.
 Refused
 -------
 Any other KV connector (NIXL, a multi-connector), the async copy mode, DCP 1, Model Runner
-V2, speculative decoding, and any model without exactly one dtype per pool (FP8 global,
+V2, speculative decoding (DSpark runs with it when ``VLLM_NEURON_DSPARK_STACK=1``; see
+``vllm_neuron/utils/dspark_stack.py``), and any model without exactly one dtype per pool (FP8 global,
 BF16 sliding).
 """
 
@@ -317,10 +318,13 @@ def validate_split_pool_config(vllm_config: "VllmConfig") -> None:
             f"{flag} is implemented only on Neuron Model Runner V1. Unset "
             "VLLM_USE_V2_MODEL_RUNNER, or unset the flag."
         )
-    if getattr(vllm_config, "speculative_config", None) is not None:
+    from vllm_neuron.utils import dspark_stack
+
+    speculative = getattr(vllm_config, "speculative_config", None)
+    if speculative is not None and not dspark_stack.covers(speculative):
         raise ValueError(
             f"{flag} is not supported with speculative decoding. Drop the speculative "
-            "config, or unset the flag."
+            f"config, or unset the flag. (DSpark runs with it when {dspark_stack.ENV}=1.)"
         )
     requested_sliding_blocks()
     _concurrent_prefills()

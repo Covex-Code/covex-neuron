@@ -15,6 +15,7 @@ The kernel itself is in test_nki_sim_decode_exact.py (simulator) and test_nki_bi
 """
 
 import threading
+import types
 
 import ergo_neuron.config as C
 import ergo_neuron.decode_exact as DE
@@ -309,3 +310,88 @@ def test_switch_is_in_the_compile_cache_key(monkeypatch):
     assert IC._model_graph_switches() == {C.DECODE_FLAT_ENV: "1"}
     monkeypatch.setenv(C.DECODE_EXACT_ENV, "1")
     assert IC._model_graph_switches() == {C.DECODE_FLAT_ENV: "1", C.DECODE_EXACT_ENV: "1"}
+
+
+# -- a speculative verify block through the exact kernel (DSpark) ----------------------------------------------------
+
+
+@pytest.mark.parametrize("priors", [[30, 61, 100], [0, 5], [64, 63]])
+def test_verify_rows_through_the_exact_kernel_equal_token_by_token_decode(per_thread_groups, monkeypatch, priors):
+    """A DSpark verify block (K + 1 = 8 tokens per request) runs as one-token rows, each with its own position and
+    its request's block table. With the switch on every row goes through our kernel (none through the library kernel),
+    reading its request's pages up to its own fill; the output equals token-by-token decode with the switch on, and the
+    block writes the same slots with the same values."""
+    from test_dspark_verify_rows import _run_ranks
+
+    S = 8
+    case = _case(priors, S, 9)
+    seen = []
+    real_partial = DE.partial_attention
+
+    def spy(qs, k_cache, v_cache, table, filled, *args, **kwargs):
+        seen.append((qs.shape[0], table.shape[0], [int(x) for x in filled.reshape(-1)]))
+        return real_partial(qs, k_cache, v_cache, table, filled, *args, **kwargs)
+
+    def no_library(*args, **kwargs):
+        raise AssertionError("the library attention kernel ran: the verify rows did not take the exact kernel")
+
+    monkeypatch.setattr(DE, "partial_attention", spy)
+    monkeypatch.setenv(C.DECODE_FLAT_ENV, "1")
+    monkeypatch.setenv(C.DECODE_EXACT_ENV, "1")
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", no_library)
+    results = _run_ranks(case)
+    assert seen, "the exact kernel never ran"
+    rows = len(priors) * S
+    assert any(n == rows for n, _, _ in seen), f"no call carried the {rows} verify rows: {[s[:2] for s in seen]}"
+    for ref_out, rows_out, ref, blk in results:
+        assert torch.isfinite(rows_out.float()).all()
+        torch.testing.assert_close(rows_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+        # the block's K is projected by the plain torch write, the reference's by the exact path: equal up to rounding
+        torch.testing.assert_close(blk.k_cache[1:].float(), ref.k_cache[1:].float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(blk.v_cache[1:].float(), ref.v_cache[1:].float(), atol=2e-2, rtol=2e-2)
+        written = (blk.k_cache[1:] != 0).any(-1) != (ref.k_cache[1:] != 0).any(-1)
+        assert not written.any(), "the block wrote other slots than token-by-token decode"
+    # each verify row's fill is its own: the rows of one request see one more token each (on the ranks that own it)
+    fills = [f for n, _, f in seen if n == rows][0]
+    for b in range(len(priors)):
+        per_row = fills[b * S : (b + 1) * S]
+        assert per_row == sorted(per_row), f"request {b}: fills {per_row} do not grow with the row"
+
+
+def test_the_verify_rows_table_is_built_once_per_step_with_exact_only(monkeypatch):
+    """With the exact kernel on, the global layers of one verify step share one rows table object (so one work list,
+    see ``_decode_exact_out``); without it every call builds its own, as before. A new step's table is a new table."""
+    attn = types.SimpleNamespace()
+    build = ergo_model.ErgoAttention._verify_rows_table
+    table = torch.arange(6, dtype=torch.int32).view(2, 3)
+    monkeypatch.setenv(C.DECODE_FLAT_ENV, "1")
+    monkeypatch.setenv(C.DECODE_EXACT_ENV, "1")
+    md = {}
+    first = build(attn, md, table, 4)
+    assert first.shape == (8, 3) and torch.equal(first[:4], table[0].expand(4, 3)) and torch.equal(first[4:], table[1].expand(4, 3))
+    assert build(attn, md, table, 4) is first, "a second layer of the step must reuse the table"
+    other = table.clone()
+    assert build(attn, md, other, 4) is not first, "another table object is another step"
+    monkeypatch.delenv(C.DECODE_EXACT_ENV)
+    md = {}
+    assert build(attn, md, table, 4) is not build(attn, md, table, 4)
+    assert md == {}, "without the switch nothing is kept"
+
+
+def test_block_verify_with_flat_decode_is_logged_and_rows_is_not(monkeypatch, caplog):
+    """The block form of a verify step keeps the full-width mask, so the flat and exact gains are not there: say so."""
+    import logging
+
+    monkeypatch.setenv(C.DECODE_FLAT_ENV, "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
+    with caplog.at_level(logging.WARNING, logger=ergo_model.logger.name):
+        assert ergo_model.warn_block_verify_with_flat() is True
+    assert "whole table width" in caplog.text
+    caplog.clear()
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "rows")
+    with caplog.at_level(logging.WARNING, logger=ergo_model.logger.name):
+        assert ergo_model.warn_block_verify_with_flat() is False
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
+    monkeypatch.delenv(C.DECODE_FLAT_ENV)
+    assert ergo_model.warn_block_verify_with_flat() is False
+    assert caplog.text == ""
