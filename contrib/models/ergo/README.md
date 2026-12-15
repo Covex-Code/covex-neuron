@@ -397,11 +397,27 @@ code path is the one described above) the pool is split instead, and no two laye
   `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` to that number and raise S by 867 each, taking the ids from G.
   The log warns when S is below the rule, and the server refuses to start if one maximum-length sequence does not fit
   either pool.
-- **Refused:** the offload connector, Model Runner V2, speculative decoding, the stacked GK KV layout, non-FP8 KV,
-  and FP8 without `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `evict_blocks` and
-  `take_events` act on the global pool only; both exist for connectors, which are refused.
+- **With host KV offloading:** the CPU offloading connector works with the split pool (no new switch: set
+  `VLLM_NEURON_KV_SPLIT_POOL=1` and the offloading connector as usual). Both pools number their blocks from 0, so
+  the connector names a sliding block `id + G` and a global block by its id; each rank turns the ids back before it
+  copies, and a sliding group handed an id below G is refused. A host chunk is one block of one group, 128 KiB per
+  rank in either pool, and the host regions of the two pools share memory, so the host tier is no larger than
+  without the split. `evict_blocks` and the quarantine of blocks of a failed load take the same ids and act on the
+  right pool. Covered: sync copy mode (with or without `batched_copy`), DCP above 1, one block per chunk.
+  Refused at start-up: async copy mode, DCP 1, `blocks_per_chunk` above 1, `canonical_layout`, and any other connector.
+  Leave `--cp-kv-cache-interleave-size` unset (the FP8 skip layers require it): with the split pool the runner accepts
+  the default next to the connector, and the worker sets it to the block size.
+- **Refused:** a connector other than the CPU offloading one (and the offloading cases above), Model Runner V2,
+  speculative decoding, the stacked GK KV layout, non-FP8 KV, and FP8 without
+  `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `take_events` reports the
+  global pool only.
 - **Compile cache:** the sliding id count is part of the compile-cache key when the flag is on, so a new S compiles
   again; with the flag off the keys are unchanged.
+
+What CPU tests show with offloading (`test/unit/vllm/test_offloading_split_pool.py`, and `test_tiny_e2e_split_offload.py`
+with `ERGO_E2E_SPLIT_OFFLOAD=1`): a store and a load of both pools are byte exact, equal ids in the two pools never
+mix, reset and eviction act on the right pool, a failed load is computed again, and a prompt served from the host tier
+gives the tokens of the cold run. Not shown: a run on the device.
 
 What CPU tests show (`test/unit/vllm/test_split_kv_pool.py`): the config layout and bytes, admission numbers on the real
 KV cache manager, exhaustion and preemption, prefix hits, the runner binding (16 FP8 plus 16 BF16 buffers, one dtype per

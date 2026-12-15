@@ -44,6 +44,8 @@ from vllm_neuron.utils.dtype_utils import (
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.vllm.patches.split_kv_pool_patch import (
     is_split_config,
+    split_pool_connector_problem,
+    split_pool_enabled,
     tensor_num_blocks,
 )
 from vllm.v1.kv_cache_interface import (
@@ -235,6 +237,35 @@ def _segmented_prefill_required_msg(
             "'kv_segment_size_buckets' explicitly in neuron_config."
         )
     return f"{feature} requires segmented prefill to be enabled, but {reason}"
+
+
+# vLLM's default ParallelConfig.cp_kv_cache_interleave_size; the platform replaces it with
+# the block size in the worker, after the model loads (update_block_size_for_backend).
+_UPSTREAM_DCP_INTERLEAVE_DEFAULT = 1
+
+
+def check_dcp_interleave_with_connector(
+    interleave: int, block_size: int, split_pool: bool
+) -> None:
+    """The DCP interleave a KV connector needs: the block size.
+
+    The runner is built before the worker sets the default interleave (after the model
+    loads), so the upstream default (1) is still there when a run that cannot pass the block
+    size explicitly gets here. With the FP8 skip layers it cannot: the platform refuses an
+    explicit value. The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) is that run, so it
+    accepts the default, which the worker turns into the block size. Without the flag the
+    check is the strict one.
+
+    Raises:
+        AssertionError: If the interleave is neither the block size nor (split pool only)
+            the default.
+    """
+    if split_pool and interleave == _UPSTREAM_DCP_INTERLEAVE_DEFAULT:
+        return
+    assert interleave == block_size, (
+        f"DI with DCP requires --cp-kv-cache-interleave-size={block_size} "
+        f"(must equal block_size), got {interleave}"
+    )
 
 
 def _remap_null_block_to_sentinel(block_table: torch.Tensor) -> torch.Tensor:
@@ -1024,10 +1055,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             parallel_config, "cp_kv_cache_interleave_size", 1
         )
         if self._dcp_size > 1 and vllm_config.kv_transfer_config is not None:
-            block_size = vllm_config.cache_config.block_size
-            assert self.cp_kv_cache_interleave_size == block_size, (
-                f"DI with DCP requires --cp-kv-cache-interleave-size={block_size} "
-                f"(must equal block_size), got {self.cp_kv_cache_interleave_size}"
+            check_dcp_interleave_with_connector(
+                self.cp_kv_cache_interleave_size,
+                vllm_config.cache_config.block_size,
+                split_pool_enabled(),
             )
         # cp_rank computed lazily on first access (process groups not yet initialized)
         self._cp_rank: int | None = None
@@ -11256,11 +11287,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self.kv_cache_config = kv_cache_config
         split_pool = is_split_config(kv_cache_config)
         if split_pool and has_kv_transfer_group():
-            raise RuntimeError(
-                "The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) does not support a KV "
-                "connector (CPU offloading, NIXL): the block ids of the global and the "
-                "sliding pool overlap and a connector addresses one id space."
-            )
+            # The one covered connector is the CPU offloading connector, which names the
+            # blocks of the two pools by unique id (split_kv_pool_patch). Any other
+            # connector addresses one id space.
+            problem = split_pool_connector_problem(self.vllm_config)
+            if problem is not None:
+                raise RuntimeError(
+                    f"The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) {problem}"
+                )
 
         # TODO do we need to initialize attn_backend?
 
