@@ -294,6 +294,14 @@ tables can cost more; treat a margin under 0.5 GiB as tight. `hbm_headroom.py` r
 and exits 1 when the fullest logical core has under 0.5 GiB free, a request fails, or the log shows an allocation error.
 Update the calibration file when a new start prints a memory table.
 
+The calibration file keeps one profile per build. `--profile NAME` selects one; without it the tool uses `bf16` (the
+build of 2026-12-12) or `dspark`, as before. `--profile bf16-ec27f42` is fitted on one start of the build at ec27f42
+(BF16 KV, 32 slots, MEM 0.82, 19 graphs): its model code is 685 MiB smaller, everything else the same, and it adds the
+growth measured from "ready" to the largest shapes (0.317 GiB). One start fixes the total at 19 graphs and at
+MEM 0.82 only: other graph counts are priced on the safe side (the output says so), and MEM moves the KV pool, which
+the tool computes exactly, while every other term stays at its measured size, which no second start has tested.
+The 0.5 GiB margin gate is unchanged.
+
 ### FP8 KV cache
 
 FP8 KV has not been run on Trainium with Ergo; the tested configuration is BF16 (`--kv-cache-dtype auto`). The factory

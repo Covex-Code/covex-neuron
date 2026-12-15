@@ -24,6 +24,13 @@ Then it compares the total with the usable HBM and prints ``fits`` or ``does-not
 
     python hbm_budget.py --calibrate      # reproduce the past runs in hbm_calibration.json
 
+    python hbm_budget.py --mem 0.84 --profile bf16-ec27f42   # the profile fitted on the build at ec27f42
+
+The calibration file holds one profile per build or configuration. Without ``--profile`` the tool uses
+``bf16`` (or ``dspark`` with a drafter), as before. ``bf16-ec27f42`` was fitted on one start (MEM 0.82) of the
+build at ec27f42: its model code is 685 MiB smaller than the 12-12 build's. Read its ``note`` in the
+calibration file for what one point does and does not fix.
+
 Accuracy: the weights, the KV block count and the "KV cache size" tokens reproduce the logged values of
 six past starts exactly (see ``--calibrate``). The compiled-graph part is an average over measured graphs
 (about 3 % error on the runs it was fitted on); graphs of other shapes can differ.
@@ -282,6 +289,7 @@ class Settings:
     reserved_headroom_gib: float | None = None
     hbm_gib: float = 24.0
     shares_head: bool = True  # the drafter's embedding and head alias the target's tables
+    profile: str | None = None  # name in calib["profiles"]; None = "dspark" with a drafter, else "bf16"
 
 
 def graph_count(s: Settings, prof: dict) -> dict[str, int]:
@@ -295,10 +303,44 @@ def graph_count(s: Settings, prof: dict) -> dict[str, int]:
     }
 
 
+def profile_name(s: Settings) -> str:
+    return s.profile or ("dspark" if s.drafter_cfg is not None else "bf16")
+
+
+def get_profile(calib: dict, name: str) -> dict:
+    try:
+        return calib["profiles"][name]
+    except KeyError:
+        raise ValueError(f"no profile {name!r} in the calibration file (has: {', '.join(sorted(calib['profiles']))})") from None
+
+
+def nontensor_mib(prof: dict, n_graphs: int) -> tuple[float, list[str]]:
+    """Graph code and spill + scratchpad + rings, in MiB, for ``n_graphs`` loaded graphs, and notes.
+
+    Plain profiles: ``n_graphs * graph_mib + scratch + rings``. A profile fitted on a single start
+    carries ``fitted_graphs``: its total is exact at that graph count only (one start cannot split the
+    per-graph code from the rings), so more graphs cost ``graph_mib`` each (an upper bound) and fewer
+    graphs are not credited.
+    """
+    fixed = prof["scratch_mib"] + prof["rings_mib"]
+    fitted = prof.get("fitted_graphs")
+    if fitted is None:
+        return n_graphs * prof["graph_mib"] + fixed, []
+    base = fitted * prof["graph_mib"] + fixed
+    if n_graphs > fitted:
+        return base + (n_graphs - fitted) * prof["graph_mib"], [
+            f"{n_graphs} graphs, profile fitted at {fitted}: the extra {n_graphs - fitted} are priced at "
+            f"{prof['graph_mib']} MiB each, an upper bound"]
+    if n_graphs < fitted:
+        return base, [f"{n_graphs} graphs, profile fitted at {fitted}: no credit for the missing ones "
+                      "(one start cannot say what a graph costs on its own)"]
+    return base, []
+
+
 def compute_budget(s: Settings, calib: dict) -> dict:
     """All figures of one rank in bytes, plus the vLLM-visible KV numbers and the verdict."""
     spec = s.drafter_cfg is not None
-    prof = calib["profiles"]["dspark" if spec else "bf16"]
+    prof = get_profile(calib, profile_name(s))
     weights = target_weight_bytes(s.cfg, s.tp)
     drafter: dict[str, int] = {}
     if spec:
@@ -325,10 +367,18 @@ def compute_budget(s: Settings, calib: dict) -> dict:
         carrier = num_blocks * plan.n_global * plan.page_bytes["global"]
 
     graphs = graph_count(s, prof)
-    graph_bytes = int(graphs["total"] * prof["graph_mib"] * MIB)
+    nt_mib, notes = nontensor_mib(prof, graphs["total"])
+    if spec and prof.get("fitted_spec") is False:
+        raise ValueError(f"profile {profile_name(s)!r} was fitted without a drafter: its graph count and scratch "
+                         "do not describe a DSpark start (use the dspark profile)")
+    if prof.get("fitted_kv") not in (None, s.kv_dtype):
+        notes.append(f"profile fitted with {prof['fitted_kv']} KV, this start uses {s.kv_dtype}: its tensor "
+                     "figure is not measured for it")
     scratch = int(prof["scratch_mib"] * MIB)
     rings = int(prof["rings_mib"] * MIB)
+    graph_bytes = int(nt_mib * MIB) - scratch - rings
     extra = int(prof["extra_tensors_mib"] * MIB)
+    growth = int(prof.get("serving_growth_mib", 0.0) * MIB)
 
     cats = {
         "weights shard (target)": w_target,
@@ -339,6 +389,7 @@ def compute_budget(s: Settings, calib: dict) -> dict:
         "compiled graphs: code + spill": graph_bytes,
         "scratchpad": scratch,
         "DMA rings": rings,
+        "growth to the largest shapes (measured)": growth,
     }
     total = sum(cats.values())
     usable = int(calib["usable_gib"] * GIB)
@@ -361,6 +412,9 @@ def compute_budget(s: Settings, calib: dict) -> dict:
         "margin": margin,
         "verdict": "fits" if margin >= 0 else "does-not-fit",
         "tight": 0 <= margin < int(0.5 * GIB),
+        "profile": profile_name(s),
+        "error_margin": int(prof.get("error_margin_gib", 0.0) * GIB),
+        "notes": notes,
     }
 
 
@@ -378,6 +432,13 @@ def render(res: dict, label: str = "") -> str:
     lines.append(f"  graphs: {gr['decode_targets']} decode targets x {gr['graphs_per_target']} + "
                  f"{gr['prefill_graphs']} prefill = {gr['total']}")
     word = res["verdict"] + (" (tight, under 0.5 GiB)" if res["tight"] else "")
+    lines.append(f"  profile: {res['profile']}")
+    for n in res["notes"]:
+        lines.append(f"  note: {n}")
+    if res["error_margin"]:
+        lines.append(f"  error margin of the profile: +/- {res['error_margin'] / GIB:.2f} GiB "
+                     f"(margin {(res['margin'] - res['error_margin']) / GIB:+.3f} to "
+                     f"{(res['margin'] + res['error_margin']) / GIB:+.3f} GiB; the verdict uses the middle)")
     lines.append(f"VERDICT: {word}, margin {res['margin'] / GIB:+.3f} GiB")
     return "\n".join(lines)
 
@@ -391,6 +452,7 @@ def settings_for_run(run: dict, cfg: dict, drafter_cfg: dict | None) -> Settings
         num_seqs_buckets=run["num_seqs_buckets"], decode_context_buckets=run["decode_context_length_buckets"],
         kv_dtype=run["kv"], fp8_carrier=run.get("fp8_carrier", "alias"),
         drafter_cfg=drafter_cfg if run.get("spec") == "dspark" else None,
+        profile=run.get("profile"),
     )
 
 
@@ -424,10 +486,14 @@ def calibrate(calib: dict, cfg: dict, drafter_cfg: dict) -> tuple[list[dict], bo
             allgood &= check("tensors on device", round(res["tensors"] / GIB, 3), m["tensors_gib"], 0.012, "GiB")
         if "nontensor_mib" in m:
             n_loaded = m["graphs_loaded"]
-            prof = calib["profiles"]["dspark" if run.get("spec") else "bf16"]
-            pred = n_loaded * prof["graph_mib"] + prof["scratch_mib"] + prof["rings_mib"]
+            pred, _ = nontensor_mib(get_profile(calib, res["profile"]), n_loaded)
             allgood &= check(f"non-tensor at {n_loaded} graphs", round(pred, 1), m["nontensor_mib"],
                              0.05 * m["nontensor_mib"], "MiB")
+        if "ready_used_gib" in m:  # neuron-monitor total of the fullest core when the server was ready
+            ready = (res["tensors"] + res["nontensor"]) / GIB
+            allgood &= check("used at ready", round(ready, 3), m["ready_used_gib"], 0.005, "GiB")
+        if "peak_used_gib" in m:  # the driver's peak counter after the largest shapes
+            allgood &= check("used at the peak", round(res["total"] / GIB, 3), m["peak_used_gib"], 0.005, "GiB")
         verdict_ok = (res["verdict"] == "fits") == run["expect_fit"]
         row["checks"].append({"name": "verdict", "predicted": res["verdict"],
                               "measured": "fits" if run["expect_fit"] else "does-not-fit",
@@ -462,6 +528,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--calibrate", action="store_true", help="reproduce the logged runs in the calibration file")
     p.add_argument("--calibration", default=DEFAULT_CALIBRATION)
+    p.add_argument("--profile", help="profile name in the calibration file (default: bf16, or dspark with a drafter)")
     p.add_argument("--config", help="checkpoint config.json (the released defaults when omitted)")
     p.add_argument("--index", help="checkpoint model.safetensors.index.json, checked against the config")
     p.add_argument("--tp", type=int, default=64)
@@ -511,6 +578,7 @@ def settings_from_args(a: argparse.Namespace) -> tuple[Settings, list[str]]:
         kv_dtype="fp8-global" if a.kv_cache_dtype == "fp8_e4m3" else "bf16", fp8_carrier=a.fp8_carrier,
         drafter_cfg=drafter, dspark_window=a.dspark_window, max_concurrent_batches=a.max_concurrent_batches,
         kv_cap_fraction=a.kv_cap_fraction, reserved_headroom_gib=a.reserved_headroom_gib,
+        profile=a.profile,
     )
     return s, warns
 
