@@ -81,6 +81,8 @@ from vllm_neuron.utils.neuron_utils import model_forward_context
 from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
 from vllm_neuron.vllm.kv_connector import neuron_offloading_connector
 from vllm_neuron.vllm.worker.neuron_slot_mapping import compute_slot_mapping_cpu
+from vllm_neuron.vllm.worker.dspark_rows_runner import DSparkRowsRunnerMixin
+from vllm_neuron.vllm.spec_decode import dspark_rows
 from vllm_neuron.vllm.worker.neuron_ec_connector_model_runner_mixin import (
     ECLoadFailure,
     EncoderCacheReadError,
@@ -868,7 +870,9 @@ def _kv_buffer_identity(kv_cache_tensor, tensor_index: int, layer_index: int) ->
     return ("tensor", tensor_index)
 
 
-class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunnerMixin):
+class NeuronModelRunner(
+    KVConnectorModelRunnerMixin, NeuronECConnectorModelRunnerMixin, DSparkRowsRunnerMixin
+):
     """
     Model runner that executes the NeuronModel with proper state management.
 
@@ -3943,6 +3947,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             padded_num_reqs: The DP-synchronized decode batch bucket, using the max.
             max_decode_ctx_len: max decode context len among DP group
         """
+        self._rows_step = None  # VLLM_NEURON_DSPARK_ROWS: this is not a verify step of the row graphs
         num_reqs = self.input_batch.num_reqs
         jf_max = self.neuron_config.max_jump_forward_tokens
         tokens_per_req = 1 + jf_max
@@ -4433,13 +4438,29 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 self.neuron_config.num_seqs_buckets,
             )
 
-        # Apply decode batch padding to slot_mapping if needed
-        total_num_scheduled_tokens_padded = self._apply_decode_slot_mapping_padding(
-            num_reqs,
+        # VLLM_NEURON_DSPARK_ROWS: a verify step runs on a row graph (rows of each request, then padding).
+        rows_layout = self._rows_plan_step(
+            actual_num_tokens,
             padded_num_reqs,
-            total_num_scheduled_tokens_padded,
-            max_num_scheduled_tokens_padded,
+            bool(scheduler_output.scheduled_spec_decode_tokens),
+            packed_step or bool(padding_map),
         )
+
+        # Apply decode batch padding to slot_mapping if needed
+        if rows_layout is not None:
+            total_num_scheduled_tokens_padded = self._rows_pad_slot_mapping(
+                rows_layout, NULL_BLOCK_ID
+            )
+            # The graph is built for K drafts a request, whatever this step holds.
+            max_num_scheduled_tokens_padded = self._decode_token_threshold()
+            max_num_draft_tokens = self._decode_token_threshold() - 1
+        else:
+            total_num_scheduled_tokens_padded = self._apply_decode_slot_mapping_padding(
+                num_reqs,
+                padded_num_reqs,
+                total_num_scheduled_tokens_padded,
+                max_num_scheduled_tokens_padded,
+            )
 
         self._save_slot_mapping_to_device(total_num_scheduled_tokens_padded)
 
@@ -4530,12 +4551,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             # Build spec decode metadata, padded to the decode bucket so
             # tensor shapes match the warmed-up decode-with-spec NEFF.
-            spec_decode_metadata = self._build_spec_decode_metadata(
-                input_ids,
-                num_draft_tokens,
-                cu_num_tokens,
-                padded_num_reqs=padded_num_reqs,
-            )
+            if rows_layout is not None:
+                spec_decode_metadata = self._rows_spec_metadata(rows_layout, input_ids)
+            else:
+                spec_decode_metadata = self._build_spec_decode_metadata(
+                    input_ids,
+                    num_draft_tokens,
+                    cu_num_tokens,
+                    padded_num_reqs=padded_num_reqs,
+                )
             logits_indices = spec_decode_metadata.logits_indices
 
             logger.debug("spec_decode_metadata=%s", spec_decode_metadata)
@@ -4549,20 +4573,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Apply decode batch padding if needed
         # This pads all tensors to match compiled NEFF shapes in one pass
-        (
-            input_ids,
-            cache_positions,
-            logits_indices,
-            spec_decode_metadata,
-            rotary_position_ids,
-        ) = self._pad_to_compiled_shapes(
-            input_ids,
-            cache_positions,
-            logits_indices,
-            spec_decode_metadata,
-            padded_num_reqs,
-            rotary_position_ids=rotary_position_ids,
-        )
+        if rows_layout is not None:
+            input_ids, cache_positions, rotary_position_ids = self._rows_pad_inputs(
+                rows_layout, input_ids, cache_positions, rotary_position_ids
+            )
+        else:
+            (
+                input_ids,
+                cache_positions,
+                logits_indices,
+                spec_decode_metadata,
+                rotary_position_ids,
+            ) = self._pad_to_compiled_shapes(
+                input_ids,
+                cache_positions,
+                logits_indices,
+                spec_decode_metadata,
+                padded_num_reqs,
+                rotary_position_ids=rotary_position_ids,
+            )
         if packed_step:
             logits_indices = prefill_pack.pad_sample_rows(logits_indices, padded_num_reqs)
 
@@ -4643,6 +4672,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """
         if spec_decode_metadata is None or self.speculative_config is None:
             return per_seq_params
+        by_row = self._rows_replicate_params(per_seq_params, spec_decode_metadata)
+        if by_row is not None:  # a row-budget step: one row of parameters for each row of the graph
+            return by_row
         return replicate_per_seq_rows(
             per_seq_params, self.speculative_config.num_speculative_tokens + 1
         )
@@ -6004,6 +6036,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            row_req = self._rows_row_req_for(total_num_scheduled_tokens, self.device)
+            if row_req is not None:
+                # VLLM_NEURON_DSPARK_ROWS: the request slot of each row of the step
+                attn_metadata_i["verify_row_req"] = row_req
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -6021,9 +6057,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         null_kv: bool = False,
         kv_segment_size: int = 0,
         packed: bool = False,
+        rows_layout: "dspark_rows.RowLayout | None" = None,
     ) -> dict:
         """
         Build attention metadata for warmup without using InputBatch.
+
+        With ``rows_layout`` (VLLM_NEURON_DSPARK_ROWS) the step is a verify step on a row graph: it is decode-shaped
+        whatever the ratio of rows to request slots, and it holds the request slot of each row.
 
         With ``packed`` (prefill of ``VLLM_NEURON_PREFILL_PACK``) ``num_reqs`` is the number of
         request slots; the metadata holds the one chunk of ``num_tokens`` rows as the first slot's
@@ -6063,7 +6103,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 num_spec_tokens = self.drafter.num_speculative_tokens
             decode_token_threshold = 1 + num_spec_tokens
 
-        is_prefill = (num_tokens // num_reqs) > decode_token_threshold
+        is_prefill = rows_layout is None and (num_tokens // num_reqs) > decode_token_threshold
 
         for _, kv_cache_group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
             spec = kv_cache_group_spec.kv_cache_spec
@@ -6172,6 +6212,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             # max_query_len: for prefill = bucket_size, for decode = 1
             max_query_len = num_tokens if packed else num_tokens // num_reqs
+            if rows_layout is not None:
+                max_query_len = decode_token_threshold  # as _build_attention_metadata gives a row-budget step
 
             attn_metadata_i = {
                 "block_table_tensor": block_table_tensor,
@@ -6196,6 +6238,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 ).to(device)
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            if rows_layout is not None:
+                attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(rows_layout, device)
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -6565,8 +6609,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         device: torch.device | None = None,
         compiled_graph_input: bool = False,
         null_kv: bool = False,
+        rows_graph: int | None = None,
     ) -> dict:
         """Build synthetic inputs for decode warmup.
+
+        ``rows_graph`` (VLLM_NEURON_DSPARK_ROWS): the verify graph of that many rows for ``batch_size`` request slots.
 
         Args:
             batch_size: Number of concurrent decode requests
@@ -6591,10 +6638,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             num_reqs = batch_size
 
             # Create synthetic spec_decode_metadata to match inference kwargs
-            spec_decode_metadata = self._create_warmup_spec_decode_metadata(
-                batch_size=batch_size,
-                num_spec_tokens=num_spec_tokens,
-            )
+            if rows_graph is not None:
+                rows_layout = dspark_rows.build_layout([0] * batch_size, batch_size, rows_graph)
+                num_tokens = rows_graph
+                spec_decode_metadata = self._rows_spec_metadata(
+                    rows_layout, torch.ones(batch_size, dtype=torch.int32)
+                )
+            else:
+                rows_layout = None
+                spec_decode_metadata = self._create_warmup_spec_decode_metadata(
+                    batch_size=batch_size,
+                    num_spec_tokens=num_spec_tokens,
+                )
             # Move spec_decode_metadata tensors to device (matching execute_model path)
             spec_decode_metadata.cu_num_draft_tokens = (
                 spec_decode_metadata.cu_num_draft_tokens.to(device)
@@ -6618,6 +6673,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             num_reqs = batch_size
             num_tokens = batch_size  # 1 token per request
             spec_decode_metadata = None
+            rows_layout = None
 
         # Create synthetic inputs
         input_ids = torch.ones(num_tokens, dtype=torch.int32).to(device)
@@ -6638,6 +6694,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             ctx_bucket=ctx_bucket,
             device=device,
             null_kv=null_kv,
+            rows_layout=rows_layout,
         )
 
         # Create dummy sampling params for warmup
@@ -6822,10 +6879,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         spec_decode_enabled = (
             self.drafter is not None and self.speculative_config is not None
         )
+        # VLLM_NEURON_DSPARK_ROWS: the verify graphs are the row graphs (captured below).
+        rows_on = spec_decode_enabled and bool(self._rows_graphs_cfg())
         kwargs = self._build_decode_synthetic_inputs(
             batch_size,
             context_len,
-            spec_decode_enabled=spec_decode_enabled,
+            spec_decode_enabled=spec_decode_enabled and not rows_on,
+            decode_token_threshold=1 if rows_on else None,
             ctx_bucket=ctx_bucket,
             device=device,
             compiled_graph_input=True,
@@ -6844,7 +6904,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 % 2
             )
         try:
-            if not spec_decode_enabled:
+            if not spec_decode_enabled or rows_on:
                 with self._plain_decode_capture() as plain_decode_capture:
                     _ = plain_decode_capture(**kwargs)
             else:
@@ -6906,6 +6966,32 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             num_spec_tokens = self.speculative_config.num_speculative_tokens
             draft_num_tokens = batch_size * (1 + num_spec_tokens)
 
+            if rows_on:
+
+                def _capture_rows_target(row_kwargs):
+                    try:
+                        _ = self.capture_backend_model(**row_kwargs)
+                    except CaptureComplete:
+                        logger.debug(
+                            "Graph capture for a verify row graph completed: batch size=%s", batch_size
+                        )
+
+                self._rows_run_variants(
+                    batch_size,
+                    context_len,
+                    ctx_bucket,
+                    device,
+                    _capture_rows_target,
+                    lambda n, md, spec_rows: self.drafter.graph_extract(
+                        num_tokens=n,
+                        num_reqs=batch_size,
+                        attn_metadata=md,
+                        device=device,
+                        spec_rows=spec_rows,
+                    ),
+                )
+                return
+
             draft_attn_metadata = self._build_warmup_attention_metadata(
                 num_tokens=draft_num_tokens,
                 num_reqs=batch_size,
@@ -6950,10 +7036,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         spec_decode_enabled = (
             self.drafter is not None and self.speculative_config is not None
         )
+        # VLLM_NEURON_DSPARK_ROWS: the verify graphs are the row graphs (warmed below), not bucket x (K + 1) rows.
+        rows_on = spec_decode_enabled and bool(self._rows_graphs_cfg())
         kwargs = self._build_decode_synthetic_inputs(
             batch_size,
             context_len,
-            spec_decode_enabled=spec_decode_enabled,
+            spec_decode_enabled=spec_decode_enabled and not rows_on,
+            # a row-budget server has no bucket x (K + 1) graph: this first call is the plain decode graph
+            decode_token_threshold=1 if rows_on else None,
             ctx_bucket=ctx_bucket,
             compiled_graph_input=True,
         )
@@ -6975,7 +7065,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
                 % 2
             )
-        if not spec_decode_enabled:
+        if not spec_decode_enabled or rows_on:
             with self._plain_decode_forward() as plain_decode_forward:
                 model_output = plain_decode_forward(**kwargs)
         else:
@@ -7044,17 +7134,32 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             num_spec_tokens = self.speculative_config.num_speculative_tokens
             draft_num_tokens = batch_size * (1 + num_spec_tokens)
 
-            draft_attn_metadata = self._build_warmup_attention_metadata(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                ctx_bucket=ctx_bucket,
-            )
+            if rows_on:
+                self._rows_run_variants(
+                    batch_size,
+                    context_len,
+                    ctx_bucket,
+                    None,
+                    self._rows_warmup_target,
+                    lambda n, md, spec_rows: self.drafter.warmup(
+                        num_tokens=n,
+                        num_reqs=batch_size,
+                        attn_metadata=md,
+                        spec_rows=spec_rows,
+                    ),
+                )
+            else:
+                draft_attn_metadata = self._build_warmup_attention_metadata(
+                    num_tokens=draft_num_tokens,
+                    num_reqs=batch_size,
+                    ctx_bucket=ctx_bucket,
+                )
 
-            self.drafter.warmup(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                attn_metadata=draft_attn_metadata,
-            )
+                self.drafter.warmup(
+                    num_tokens=draft_num_tokens,
+                    num_reqs=batch_size,
+                    attn_metadata=draft_attn_metadata,
+                )
 
         # === Jump-forward decode NEFF warmup ===
         # Compile the JF NEFF: (1 + jf_max) tokens per request. Includes
@@ -8157,6 +8262,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self.neuron_config.num_seqs_buckets,
                     decode_token_threshold=1,
                 )
+                # VLLM_NEURON_DSPARK_ROWS: a bucket the row budget leaves no draft for decodes plain every
+                # step; its drafter graph is warmed, and it must propose after each step or speculation stops.
+                and not self._rows_plain_only(input_ids.shape[0])
             )
 
             if skip_propose:

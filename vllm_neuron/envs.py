@@ -183,6 +183,10 @@ if TYPE_CHECKING:
     # DSpark drafts per step from the server's max_num_seqs, from a static table of "max_running:K" pairs, for
     # example "8:7,32:3". "default" = that table; empty = off (K as configured).
     VLLM_NEURON_DSPARK_K_TABLE: str = ""
+    # DSpark verify steps on a fixed row budget: a list of verify row counts such as "32,64,128" (at most 128), one
+    # graph for each. The scheduler shares the rows among the running requests each step instead of every request
+    # drafting K. Empty = off (bucket x (K + 1) rows). Replaces VLLM_NEURON_DSPARK_K_TABLE (the two do not combine).
+    VLLM_NEURON_DSPARK_ROWS: str = ""
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -434,6 +438,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_NEURON_DSPARK_VERIFY_BUCKETS", "0")
     ),
     "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
+    "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),

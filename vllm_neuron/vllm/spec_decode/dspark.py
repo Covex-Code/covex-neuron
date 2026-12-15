@@ -212,7 +212,8 @@ class DSparkProposer(DFlashProposer):
         k = dspark_num_speculative_tokens(
             self.num_speculative_tokens,
             dflash_checkpoint_block_size(hf),
-            self.vllm_config.scheduler_config.max_num_seqs,
+            # a row budget bounds the verify rows, not max_num_seqs * (K + 1)
+            1 if envs.VLLM_NEURON_DSPARK_ROWS else self.vllm_config.scheduler_config.max_num_seqs,
         )
         if k != self.num_speculative_tokens:
             raise ValueError(

@@ -361,7 +361,7 @@ def test_verify_rows_through_the_exact_kernel_equal_token_by_token_decode(per_th
 def test_the_verify_rows_table_is_built_once_per_step_with_exact_only(monkeypatch):
     """With the exact kernel on, the global layers of one verify step share one rows table object (so one work list,
     see ``_decode_exact_out``); without it every call builds its own, as before. A new step's table is a new table."""
-    attn = types.SimpleNamespace()
+    attn = types.SimpleNamespace(dcp_size=2, sliding_window=None)
     build = ergo_model.ErgoAttention._verify_rows_table
     table = torch.arange(6, dtype=torch.int32).view(2, 3)
     monkeypatch.setenv(C.DECODE_FLAT_ENV, "1")
@@ -372,6 +372,17 @@ def test_the_verify_rows_table_is_built_once_per_step_with_exact_only(monkeypatc
     assert build(attn, md, table, 4) is first, "a second layer of the step must reuse the table"
     other = table.clone()
     assert build(attn, md, other, 4) is not first, "another table object is another step"
+    # VLLM_NEURON_DSPARK_ROWS: each row names its request; the global layers share that table as well
+    req = torch.tensor([0, 1, 1, 1, 0], dtype=torch.int64)
+    md = {}
+    by_row = build(attn, md, table, 1, req)
+    assert torch.equal(by_row, table[req])
+    assert build(attn, md, table, 1, req) is by_row, "a second layer of the step must reuse the table"
+    moved = torch.tensor([1, 1, 0, 0, 0], dtype=torch.int64)
+    assert torch.equal(build(attn, md, table, 1, moved), table[moved]), "another row layout is another table"
+    sliding = types.SimpleNamespace(dcp_size=2, sliding_window=768)
+    md = {}
+    assert torch.equal(build(sliding, md, table, 1, req), table[req]) and md == {}, "a sliding layer keeps its own table"
     monkeypatch.delenv(C.DECODE_EXACT_ENV)
     md = {}
     assert build(attn, md, table, 4) is not build(attn, md, table, 4)
