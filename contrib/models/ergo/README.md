@@ -408,6 +408,34 @@ KV cache manager, exhaustion and preemption, prefix hits, the runner binding (16
 storage, disjoint ranges), and that a compiled graph with 16 FP8 plus 16 BF16 mutable inputs is accepted. What they do
 not show: the neuronx-cc compile of the new shapes, the HBM left at the chosen memory fraction, and speed.
 
+### Admission that keeps prefixes alive (`waiting_order=hit_first`)
+
+Off by default (`waiting_order=fcfs`). It is a scheduler option only: no compiled graph changes, so no compile-cache
+key. Set it in `neuron_config`, with `VLLM_NEURON_WAITING_ORDER=hit_first`, or live in the scheduler control file
+(`VLLM_NEURON_SCHEDULER_CONTROL_FILE`, line `waiting_order=hit_first`).
+
+When a new prefill may start, the waiting requests that have not started are put in this order:
+
+- Deepest cached prefix first. Both tiers count: the HBM prefix hit plus the host-tier hit past it (`peek_host_hit`).
+  Equal depth: arrival order.
+- `waiting_order_age_s` > 0 (existing option): a request that has waited that long goes before the others, and the aged
+  requests keep the hit order among themselves. One that has waited twice as long goes first of all, oldest first, so a
+  stream of later hits cannot hold a cold request back for ever.
+- `waiting_skip_s` (new, default 600; `VLLM_NEURON_WAITING_SKIP_S`): if the KV cache has too few free blocks for the
+  first request in the order, the next steps try the others, and the refused one is passed. After it has waited
+  `waiting_skip_s` seconds nothing passes it: the prefill waits for blocks, as before. 0 means it is never passed.
+
+The cached blocks of the request that starts next, and of the refused ones that others may pass, are moved to the
+most-recently-used end of the free queue each time the queue or the cache changes, so LRU eviction takes other blocks
+first. Their host-tier chunks are marked recently used in the same way. Nothing is held and the free count does not
+change. Host chunks that a load has begun are already held by the host manager until the load ends.
+
+A request's prefix lookup is kept until the cache contents change: a block is cached or evicted, the prefix cache is
+reset, or a host chunk is stored or evicted. With `uncached_first` the lookup is renewed every 5 s instead.
+
+CPU tests: `test/unit/core/test_scheduler_hit_first.py` (real scheduler and KV cache manager) and the host-tier tests
+at the end of `test/unit/vllm/test_offloading_dcp_scheduler.py`. Not shown by them: the effect on TTFT on a device.
+
 ## Compatibility Matrix
 
 | Instance | Neuron SDK | vLLM / vllm-neuron | Python | Parallelism | Max context | KV cache | Status |

@@ -876,7 +876,7 @@ def test_ergo_attention_writes_through_a_two_dtype_tiny_model(monkeypatch):
 def scheduler_stub(kv):
     from vllm_neuron.vllm.core.scheduler import NeuronScheduler
 
-    stub = SimpleNamespace(kv_cache_manager=kv)
+    stub = SimpleNamespace(kv_cache_manager=kv, waiting_order="fcfs")
     stub._free_kv_blocks = lambda: NeuronScheduler._free_kv_blocks(stub)
     stub._note_prefill_refusal = lambda *a: NeuronScheduler._note_prefill_refusal(
         stub, *a

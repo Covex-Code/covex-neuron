@@ -3809,6 +3809,61 @@ class NeuronOffloadingConnector(OffloadingConnector):
             status.num_locally_computed_tokens = saved
         return int(hit or 0)
 
+    @property
+    def host_cache_version(self) -> int:
+        """A number that changes when what the host tier holds may have changed.
+
+        It counts finished transfer jobs, and the stores the host manager prepared
+        (which may evict chunks) or completed. The scheduler keeps a request's
+        prefix lookup until this and its own cache version change. The manager's
+        two store calls are wrapped on first use, on this instance only.
+        """
+        manager = getattr(self.scheduler, "manager", None)
+        if manager is not None and not getattr(
+            manager.prepare_store, "_counts_host_changes", False
+        ):
+            prepare_store = manager.prepare_store
+            complete_store = manager.complete_store
+
+            def counted_prepare_store(*args, **kwargs):
+                out = prepare_store(*args, **kwargs)
+                if out is not None and (out.keys_to_store or out.evicted_keys):
+                    self._host_changes += 1
+                return out
+
+            def counted_complete_store(*args, **kwargs):
+                self._host_changes += 1
+                return complete_store(*args, **kwargs)
+
+            counted_prepare_store._counts_host_changes = True
+            manager.prepare_store = counted_prepare_store
+            manager.complete_store = counted_complete_store
+        return self._completions + self._host_changes
+
+    _host_changes = 0
+
+    def touch_host_hit(self, request, num_computed_tokens: int) -> int:
+        """Mark the host chunks of the hit ``peek_host_hit`` finds as recently used.
+
+        They then leave the host tier's LRU eviction last, so a waiting request that
+        is about to start keeps its host prefix while other requests' chunks are
+        stored. Nothing else changes (no lookup event, no reference). Chunks being
+        loaded are already held by the manager until the load completes. Returns
+        the hit in tokens.
+        """
+        hit = self.peek_host_hit(request, num_computed_tokens)
+        if hit <= 0:
+            return 0
+        scheduler = self.scheduler
+        status = scheduler._req_status[request.request_id]
+        keys = []
+        for state, group in zip(status.group_states, scheduler.config.kv_group_configs):
+            first = num_computed_tokens // group.tokens_per_chunk
+            last = (num_computed_tokens + hit) // group.tokens_per_chunk
+            keys.extend(state.offload_keys[first:last])
+        scheduler.manager.touch(keys, status.req_context)
+        return hit
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:

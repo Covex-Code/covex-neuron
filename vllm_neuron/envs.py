@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    VLLM_NEURON_WAITING_SKIP_S: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -435,6 +436,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
         "VLLM_NEURON_WAITING_ORDER_BOOST"
     ),
+    # waiting_skip_s: how long others may pass a refused request under
+    # waiting_order=hit_first (default 600).
+    "VLLM_NEURON_WAITING_SKIP_S": lambda: os.getenv("VLLM_NEURON_WAITING_SKIP_S"),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),
