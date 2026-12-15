@@ -33,6 +33,8 @@
       "graphs_per_decode_target": 1,
       "prefill_graphs": 1,
       "fitted_graphs": 19,
+      "fitted_kv": "bf16",
+      "fitted_spec": false,
       "error_margin_gib": 0.1,
       "fit_from": ["bf16-ec27f42-0.82"],
       "note": "Fitted on ONE start: build ec27f42, BF16 KV, 32 slots, buckets 1..32, context targets 64K and 256K, MEM 0.82, 19 graphs. neuron-monitor at ready, fullest core (MiB): constants 214.4, model code 1578.6, shared scratchpad 576.0, runtime 16.3, tensors 20196.6 = 22.053 GiB. The 12-12 build (e561879) had the same figures except model code 2264.0 (685.4 MiB more). One start cannot split the model code into graphs and rings, so rings_mib (42.28) is only the remainder of 19 * graph_mib (the 12-12 per-graph figure, an upper bound here) under the measured total; the total is exact at 19 graphs, more graphs are priced at graph_mib, fewer get no credit. extra_tensors_mib = tensors at ready minus (weights + KV pool). serving_growth_mib = driver peak counter after the largest shapes (22.370 GiB) minus neuron-monitor at ready (22.053 GiB): two different readers, one start, assumed independent of MEM (not tested). error_margin_gib is the size of the two known misses of this model on the 12-12 build (0.094 GiB total at ready, of which 0.087 tensors), not a confidence interval: this build has no second point."

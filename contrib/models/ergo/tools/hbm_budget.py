@@ -368,6 +368,12 @@ def compute_budget(s: Settings, calib: dict) -> dict:
 
     graphs = graph_count(s, prof)
     nt_mib, notes = nontensor_mib(prof, graphs["total"])
+    if spec and prof.get("fitted_spec") is False:
+        raise ValueError(f"profile {profile_name(s)!r} was fitted without a drafter: its graph count and scratch "
+                         "do not describe a DSpark start (use the dspark profile)")
+    if prof.get("fitted_kv") not in (None, s.kv_dtype):
+        notes.append(f"profile fitted with {prof['fitted_kv']} KV, this start uses {s.kv_dtype}: its tensor "
+                     "figure is not measured for it")
     scratch = int(prof["scratch_mib"] * MIB)
     rings = int(prof["rings_mib"] * MIB)
     graph_bytes = int(nt_mib * MIB) - scratch - rings

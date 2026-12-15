@@ -323,3 +323,11 @@ def test_new_profile_with_more_buckets_costs_more_and_says_so(capsys):
 def test_unknown_profile_names_the_known_ones():
     with pytest.raises(ValueError, match="bf16-ec27f42"):
         hb.compute_budget(hb.Settings(cfg=CFG, profile="nope"), CALIB)
+
+
+def test_new_profile_refuses_a_drafter_and_flags_fp8_kv():
+    with pytest.raises(ValueError, match="without a drafter"):
+        hb.compute_budget(hb.Settings(cfg=CFG, mem=0.8, profile=NEW, drafter_cfg=hb.DSPARK_DRAFTER), CALIB)
+    res = _new(0.84, kv_dtype="fp8-global")
+    assert any("fitted with bf16 KV" in n for n in res["notes"])
+    assert not any("fitted with" in n for n in _new(0.84)["notes"])
