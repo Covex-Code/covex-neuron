@@ -114,6 +114,7 @@ from vllm_neuron.vllm.worker.neuron_input_batch import make_input_batch
 from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
+from vllm_neuron.utils import prefill_pack
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
     get_max_num_batched_tokens,
@@ -1064,6 +1065,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
         # cp_rank computed lazily on first access (process groups not yet initialized)
         self._cp_rank: int | None = None
+        # VLLM_NEURON_PREFILL_PACK: request slots of a prefill chunk (1 = one request per chunk, stock).
+        self._pack: int = prefill_pack.pack_size()
 
         # Parse num_batched_tokens_buckets from config or compute defaults
         # This must happen before InputBatch creation to ensure buffers are sized correctly
@@ -4112,6 +4115,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.neuron_config.num_seqs_buckets,
             decode_token_threshold=self._decode_token_threshold(),
         )
+        # A packed prefill chunk (VLLM_NEURON_PREFILL_PACK): every prefill graph takes ``_pack`` request slots,
+        # whatever the number of requests in the chunk.
+        packed_step = (
+            self._pack > 1 and pre_strip_max_query_len > self._decode_token_threshold()
+        )
+        if packed_step:
+            if num_reqs > self._pack:
+                raise RuntimeError(
+                    f"A prefill chunk of {num_reqs} requests does not fit the {self._pack} request slots of "
+                    f"{prefill_pack.ENV}."
+                )
+            padded_num_reqs = self._pack
 
         if reuse_dp_padding:
             # Async re-prep of the SAME step: the primary prep already issued
@@ -4235,12 +4250,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Get number of padded scheduled tokens for each request using vectorized approach
         req_ids = self.input_batch.req_ids
+        if packed_step:
+            self._pack_step_padding(scheduler_output, list(req_ids[:num_reqs]))
         tokens = [
             scheduler_output.num_scheduled_tokens_padded[req_id] for req_id in req_ids
         ]
         num_scheduled_tokens_padded = np.array(tokens, dtype=np.int64)
         total_num_scheduled_tokens_padded = int(num_scheduled_tokens_padded.sum())
-        max_num_scheduled_tokens_padded = max(tokens)
+        max_num_scheduled_tokens_padded = (
+            # the graph sees one chunk of the bucket's rows, not one request
+            total_num_scheduled_tokens_padded if packed_step else max(tokens)
+        )
         draft_tokens = (
             [0]
             if not scheduler_output.scheduled_spec_decode_tokens
@@ -4445,6 +4465,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 if self.cp_world_size > 1
                 else None
             ),
+            pack_rows=(
+                (
+                    [int(x) for x in self.input_batch.num_computed_tokens_cpu[:num_reqs]],
+                    [int(x) for x in actual_num_tokens],
+                )
+                if packed_step
+                else None
+            ),
         )
 
         # Spec decoding
@@ -4533,6 +4561,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             padded_num_reqs,
             rotary_position_ids=rotary_position_ids,
         )
+        if packed_step:
+            logits_indices = prefill_pack.pad_sample_rows(logits_indices, padded_num_reqs)
 
         # Multimodal path: gather encoder embeddings from on-device encoder cache.
         # Only during prefill — decode NEFF has no encoder inputs
@@ -5737,6 +5767,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         cached_seq_len: int = 0,
         max_decode_ctx_len: int = 0,
         step_rows: Sequence[StepRow] | None = None,
+        pack_rows: tuple[list[int], list[int]] | None = None,
     ) -> AttentionMetadata | None:
         """
         Build attention metadata for KV cache and attention computation.
@@ -5754,6 +5785,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             step_rows: The scheduled requests of the step, for the DCP prefill start
                 check (see ``dcp_prefill_cached_seq_len``). None checks the batch
                 maximum ``cached_seq_len`` only.
+            pack_rows: For a packed prefill chunk (``VLLM_NEURON_PREFILL_PACK``): the tokens cached
+                before the chunk and the rows in the chunk, per request. The metadata then also holds
+                ``prefill_prior_tokens`` and ``prefill_query_lens``, one entry per request slot.
 
         Returns:
             AttentionMetadata object or None for simplified cases
@@ -5949,6 +5983,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             }
             if raw_blk_table_tensor is not None:
                 attn_metadata_i["raw_block_table_tensor"] = raw_blk_table_tensor
+            if pack_rows is not None:
+                # one tensor object per group: the compiled graph's input guards refuse a tensor that appears twice
+                priors, lens = prefill_pack.request_vectors(
+                    pack_rows[0], pack_rows[1], padded_num_reqs
+                )
+                attn_metadata_i["prefill_prior_tokens"] = torch.tensor(
+                    priors, dtype=torch.int64, device=self.device
+                )
+                attn_metadata_i["prefill_query_lens"] = torch.tensor(
+                    lens, dtype=torch.int64, device=self.device
+                )
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
 
@@ -5967,9 +6012,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         device: torch.device | None = None,
         null_kv: bool = False,
         kv_segment_size: int = 0,
+        packed: bool = False,
     ) -> dict:
         """
         Build attention metadata for warmup without using InputBatch.
+
+        With ``packed`` (prefill of ``VLLM_NEURON_PREFILL_PACK``) ``num_reqs`` is the number of
+        request slots; the metadata holds the one chunk of ``num_tokens`` rows as the first slot's
+        request, the other slots empty, with the two per-request vectors of a packed step.
 
         Creates synthetic block_table_tensor and slot_mapping tensors
         that match the shapes used by InputBatch during actual inference.
@@ -6113,7 +6163,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 slot_mapping = torch.arange(num_tokens, dtype=torch.int64).to(device)
 
             # max_query_len: for prefill = bucket_size, for decode = 1
-            max_query_len = num_tokens // num_reqs
+            max_query_len = num_tokens if packed else num_tokens // num_reqs
 
             attn_metadata_i = {
                 "block_table_tensor": block_table_tensor,
@@ -6128,6 +6178,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "kv_segment_size": kv_segment_size,
                 "full_block_table_tensor": full_block_table_tensor,
             }
+            if packed:
+                priors, lens = prefill_pack.request_vectors([0], [num_tokens], num_reqs)
+                attn_metadata_i["prefill_prior_tokens"] = torch.tensor(
+                    priors, dtype=torch.int64
+                ).to(device)
+                attn_metadata_i["prefill_query_lens"] = torch.tensor(
+                    lens, dtype=torch.int64
+                ).to(device)
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
 
@@ -6156,7 +6214,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if device is None:
             device = self.device
         cached_seq_len = 0
-        num_reqs = 1
+        # VLLM_NEURON_PREFILL_PACK: every prefill graph takes one slot per packable request (the chunk is
+        # the first request, the other slots are empty), so a row bucket has one graph shape.
+        packed = self._pack > 1
+        num_reqs = self._pack if packed else 1
         num_tokens = bucket_size
 
         # Create synthetic inputs: 1 request with bucket_size tokens
@@ -6173,7 +6234,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             rotary_position_ids = None
         positions = positions.to(device)
         # Sample from last token only
-        logits_indices = torch.tensor([num_tokens - 1], dtype=torch.long).to(device)
+        logits_indices = torch.tensor([num_tokens - 1] * num_reqs, dtype=torch.long).to(
+            device
+        )
 
         attn_metadata = self._build_warmup_attention_metadata(
             num_tokens=num_tokens,
@@ -6184,11 +6247,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             decode_token_threshold=1,
             device=device,
             kv_segment_size=kv_segment_size,
+            packed=packed,
         )
 
         # Create dummy sampling params for warmup
         dummy_sampling_params = torch.tensor(
-            [[0, 1.0, 1.0]],  # [top_k, top_p, temperature]
+            [[0, 1.0, 1.0]] * num_reqs,  # [top_k, top_p, temperature]
             dtype=torch.float32,
             device=device,
         )
@@ -11312,6 +11376,67 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return (num_blocks, num_kv_heads, block_size // 2, head_size, 2)
         return (num_blocks, num_kv_heads, block_size, head_size)
 
+    def _check_prefill_pack(
+        self,
+        kv_cache_config: KVCacheConfig,
+        block_sizes: list[int],
+        max_num_blocks_per_req: list[int],
+    ) -> None:
+        """Refuse VLLM_NEURON_PREFILL_PACK at start when the server cannot run a packed chunk.
+
+        A packed chunk reads the priors of several requests through the flat prefill path of the global layers,
+        which keeps one key buffer of ``slots x table width x block size`` keys; the library kernel takes 131,072.
+        The rest is not covered: speculative decoding (the drafter prefills one request), structured outputs
+        (the logit mask has one row per request), multimodal inputs (the encoder gather reads one request), and
+        a server without DCP (the flat path is the DCP branch).
+        """
+        if self._pack <= 1:
+            return
+        problems = []
+        if self._dcp_size <= 1:
+            problems.append("needs decode context parallelism (DCP > 1)")
+        if self.speculative_config is not None:
+            problems.append("is not supported with speculative decoding")
+        if self.neuron_config.enable_structured_outputs:
+            problems.append("is not supported with structured outputs")
+        if self.supports_mm_inputs:
+            problems.append("is not supported with multimodal inputs")
+        for group, block_size, width in zip(
+            kv_cache_config.kv_cache_groups, block_sizes, max_num_blocks_per_req
+        ):
+            if not getattr(group.kv_cache_spec, "dcp_sharded", False):
+                continue
+            alignment = 128 // block_size if block_size <= 128 else 1
+            width = (width + alignment - 1) // alignment * alignment
+            if not prefill_pack.flat_table_fits(self._pack, width, block_size):
+                problems.append(
+                    f"keeps {self._pack} request tables of {width} blocks x {block_size} tokens in the flat key "
+                    f"buffer of the global layers, past its {prefill_pack.FLAT_MAX_KEYS} keys: lower "
+                    "max_model_len or the number of requests"
+                )
+        if problems:
+            raise RuntimeError(
+                f"{prefill_pack.ENV}={self._pack} " + "; ".join(problems) + "."
+            )
+        logger.info(
+            "Packed prefill: up to %d requests in one prefill chunk (%d request slots in every prefill graph).",
+            self._pack,
+            self._pack,
+        )
+
+    def _pack_step_padding(self, scheduler_output: Any, req_ids: list[str]) -> None:
+        """Put all the padding rows of a packed prefill chunk on the last request of the batch.
+
+        The scheduler pads the pieces together to one bucket, with the padding on its own last piece; the batch
+        may hold the requests in another order. The rows of the chunk must follow each other with the padding
+        after the last request, so the total stays and the padding moves to the last request of ``req_ids``.
+        """
+        padded = scheduler_output.num_scheduled_tokens_padded
+        actual = [scheduler_output.num_scheduled_tokens[r] for r in req_ids]
+        total = sum(padded[r] for r in req_ids)
+        for r, n in zip(req_ids, prefill_pack.spread_padding(actual, total)):
+            padded[r] = n
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig
     ) -> dict[str, torch.Tensor]:
@@ -11359,6 +11484,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.vllm_config.cache_config.block_size,
             block_sizes,
         )
+        self._check_prefill_pack(kv_cache_config, block_sizes, max_num_blocks_per_req)
 
         # Initialize InputBatch with block_sizes list matching the number of KV cache groups
         self.input_batch = make_input_batch(
