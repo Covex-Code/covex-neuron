@@ -258,13 +258,20 @@ class DFlashProposer:
         )
 
         assert num_reqs > 0
-        assert num_tokens % num_reqs == 0
-        tokens_per_req = num_tokens // num_reqs
-        req_indices_per_token = (
-            torch.arange(num_reqs, dtype=torch.int64)
-            .repeat_interleave(tokens_per_req)
-            .to(device)
-        )
+        if num_tokens % num_reqs == 0:
+            tokens_per_req = num_tokens // num_reqs
+            req_indices_per_token = (
+                torch.arange(num_reqs, dtype=torch.int64)
+                .repeat_interleave(tokens_per_req)
+                .to(device)
+            )
+        else:
+            # A step on a row graph (VLLM_NEURON_DSPARK_ROWS) holds a different number of rows for each request. The
+            # no-op correction moves no position, so only the shape of this index matters.
+            req_indices_per_token = (
+                (torch.arange(num_tokens, dtype=torch.int64) * num_reqs // num_tokens)
+                .to(device)
+            )
 
         return {
             "prev_sampled_token_ids": prev_sampled_token_ids,
@@ -336,8 +343,13 @@ class DFlashProposer:
         num_tokens: int,
         num_reqs: int,
         device: torch.device | None = None,
+        spec_rows: bool = False,
     ) -> dict[str, Any]:
-        """Build synthetic inputs for DFlash warmup and graph capture."""
+        """Build synthetic inputs for DFlash warmup and graph capture.
+
+        ``spec_rows``: a verify step on a row graph (VLLM_NEURON_DSPARK_ROWS), whose rejection output always has
+        ``num_speculative_tokens + 1`` columns, whatever the ratio of rows to requests.
+        """
         assert self.model is not None
         if device is None:
             device = self.device
@@ -360,7 +372,7 @@ class DFlashProposer:
             device=device,
         )
 
-        if num_tokens == num_reqs * (1 + self.num_speculative_tokens):
+        if spec_rows or num_tokens == num_reqs * (1 + self.num_speculative_tokens):
             raw_sampled_cols = self.num_speculative_tokens + 1
         else:
             raw_sampled_cols = 1
@@ -394,6 +406,7 @@ class DFlashProposer:
         num_tokens: int,
         num_reqs: int,
         attn_metadata: AttentionMetadata,
+        spec_rows: bool = False,
     ) -> None:
         """Warm up the compiled DFlash proposal path.
 
@@ -401,6 +414,7 @@ class DFlashProposer:
             num_tokens: Total synthetic token count.
             num_reqs: Number of synthetic requests.
             attn_metadata: Attention metadata for the warmup bucket.
+            spec_rows: The shape of a verify step on a row graph (VLLM_NEURON_DSPARK_ROWS).
 
         Example:
             >>> proposer.warmup(10, 1, attn_metadata)
@@ -415,7 +429,7 @@ class DFlashProposer:
         draft_output = self.propose(
             attn_metadata=attn_metadata,
             is_warmup=True,
-            **self._build_synthetic_inputs(num_tokens, num_reqs),
+            **self._build_synthetic_inputs(num_tokens, num_reqs, spec_rows=spec_rows),
         )
 
         # CPU compile traces on the meta device: the outputs hold no data, so the
@@ -434,6 +448,7 @@ class DFlashProposer:
         num_reqs: int,
         attn_metadata: AttentionMetadata,
         device: torch.device | None = None,
+        spec_rows: bool = False,
     ) -> None:
         """Extract the DFlash HLO graph with the capture backend.
 
@@ -462,7 +477,9 @@ class DFlashProposer:
                 attn_metadata=attn_metadata,
                 is_warmup=True,
                 model_override=self.capture_backend_model,
-                **self._build_synthetic_inputs(num_tokens, num_reqs, device=device),
+                **self._build_synthetic_inputs(
+                    num_tokens, num_reqs, device=device, spec_rows=spec_rows
+                ),
             )
         except CaptureComplete:
             logger.debug(

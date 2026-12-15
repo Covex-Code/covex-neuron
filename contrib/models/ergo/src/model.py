@@ -1238,21 +1238,32 @@ class ErgoAttention(nn.Module):
         attn_metadata[key] = masks
         return masks
 
-    def _write_block_kv(self, hidden_states, slot_mapping, block_size):
+    def _write_block_kv(self, hidden_states, slot_mapping, block_size, position_embeddings=None):
         """K/V of every token of a verify block, written before any row reads.
 
-        Global layers only (no RoPE). Same maths as the decode kernel's K/V:
-        projection, then the per-head RMSNorm of K in fp32. Under DCP the slot
-        mapping sends a token to the null block on every rank but its owner.
+        Same maths as the decode kernel's K/V: projection, the per-head RMSNorm of K in fp32, and for a
+        sliding-window layer the rotation of K (``position_embeddings``, the half-split cos/sin of each row's
+        position; a global layer has no RoPE). Under DCP the slot mapping sends a token to the null block on every
+        rank but its owner.
         """
-        assert self.sliding_window is None, "row verify is for the global (NoPE) layers"
+        assert self.sliding_window is None or position_embeddings is not None, (
+            "a sliding-window layer rotates K: it needs the rows' cos/sin"
+        )
         q, kv = self.q_size, self.kv_size
         x = hidden_states.to(self.dtype)
         k = x @ self.qkv_proj_weight[:, q : q + kv]
         v = x @ self.qkv_proj_weight[:, q + kv :]
         k32 = k.float()
         k32 = k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + self.eps)
-        k = (k32 * self.k_norm_weight.float().view(-1)).to(self.dtype)
+        k32 = k32 * self.k_norm_weight.float().view(-1)
+        if self.sliding_window is not None:
+            cos, sin = (t.float() for t in position_embeddings)
+            half = self.head_dim // 2
+            k32 = k32.view(-1, self.num_kv_heads_per_rank, self.head_dim)
+            c, sn = cos[:, None, :], sin[:, None, :]
+            rot = torch.cat((-k32[..., half:], k32[..., :half]), dim=-1)
+            k32 = (k32 * c + rot * sn).reshape(-1, self.kv_size)
+        k = k32.to(self.dtype)
         self._write_kv(k, v, slot_mapping, block_size)
 
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
@@ -1261,8 +1272,19 @@ class ErgoAttention(nn.Module):
         slot_mapping = md["slot_mapping"]
         block_size = md["block_size"]
         block_table = md["block_table_tensor"]
+        # VLLM_NEURON_DSPARK_ROWS: the step is a flat run of rows, request after request, each request with its own
+        # number of tokens (see vllm_neuron/vllm/spec_decode/dspark_rows.py); ``verify_row_req`` names the request
+        # slot of each row.
+        row_req = md.get("verify_row_req")
         B = block_table.shape[0]
         tokens, hidden = hidden_states.shape
+        swa_off = md.get("swa_kv_pos_offset")
+        if row_req is not None:  # every row is a one-token row with its request's table (and window offset)
+            row_idx = row_req.to(torch.int64)
+            block_table = block_table.index_select(0, row_idx)
+            if swa_off is not None:
+                swa_off = swa_off.index_select(0, row_idx)
+            B = tokens
         S = tokens // B
         assert tokens == B * S
         if self.fp8_packed and self.dcp_size == 1:
@@ -1284,17 +1306,18 @@ class ErgoAttention(nn.Module):
         # K01: with VLLM_NEURON_ERGO_VERIFY_ATTN=block the block stays B requests of S tokens (S <= 8): one call
         # reads each request's KV once and merges once, instead of S times. The block's K/V are still written
         # first, so a later token reads the earlier ones from the cache exactly as a row does.
-        verify = self.dcp_size > 1 and S > 1
+        verify = (self.dcp_size > 1 and S > 1) or row_req is not None
         block = (
             verify
+            and row_req is None
             and verify_attn_mode() == "block"
             and S <= _BLOCK_VERIFY_MAX_S
             and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
         )
         rows = verify and not block
         if verify:
-            self._write_block_kv(hidden_states, slot_mapping, block_size)
-        if rows:
+            self._write_block_kv(hidden_states, slot_mapping, block_size, position_embeddings if row_req is not None else None)
+        if rows and S > 1:
             block_table = block_table.repeat_interleave(S, dim=0)
             B, S = B * S, 1
 
@@ -1307,7 +1330,7 @@ class ErgoAttention(nn.Module):
         if self.sliding_window is not None:
             # The runner trimmed this layer's block table to the window and
             # gives the per-sequence offset of the first kept block.
-            off = md.get("swa_kv_pos_offset")
+            off = swa_off
             if off is not None:
                 pos_ids = pos_ids - off.view(B, 1).expand(B, S).reshape(1, B * S)
                 pos_ids = torch.clamp(pos_ids, min=0)

@@ -183,7 +183,23 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   the step small: `VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1` (small buckets of 8, 16, 32 and 64 rows) and
   `VLLM_NEURON_DSPARK_K_TABLE` (a smaller K for a server that runs more requests, so its full step stays at 128 rows or
   fewer). K is fixed for the server: a per-step K would need a verify graph and a drafter graph for each K, and the
-  drafter's inputs are shaped by K.
+  drafter's inputs are shaped by K. `VLLM_NEURON_DSPARK_ROWS` gives each request its own draft count inside a fixed
+  K instead (below).
+- **Draft length per request under a row budget (`VLLM_NEURON_DSPARK_ROWS`, off by default):** the verify step gets a
+  fixed number of rows, one graph for each listed count (for example `32,64,128`, at most 128, the rows the decode MoE
+  path serves). Each step the scheduler shares the rows among the running requests: the same number of drafts for each
+  while they fit; when they do not, the requests whose last block was accepted whole come first, then the ones that had no
+  block yet, then the one drafted longest ago, and a request left without drafts decodes plain in the same step. The
+  rows of a step are the live requests' rows, one row for each padding slot of the request bucket, and padding; the step
+  takes the smallest listed graph that holds them, and the warm-up compiles every (request bucket, graph) pair a step
+  can reach. When no request would get a draft (more requests than rows), the step is the plain decode step, and in such
+  a bucket the drafter also runs after the plain step, so speculation continues once requests leave. The drafter keeps
+  its fixed K (drafts the scheduler cuts are dropped, there is no drafter graph for each K), and the server keeps K at
+  the checkpoint's value whatever `--max-num-seqs`. It replaces `VLLM_NEURON_DSPARK_K_TABLE` (the two are refused
+  together) and needs synchronous scheduling, no data parallelism, the V1 model runner and no synthetic acceptance.
+  Global layers read each row as a one-token row of its request, as for DCP verify; the sliding-window layers write
+  the rows' K (norm, then rotation) and V first and then do the same, so the two layer kinds give the answer of
+  token-by-token decode. The row list is part of the compile-cache key while the switch is on.
 - **With host KV offloading (CPU offloading connector, DCP, sync copy mode):** DSpark and the offloading connector can run
   together. The explicit `xfer_mode: async` stays refused with speculative decoding, and so do the other speculative
   methods; the split pool (`VLLM_NEURON_KV_SPLIT_POOL`) still refuses speculative decoding. The connector copies only
@@ -247,6 +263,7 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_DSPARK_WINDOW` | unset (the checkpoint's `sliding_window`, 32768) | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive when set (4096 = the earlier reduced window); only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_DSPARK_RING_KERNEL` | `0` | `1` reads the drafter's KV ring with the NKI ring attention kernel instead of torch (same math; falls back to torch where the kernel cannot run); only with method `dspark` |
 | `VLLM_NEURON_DSPARK_VERIFY_BUCKETS` | `0` | `1` adds the request buckets whose verify step has at most 64 rows (`bucket x (K + 1)`: 1, 2, 4, 8 at K = 7) to an explicit `num_seqs_buckets` list, so a step with few requests does not pad to the largest bucket. No list in the config: nothing changes (the defaults are powers of two). Each added bucket is more graphs to compile and load. Only with method `dspark` |
+| `VLLM_NEURON_DSPARK_ROWS` | unset (off) | Verify rows per step as a fixed list, one graph for each entry, for example `32,64,128` (ascending, each at most 128). The scheduler shares the rows among the running requests each step (equal while they fit, else the requests whose last block was accepted whole first); a request with no drafts decodes plain in the same step, and a step where no request gets a draft is the plain decode step. Replaces `VLLM_NEURON_DSPARK_K_TABLE`; needs synchronous scheduling, no data parallelism, the V1 runner, no synthetic acceptance. The list and K are part of the compile-cache key while it is on. Only with method `dspark` |
 | `VLLM_NEURON_DSPARK_K_TABLE` | unset (off) | Drafts per step from the server's `--max-num-seqs`: `default` (up to 8 requests K = 7, up to 32 K = 3, up to 64 K = 1) or your own pairs `max_running:K`, for example `8:7,32:3`. It lowers K, never raises it, and the server logs the change. One server per concurrency point; the verify graphs then have the table's size, and the resulting K is part of the compile-cache fingerprint while the table is on. Only with method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |

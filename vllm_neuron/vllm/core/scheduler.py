@@ -44,6 +44,7 @@ from vllm_neuron.utils import prefill_pack
 from vllm_neuron.vllm.core.eviction_log import EvictionLog
 from vllm_neuron.vllm.core.hit_first import CacheVersion, move_hit_blocks_to_mru
 from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
+from vllm_neuron.vllm.spec_decode import dspark_rows
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -394,6 +395,16 @@ class NeuronScheduler(Scheduler):
                 self.max_num_seqs,
                 step=neuron_config.get("num_seqs_bucket_step"),
             )
+
+        # DSpark verify steps on a fixed row budget (VLLM_NEURON_DSPARK_ROWS): the row counts of the graphs, or ().
+        spec_cfg = vllm_config.speculative_config
+        self._rows_graphs: tuple[int, ...] = (
+            dspark_rows.parse_rows(envs.VLLM_NEURON_DSPARK_ROWS)
+            if getattr(spec_cfg, "method", None) == "dspark"
+            else ()
+        )
+        self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
+        self._rows_clock = 0
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -3437,6 +3448,8 @@ class NeuronScheduler(Scheduler):
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
         self._failed_kv_allocation = None
+        if self._rows_graphs:
+            self._share_verify_rows()
         self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
         try:
             with self._prefill_chunk_budget(prefill_only_step):
@@ -3538,6 +3551,52 @@ class NeuronScheduler(Scheduler):
                 ),
             )
         return scheduler_output
+
+    def _share_verify_rows(self) -> None:
+        """Cut each decoding request's drafts to its share of the verify rows (VLLM_NEURON_DSPARK_ROWS).
+
+        Runs before the base scheduler on a step whose running requests all decode. The drafts are the ones the
+        drafter proposed after the last step (``spec_token_ids``); the base scheduler then schedules a request's
+        anchor and the drafts left, so the step's rows are the plan's. Drafts cut here are dropped (the drafter
+        proposes anew after the step). A request whose last block accepted every draft ranks first. When the plan
+        gives no request a draft, every request's drafts go and the step is a plain decode step.
+        """
+        running = list(self.running)
+        if not running or any(self._is_prefill_request(r) for r in running):
+            return
+        avail = [len(r.spec_token_ids or ()) for r in running]
+        if not any(avail):
+            return
+        # Rank: the requests whose last block was accepted whole first, then the requests that had no block yet,
+        # then the rest, the one drafted longest ago first (so no request starves behind others that keep missing).
+        self._rows_clock += 1
+        keys = []
+        for i, r in enumerate(running):
+            last = getattr(r, "_rows_last", None)  # (drafts sent, outputs before the step, step of the last draft)
+            if last is None:
+                keys.append((1, -1, i))
+                continue
+            sent, outputs, drafted_at = last
+            whole = sent > 0 and r.num_output_tokens - outputs - 1 == sent
+            keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
+        rank = sorted(range(len(running)), key=keys.__getitem__)
+        plan = dspark_rows.plan_step(
+            avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
+        )
+        drafts = plan.drafts if plan is not None else (0,) * len(running)
+        for r, d in zip(running, drafts):
+            r.spec_token_ids = list(r.spec_token_ids)[:d]
+            before = getattr(r, "_rows_last", None)
+            r._rows_last = (
+                d,
+                r.num_output_tokens,
+                self._rows_clock if d > 0 else (before[2] if before else -1),
+            )
+        if plan is None:
+            self.rows_stats["plain_steps"] += 1
+            self.rows_stats["plain_rows"] += len(running)
+        else:
+            self.rows_stats["spec_steps"] += 1
 
     def _drafting_slots(self) -> int:
         """Return the input slots per request that the base scheduler keeps free for drafting.

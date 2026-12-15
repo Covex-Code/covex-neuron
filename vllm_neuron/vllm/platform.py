@@ -2782,6 +2782,9 @@ class NeuronPlatform(Platform):
         rows, ``max_num_seqs * (K + 1)``, so a large batch gets a smaller K
         (``vllm_neuron/vllm/spec_decode/dspark.py``).
         """
+        from vllm_neuron.vllm.spec_decode import dspark_rows
+
+        rows_on = dspark_rows.validate_config(vllm_config)
         spec = vllm_config.speculative_config
         if spec is None or getattr(spec, "method", None) != "dspark":
             return
@@ -2791,7 +2794,8 @@ class NeuronPlatform(Platform):
         from vllm_neuron import envs
         from vllm_neuron.vllm.spec_decode.dspark import parse_k_table
 
-        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        # With a row budget, the verify rows do not grow with max_num_seqs: K stays what the checkpoint gives.
+        max_num_seqs = 1 if rows_on else vllm_config.scheduler_config.max_num_seqs
         table_text = envs.VLLM_NEURON_DSPARK_K_TABLE
         k_table = parse_k_table(table_text) if table_text else None
         block_size = dflash_checkpoint_block_size(spec.draft_model_config.hf_config)
