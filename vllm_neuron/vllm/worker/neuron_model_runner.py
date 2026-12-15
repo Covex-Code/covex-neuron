@@ -889,6 +889,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     _dp_identity_resolved: bool = False
     _dp_identity_constant: int | None = None
     _previous_dummy_output: Any = None
+    # Request slots of a prefill chunk; 1 is one request per chunk (VLLM_NEURON_PREFILL_PACK off).
+    _pack: int = 1
     # Serialises InputBatch mutation between the worker main thread and the async-output
     # thread. See _batch_mutation_lock for the race and for why it cannot deadlock. A
     # mutable class attribute would be shared between runners, so __init__ makes the lock.
