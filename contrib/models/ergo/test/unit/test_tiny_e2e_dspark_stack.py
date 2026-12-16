@@ -9,7 +9,9 @@ with everything the served server turns on, in three engines over the same reque
     (``ergo_tiny_dspark_ckpt``), so several drafts are accepted per step and a rejection falls in the middle of a
     block;
   * ``k7_rows``: the same drafter with ``VLLM_NEURON_DSPARK_ROWS=16``, so four decoding requests share 16 verify rows
-    (``k7`` gives them 32) and their blocks have unequal lengths.
+    (``k7`` gives them 32) and their blocks have unequal lengths;
+  * ``k7_group``: ``k7_rows`` with a drafter of one KV head, which both ranks replicate, and its ring slots split over
+    them (``VLLM_NEURON_DSPARK_GROUP_RING=1``). Not in the default list.
 
 ``ERGO_E2E_DSPARK_STACK_RUNS=plain,k7,k3`` picks the engines; ``k3`` is a random drafter (nothing is accepted).
 
@@ -72,10 +74,14 @@ MAX_TOKENS = dspark_e2e.MAX_TOKENS
 HOST_BYTES = 256 << 20
 OUT = e2e.OUT
 
-RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k7_rows": (7, "bigram"), "k3": (3, "random")}
+RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k7_rows": (7, "bigram"), "k7_group": (7, "bigram"), "k3": (3, "random")}
 RUN_NAMES = [r for r in os.environ.get("ERGO_E2E_DSPARK_STACK_RUNS", "plain,k7,k7_rows").split(",") if r]
 ROW_BUDGET = 16
-RUN_ENV = {"k7_rows": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET)}}
+RUN_ENV = {
+    "k7_rows": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET)},
+    "k7_group": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET), "VLLM_NEURON_DSPARK_GROUP_RING": "1"},
+}
+DRAFT_KV_HEADS = {"k7_group": 1}
 
 STACK_ENV = {
     "VLLM_NEURON_FP8_KV_CARRIER": "separate_fp8",
@@ -120,11 +126,12 @@ def _worker_install_probes(worker):
     chunk carried."""
     import ergo_neuron.decode_exact as de
 
+    from vllm_neuron.model.qwen3.dspark_model import DSparkQwen3Model
     from vllm_neuron.utils import prefill_pack
 
     if getattr(de, "_stack_probe", None) is not None:
         return True
-    de._stack_probe = {"exact_calls": 0, "exact_rows": 0, "max_packed": 0, "pack_vectors": 0}
+    de._stack_probe = {"exact_calls": 0, "exact_rows": 0, "max_packed": 0, "pack_vectors": 0, "split_ring_steps": 0}
     real_partial = de.partial_attention
     real_vectors = prefill_pack.request_vectors
 
@@ -138,6 +145,14 @@ def _worker_install_probes(worker):
         de._stack_probe["max_packed"] = max(de._stack_probe["max_packed"], sum(1 for n in lens if n > 0))
         return real_vectors(priors, lens, slots)
 
+    real_rows = DSparkQwen3Model._local_rows
+
+    def rows(self, ring_slots):
+        assert self.k_ring[0].shape[0] == MAX_NUM_SEQS // 2 + 1, "the ring still holds every slot"
+        de._stack_probe["split_ring_steps"] += 1
+        return real_rows(self, ring_slots)
+
+    DSparkQwen3Model._local_rows = rows
     de.partial_attention = partial
     prefill_pack.request_vectors = vectors
     return True
@@ -288,7 +303,8 @@ def runs(tmp_path_factory):
     for name, (k, flavour) in RUNS.items():
         if k is None or name not in RUN_NAMES:
             continue
-        draft = make_tiny_dspark_checkpoint(str(root / f"draft_{name}"), bigram=bigram if flavour == "bigram" else None)
+        draft = make_tiny_dspark_checkpoint(str(root / f"draft_{name}"), bigram=bigram if flavour == "bigram" else None,
+                                            num_key_value_heads=DRAFT_KV_HEADS.get(name))
         out[name] = _run_engine(name, ckpt, draft, k)
     with open(os.path.join(OUT, "dspark_stack_flows.json"), "w") as f:
         json.dump(
@@ -312,7 +328,7 @@ def _flow(runs, name, flow):
 
 
 def _spec_runs(runs):
-    return [n for n in ("k7", "k7_rows", "k3") if n in runs]
+    return [n for n in ("k7", "k7_rows", "k7_group", "k3") if n in runs]
 
 
 @pytest.mark.parametrize("flow", ["wave", "host"])
@@ -356,7 +372,14 @@ def test_the_row_budget_was_kept_and_shared(runs):
     assert 0 < tokens < 7 * drafts, f"{tokens} draft tokens in {drafts} drafts: no block was cut to fit the budget"
 
 
-@pytest.mark.parametrize("name", ["k7", "k7_rows"])
+def test_the_split_ring_ran_on_every_rank(runs):
+    if "k7_group" not in runs:
+        pytest.skip("k7_group not selected")
+    steps = [p["split_ring_steps"] for p in runs["k7_group"]["_probes"]]
+    assert len(steps) == e2e.TP and min(steps) > 0, steps
+
+
+@pytest.mark.parametrize("name", ["k7", "k7_rows", "k7_group"])
 def test_the_drafter_proposed_and_the_target_accepted(runs, name):
     if name not in runs:
         pytest.skip(f"{name} not selected")
