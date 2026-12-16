@@ -131,6 +131,22 @@ def _scheduler_option(neuron_config, key: str, default):
     return neuron_config.get(key, default)
 
 
+def skip_decode_holdback(kv_transfer_config, rows_graphs: tuple[int, ...]) -> bool:
+    """Whether a pure KV consumer keeps its running decodes beside a request that joins (see ``__init__``).
+
+    Never with the verify row budget (VLLM_NEURON_DSPARK_ROWS): ``_share_verify_rows`` plans the rows of the running
+    requests before the base scheduler admits anyone, and the base pads an admitted one-token recompute to 1 + K rows
+    when it runs beside decodes. Those rows are not in the plan, so the step could need more rows than the largest
+    graph. With the holdback the request runs alone (its padding is dropped) or waits for a step of its own.
+    """
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_consumer
+        and not kv_transfer_config.is_kv_producer
+        and not rows_graphs
+    )
+
+
 class SchedulerState(Enum):
     """Scheduler state for Neuron platform.
 
@@ -281,11 +297,13 @@ class NeuronScheduler(Scheduler):
         # decides whether the actual waiters qualify. ``is_kv_consumer`` is also true for
         # kv_both, which produces as well and can hold a local prefill that does need the
         # holdback, so exclude a producer too and keep this to a pure decode pool.
-        self._skip_decode_holdback = (
-            kv_transfer_config is not None
-            and kv_transfer_config.is_kv_consumer
-            and not kv_transfer_config.is_kv_producer
+        # Never with the verify row budget (VLLM_NEURON_DSPARK_ROWS): see skip_decode_holdback.
+        self._rows_graphs: tuple[int, ...] = (
+            dspark_rows.parse_rows(envs.VLLM_NEURON_DSPARK_ROWS)
+            if getattr(vllm_config.speculative_config, "method", None) == "dspark"
+            else ()
         )
+        self._skip_decode_holdback = skip_decode_holdback(kv_transfer_config, self._rows_graphs)
         logger.info(
             "Decode holdback skip: %s. A pure KV consumer keeps the running decodes when "
             "every admissible waiter is an asynchronous KV pull.",
@@ -397,14 +415,10 @@ class NeuronScheduler(Scheduler):
             )
 
         # DSpark verify steps on a fixed row budget (VLLM_NEURON_DSPARK_ROWS): the row counts of the graphs, or ().
-        spec_cfg = vllm_config.speculative_config
-        self._rows_graphs: tuple[int, ...] = (
-            dspark_rows.parse_rows(envs.VLLM_NEURON_DSPARK_ROWS)
-            if getattr(spec_cfg, "method", None) == "dspark"
-            else ()
-        )
+        # (self._rows_graphs is set above, before the decode holdback flag that depends on it.)
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
+        self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -3458,6 +3472,8 @@ class NeuronScheduler(Scheduler):
             self._pack_cut_stride = 0
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
+        if self._rows_cut:
+            self._restore_unscheduled_drafts(scheduler_output)
         self._note_prefill_refusal(running_holdback, scheduler_output)
         self._log_split_pool_free()
         self._record_resumed_prefill_ends(scheduler_output)
@@ -3561,6 +3577,7 @@ class NeuronScheduler(Scheduler):
         proposes anew after the step). A request whose last block accepted every draft ranks first. When the plan
         gives no request a draft, every request's drafts go and the step is a plain decode step.
         """
+        self._rows_cut = []
         running = list(self.running)
         if not running or any(self._is_prefill_request(r) for r in running):
             return
@@ -3584,9 +3601,12 @@ class NeuronScheduler(Scheduler):
             avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
         )
         drafts = plan.drafts if plan is not None else (0,) * len(running)
+        self._rows_cut = []
         for r, d in zip(running, drafts):
-            r.spec_token_ids = list(r.spec_token_ids)[:d]
             before = getattr(r, "_rows_last", None)
+            if d < len(r.spec_token_ids or ()):
+                self._rows_cut.append((r, list(r.spec_token_ids), before))
+            r.spec_token_ids = list(r.spec_token_ids)[:d]
             r._rows_last = (
                 d,
                 r.num_output_tokens,
@@ -3597,6 +3617,22 @@ class NeuronScheduler(Scheduler):
             self.rows_stats["plain_rows"] += len(running)
         else:
             self.rows_stats["spec_steps"] += 1
+
+    def _restore_unscheduled_drafts(self, scheduler_output: "SchedulerOutput") -> None:
+        """Give back the drafts that ``_share_verify_rows`` cut from a request the base scheduler did not schedule.
+
+        The base clears ``spec_token_ids`` of each request it schedules, and the drafter proposes anew after the
+        step. A request left out of the step (the token budget ran out first) keeps the cut list, and nothing
+        proposes for it again, so its next step would start from fewer drafts than the drafter made. Its tokens did
+        not move, so the whole proposal is still valid; its rank record goes back too, since no block was sent.
+        """
+        scheduled = scheduler_output.num_scheduled_tokens
+        for r, drafts, last in self._rows_cut:
+            if r.request_id in scheduled or r.request_id not in self.requests or r.status != RequestStatus.RUNNING:
+                continue
+            r.spec_token_ids = drafts
+            r._rows_last = last
+        self._rows_cut = []
 
     def _drafting_slots(self) -> int:
         """Return the input slots per request that the base scheduler keeps free for drafting.

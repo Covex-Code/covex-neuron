@@ -52,6 +52,7 @@ class Toy:
         self.by_req = []  # per decode step: {request id: drafts sent}
         self.fault = []  # what broke an invariant
         self.accepted = {}  # rid -> [(sent, accepted)]
+        self.sched = []  # the scheduler outputs, one per step
 
     def add(self, rid, n, max_tokens, seed=None):
         self.s.add_request(make_request(rid, prompt(seed or len(rid) + n, n), max_tokens))
@@ -70,6 +71,10 @@ class Toy:
             computed[rid] = n
         drafts = out.scheduled_spec_decode_tokens or {}
         req_ids = list(out.num_scheduled_tokens)
+        self.sched.append(out)
+        in_prefill = {computed[r] < s.requests[r].num_prompt_tokens for r in req_ids}
+        if len(in_prefill) == 2:  # a request computing its prompt (a last-token recompute too) beside decodes
+            self.fault.append(("prefill beside decode", {r: out.num_scheduled_tokens[r] for r in req_ids}))
         decode_only = all(computed[r] >= s.requests[r].num_prompt_tokens for r in req_ids)
         if decode_only:
             sent = [len(drafts.get(r, ())) for r in req_ids]
@@ -256,3 +261,89 @@ def test_a_request_whose_last_block_was_fully_accepted_goes_first(model_dirs, mo
         assert b["g5"] >= 1 and b["g6"] >= 1, b
     for rid in ids:  # the others take turns on the remaining rows
         assert any(b[rid] > 0 for b in full[:6]), (rid, full[:6])
+
+
+
+
+# --- a request that joins ----------------------------------------------------------------------------------------
+
+
+def add_recompute(toy, rid, n, max_tokens, seed):
+    """A waiting request whose KV is all there but its last token (a finished load from the host tier, or a full
+    prefix hit): the base scheduler gives it one token to compute, and pads that to 1 + K rows beside decodes."""
+    toy.add(rid, n, max_tokens, seed=seed)
+    toy.s.requests[rid].num_computed_tokens = n - 1
+
+
+def seven_decoding(model_dirs, order="fcfs"):
+    s = make_scheduler(model_dirs)
+    s.waiting_order = order
+    toy = Toy(s)
+    ids = [f"d{i}" for i in range(7)]  # seven requests: with 16 or 32 rows the verify step is already cut to fit
+    for i, rid in enumerate(ids):
+        toy.add(rid, 40 + i, 80)
+    toy.run(lambda: all(len(toy.out.get(r, ())) >= 4 for r in ids))
+    return s, toy, ids
+
+
+@pytest.mark.parametrize("order", ["fcfs", "hit_first"])
+def test_a_one_token_recompute_joins_alone_never_beside_a_verify_step(model_dirs, rows, order):
+    """_share_verify_rows plans the running requests only. The base scheduler pads a joining one-token recompute to
+    1 + K placeholder rows when it runs beside decodes, which the plan does not hold. NeuronScheduler._schedule hides
+    the decodes in the step that admits a waiter (branch 3.2), so the request runs alone and its padding is dropped
+    (_drop_lone_spec_padding): no step mixes the two."""
+    s, toy, ids = seven_decoding(model_dirs, order)
+    seen = len(toy.sched)
+    add_recompute(toy, "hit", 257, 12, seed=3)
+    toy.run(toy.done("hit"))
+    joined = [o for o in toy.sched[seen:] if "hit" in o.num_scheduled_tokens]
+    assert joined and dict(joined[0].num_scheduled_tokens) == {"hit": 1}, joined[0].num_scheduled_tokens
+    assert not joined[0].scheduled_spec_decode_tokens
+    assert toy.fault == []
+    toy.run(toy.done(*ids))
+    toy.expect_plain("hit", 257, 12)
+    for i, rid in enumerate(ids):
+        toy.expect_plain(rid, 40 + i, 80)
+
+
+def test_the_check_sees_a_waiter_that_joins_beside_decodes(model_dirs, rows, monkeypatch):
+    """The test above is not vacuous: when the decodes are kept (what a pure KV consumer does for a pull), the same
+    request joins the verify step padded to 1 + K rows, and the check reports it."""
+    s, toy, ids = seven_decoding(model_dirs)
+    monkeypatch.setattr(s, "_is_async_kv_pull", lambda request: True)
+    s._skip_decode_holdback = True
+    seen = len(toy.sched)
+    add_recompute(toy, "hit", 257, 12, seed=3)
+    toy.step()
+    joined = toy.sched[seen]
+    assert joined.num_scheduled_tokens["hit"] == 1 + K and len(joined.num_scheduled_tokens) > 1
+    assert any(fault[0] == "prefill beside decode" for fault in toy.fault)
+
+
+def test_the_decode_holdback_skip_is_off_with_the_row_budget(monkeypatch):
+    """A pure KV consumer keeps its decodes beside a joining request; with the row budget that is the step above."""
+    from types import SimpleNamespace
+
+    from vllm_neuron.vllm.core.scheduler import skip_decode_holdback
+
+    consumer = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+    both = SimpleNamespace(is_kv_consumer=True, is_kv_producer=True)
+    assert skip_decode_holdback(consumer, ()) is True
+    assert skip_decode_holdback(consumer, (32, 64)) is False
+    assert skip_decode_holdback(both, ()) is False
+    assert skip_decode_holdback(None, ()) is False
+
+
+def test_drafts_cut_for_a_request_the_step_leaves_out_come_back(model_dirs, rows):
+    """The plan cuts every running request's drafts, but the base scheduler may not reach the last requests (the
+    token budget runs out). Nothing proposes for a request that did not run, so it would carry the cut list on."""
+    s, toy, ids = seven_decoding(model_dirs)
+    assert all(len(s.requests[r].spec_token_ids) == K for r in ids)
+    s.max_num_scheduled_tokens = 12  # the first request or two use it up
+    out = s.schedule()
+    left_out = [r for r in ids if r not in out.num_scheduled_tokens]
+    assert left_out and len(left_out) < len(ids)
+    for r in left_out:
+        assert len(s.requests[r].spec_token_ids) == K, (r, s.requests[r].spec_token_ids)
+    for r in out.num_scheduled_tokens:  # the ones that ran gave their drafts to the step
+        assert not s.requests[r].spec_token_ids
