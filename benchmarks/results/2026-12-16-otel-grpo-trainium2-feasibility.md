@@ -9,6 +9,8 @@
 
 The OTel GRPO **client/config path works** on Trainium2: the launcher dry-run succeeds against Muse-Glimmer-30B and the 70-prompt `grpo_prompts.jsonl` dataset, and the host-side tests pass (`70/70` judge tests, `36/36` GRPO loss/config tests). A **real GRPO training run is not supported as shipped**: OTel's `DOCKER_IMAGE_TRAINIUM2.md` is documentation-only/unverified, there is no published Trainium image, and the Neuron serving branch explicitly strips live LoRA/adapter serving. Full GRPO on Trainium requires the porting work below (image + training stack + live adapter sync). The shortest path to *see basic GRPO work today* is a supported GPU box (`GRPO_PLATFORM=rocm` or `cuda`).
 
+**Status:** feasibility/planning report only — implementation stages B1–B3 have not started; no code or runtime change is included in this PR.
+
 ## 2. Evidence from the Trainium2 check
 
 ### Dry-run (succeeded)
