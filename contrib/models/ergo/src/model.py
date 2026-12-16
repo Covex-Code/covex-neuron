@@ -1474,8 +1474,10 @@ class ErgoAttention(nn.Module):
                 out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
             return out
 
-        # One KV head per core: drop the head dim (packed K is one dim higher).
-        k_cache, v_cache = self._squeezed_pools(False)
+        # The pools keep their head dim: the library kernel drops it inside. Dropped here, the view is one value that all
+        # calls of the step read, and once a batch runs in several calls (the loop bound: calls of 8 rows) the device
+        # compiler materialised it as a copy of the whole pool.
+        k_cache, v_cache = self._decode_pools(False)
         x3 = hidden_states.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was

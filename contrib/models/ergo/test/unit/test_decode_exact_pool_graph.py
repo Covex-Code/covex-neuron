@@ -58,7 +58,7 @@ class _Step(nn.Module):
         self.a, self.exact = attn, exact
 
     def _read(self, idx):
-        k, v = self.a._squeezed_pools(self.exact)
+        k, v = self.a._squeezed_pools(True) if self.exact else self.a._decode_pools(False)
         # the read stands for the kernel: it needs the pool itself, whatever its dtype
         return k.index_select(0, idx).to(torch.float32).sum() + v.index_select(0, idx).to(torch.float32).sum()
 
@@ -186,12 +186,15 @@ def test_a_layer_that_is_not_a_carrier_keeps_its_cache():
     assert k.dtype == v.dtype == torch.bfloat16
 
 
-def test_decode_step_reads_its_pools_through_squeezed_pools():
-    """The decode step must take the pools from ``_squeezed_pools``: a read of ``self.k_cache`` there brings the view back."""
-    for fn in (ErgoAttention.forward_decode, ErgoAttention._decode_exact_out):
+def test_decode_step_reads_its_pools_through_the_helpers():
+    """The decode step must take the pools from the helpers: a read of ``self.k_cache`` there brings the view back. The
+    library step hands them over with their head dim: at 24 slots and 524,288 tokens, where a step is several calls, the
+    squeezed view was compiled as a copy of one half of the global pool (909 MiB of 1,206 in the 32-row graph; 297 without)."""
+    for fn, read in ((ErgoAttention.forward_decode, "self._decode_pools(False)"), (ErgoAttention._decode_exact_out, "self._squeezed_pools(True)")):
         src = inspect.getsource(fn)
-        assert "self._squeezed_pools(" in src, fn.__name__
+        assert read in src, fn.__name__
         assert "self.k_cache, self.v_cache" not in src, fn.__name__
+    assert "_squeezed_pools(" not in inspect.getsource(ErgoAttention.forward_decode)
     assert "self._decode_pools(exact)" in inspect.getsource(ErgoAttention._squeezed_pools)
 
 
