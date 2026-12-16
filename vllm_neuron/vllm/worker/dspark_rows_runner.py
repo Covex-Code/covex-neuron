@@ -10,6 +10,7 @@ keeps its own code for the rest.
 from __future__ import annotations
 
 import logging
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -19,6 +20,18 @@ from vllm_neuron import envs
 from vllm_neuron.vllm.spec_decode import dspark_rows
 
 logger = logging.getLogger(__name__)
+
+
+class RowsVariant(NamedTuple):
+    """One graph of a request bucket on the row budget.
+
+    ``target_rows``: rows of the target's verify graph (None: no target graph, the drafter's plain step only);
+    ``draft_tokens``: ``num_tokens`` of the drafter's graph; ``spec_rows``: whether that graph is a verify step.
+    """
+
+    target_rows: int | None
+    draft_tokens: int
+    spec_rows: bool
 
 
 class DSparkRowsRunnerMixin:
@@ -153,6 +166,35 @@ class DSparkRowsRunnerMixin:
         pairs = self._rows_graph_pairs(buckets, max(buckets))
         return [rows for bucket, rows in pairs if bucket == batch_size]
 
+    def _rows_variants(self, batch_size: int) -> list[RowsVariant]:
+        """The graphs a request bucket runs beside the plain decode graph, in warm-up order.
+
+        THE list of the row-budget server: the warm-up (``_rows_run_variants``) and the parallel graph extraction in the
+        worker (``_build_decode_trace_jobs``, ``_build_drafter_trace_jobs``, ``_extract_decode_drafter_graphs``) both
+        read it, so they cannot name different graphs. One entry for each verify graph of the bucket (the target at
+        ``rows`` rows and the drafter on the same rows), then the drafter's plain-step graph where the bucket never
+        holds a draft (see ``_rows_plain_only``); the target's plain graph is the no-spec graph every spec server has.
+        """
+        out = [RowsVariant(rows, rows, True) for rows in self._rows_graphs_for_bucket(batch_size)]
+        if self._rows_plain_only(batch_size):
+            out.append(RowsVariant(None, batch_size, False))
+        return out
+
+    def _rows_draft_metadata(
+        self, variant: RowsVariant, batch_size: int, ctx_bucket: int | None, device=None
+    ) -> dict:
+        """The attention metadata the drafter's graph of ``variant`` is built with."""
+        layout = (
+            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens) if variant.spec_rows else None
+        )
+        return self._build_warmup_attention_metadata(
+            num_tokens=variant.draft_tokens,
+            num_reqs=batch_size,
+            ctx_bucket=ctx_bucket,
+            device=device,
+            rows_layout=layout,
+        )
+
     def _rows_run_variants(
         self,
         batch_size: int,
@@ -162,41 +204,25 @@ class DSparkRowsRunnerMixin:
         run_target,
         run_draft,
     ) -> None:
-        """Run ``run_target(kwargs)`` and ``run_draft(num_tokens, attn_metadata)`` for every verify graph of the bucket,
-        and the drafter's plain-step graph where the bucket never holds a draft (see _rows_plain_only)."""
-        for graph_rows in self._rows_graphs_for_bucket(batch_size):
-            kwargs = self._build_decode_synthetic_inputs(
-                batch_size,
-                context_len,
-                spec_decode_enabled=True,
-                ctx_bucket=ctx_bucket,
-                device=device,
-                compiled_graph_input=True,
-                rows_graph=graph_rows,
-            )
-            run_target(kwargs)
-            layout = dspark_rows.build_layout([0] * batch_size, batch_size, graph_rows)
-            run_draft(
-                graph_rows,
-                self._build_warmup_attention_metadata(
-                    num_tokens=graph_rows,
-                    num_reqs=batch_size,
+        """Run ``run_target(kwargs)`` and ``run_draft(num_tokens, attn_metadata, spec_rows)`` for every entry of
+        ``_rows_variants``: each verify graph of the bucket, and the drafter's plain-step graph where the bucket
+        never holds a draft."""
+        for variant in self._rows_variants(batch_size):
+            if variant.target_rows is not None:
+                kwargs = self._build_decode_synthetic_inputs(
+                    batch_size,
+                    context_len,
+                    spec_decode_enabled=True,
                     ctx_bucket=ctx_bucket,
                     device=device,
-                    rows_layout=layout,
-                ),
-                True,
-            )
-        if self._rows_plain_only(batch_size):
+                    compiled_graph_input=True,
+                    rows_graph=variant.target_rows,
+                )
+                run_target(kwargs)
             run_draft(
-                batch_size,
-                self._build_warmup_attention_metadata(
-                    num_tokens=batch_size,
-                    num_reqs=batch_size,
-                    ctx_bucket=ctx_bucket,
-                    device=device,
-                ),
-                False,
+                variant.draft_tokens,
+                self._rows_draft_metadata(variant, batch_size, ctx_bucket, device),
+                variant.spec_rows,
             )
 
     def _rows_plain_only(self, bucket: int) -> bool:

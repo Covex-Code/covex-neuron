@@ -369,3 +369,139 @@ def test_only_the_step_just_planned_gets_the_row_to_slot_tensor():
     assert f._rows_row_req_for(8, "cpu") is None  # a step of other rows (the layout is stale for it)
     f._rows_plan_step(np.array([1, 1]), 4, False, False)  # a plain step clears the layout
     assert f._rows_row_req_for(lay.graph_rows, "cpu") is None
+
+
+# --- the graphs the start compiles in parallel are the graphs the warm-up runs -------------------------------------
+
+
+class TraceRunner(Fake):
+    """A runner whose graph builders only record what they were asked for."""
+
+    drafter = SimpleNamespace(warmup="drafter.warmup")
+
+    def __init__(self, k=K, graphs="32,64,128", buckets=(1, 2, 4, 8, 16, 32), pack=1):
+        super().__init__(k=k, graphs=graphs, buckets=buckets)
+        self._pack = pack
+
+    def _drafter_prefill_slots(self):
+        return max(1, self._pack)
+
+    def _build_decode_synthetic_inputs(self, batch_size, context_len=256, spec_decode_enabled=False,
+                                       decode_token_threshold=None, ctx_bucket=None, device=None,
+                                       compiled_graph_input=False, null_kv=False, rows_graph=None):
+        tokens = batch_size * (1 + self._rows_k()) if spec_decode_enabled else batch_size
+        return {"batch": batch_size, "ctx": ctx_bucket, "spec": spec_decode_enabled,
+                "tokens": rows_graph if rows_graph is not None else tokens}
+
+    def _build_warmup_attention_metadata(self, num_tokens, num_reqs, ctx_bucket=None, device=None, rows_layout=None,
+                                         **_):
+        return {"tokens": num_tokens, "reqs": num_reqs, "ctx": ctx_bucket,
+                "layout_rows": None if rows_layout is None else rows_layout.graph_rows}
+
+    def _build_prefill_synthetic_inputs(self, bucket_size, kv_seg_size, device=None):
+        return {"attn_metadata": {"prefill": bucket_size, "kv": kv_seg_size}}
+
+
+def _worker(runner):
+    import types
+
+    from vllm_neuron.vllm.worker.neuron_worker import NeuronWorker
+
+    w = NeuronWorker.__new__(NeuronWorker)
+    w.model_runner = runner
+    w.vllm_config = SimpleNamespace(use_v2_model_runner=False)
+    w._build_trace_job = types.MethodType(lambda self, inp, **kw: ("target", inp), w)
+    return w
+
+
+def _warmup_shapes(runner, batch_size, ctx_bucket):
+    """What runner.warmup_decode runs for a bucket beside the plain graphs: target kwargs and drafter calls."""
+    targets, drafts = [], []
+    runner._rows_run_variants(
+        batch_size, 256, ctx_bucket, None, targets.append, lambda n, md, rows: drafts.append((n, batch_size, md, rows))
+    )
+    return targets, drafts
+
+
+@pytest.mark.parametrize("k", [7, 8])
+@pytest.mark.parametrize("graphs", ["32,64,128", "16"])
+def test_trace_jobs_are_the_shapes_the_warmup_runs(k, graphs):
+    runner = TraceRunner(k=k, graphs=graphs, buckets=BUCKETS[:-1] + (32,))
+    buckets = [1, 2, 4, 8, 16, 32]
+    decode_targets = [(b, ctx) for b in buckets for ctx in (4096, 8192)]
+    worker = _worker(runner)
+    jobs = worker._build_decode_trace_jobs(decode_targets)
+    spec_jobs = sorted((j[1]["batch"], j[1]["ctx"], j[1]["tokens"]) for j in jobs if j[1]["spec"])
+    plain_jobs = sorted((j[1]["batch"], j[1]["ctx"], j[1]["tokens"]) for j in jobs if not j[1]["spec"])
+    want_spec, want_draft = [], []
+    for b, ctx in decode_targets:
+        targets, drafts = _warmup_shapes(runner, b, ctx)
+        want_spec += [(t["batch"], t["ctx"], t["tokens"]) for t in targets]
+        want_draft += [(n, r, md, rows) for n, r, md, rows in drafts]
+    assert spec_jobs == sorted(want_spec)
+    assert plain_jobs == sorted((b, ctx, b) for b, ctx in decode_targets)  # the one plain graph of each target
+    assert want_spec  # the comparison saw verify graphs
+
+    drafter_jobs = worker._build_drafter_trace_jobs([], decode_targets)
+    got_draft = sorted(
+        (j[1]["num_tokens"], j[1]["num_reqs"], j[1]["attn_metadata"]["ctx"], j[1]["spec_rows"],
+         j[1]["attn_metadata"]["layout_rows"]) for j in drafter_jobs
+    )
+    assert got_draft == sorted((n, r, md["ctx"], rows, md["layout_rows"]) for n, r, md, rows in want_draft)
+    # the plain-only buckets (no free row beside the largest graph) have the drafter's plain graph and no verify graph
+    top = runner._rows_graphs_cfg()[-1]
+    assert {(j[1]["num_tokens"], j[1]["spec_rows"]) for j in drafter_jobs if j[1]["num_reqs"] >= top} == {
+        (b, False) for b in buckets if b >= top
+    }
+
+
+@pytest.mark.parametrize("k", [7, 8])
+def test_every_bucket_up_to_32_has_exactly_the_warmups_graphs(k):
+    """The old list named 256 and 288 rows for bucket 32; with the list 32,64,128 no graph is above 128 rows."""
+    runner = TraceRunner(k=k)
+    worker = _worker(runner)
+    jobs = worker._build_decode_trace_jobs([(b, 4096) for b in range(1, 33)])
+    assert max(j[1]["tokens"] for j in jobs) <= 128
+
+
+def test_the_xla_route_extracts_the_same_drafter_graphs():
+    runner = TraceRunner()
+    worker = _worker(runner)
+    calls = []
+    runner.drafter = SimpleNamespace(
+        warmup="drafter.warmup", graph_extract=lambda **kw: calls.append(kw)
+    )
+    decode_targets = [(1, 4096), (8, 4096), (32, 4096)]
+    worker._extract_decode_drafter_graphs(decode_targets)
+    jobs = worker._build_drafter_trace_jobs([], decode_targets)
+    key = lambda kw: (kw["num_tokens"], kw["num_reqs"], kw["attn_metadata"]["layout_rows"], kw["spec_rows"])
+    assert sorted(map(key, calls)) == sorted(key(j[1]) for j in jobs)
+    worker._extract_prefill_drafter_graphs([(512, 0)])
+    assert calls[-1]["num_reqs"] == 1
+
+
+@pytest.mark.parametrize("pack", [1, 4])
+def test_drafter_prefill_job_has_the_slots_of_the_warmup(pack):
+    runner = TraceRunner(pack=pack)
+    worker = _worker(runner)
+    jobs = worker._build_drafter_trace_jobs([(512, 0), (1024, 0)], [])
+    assert [(j[1]["num_tokens"], j[1]["num_reqs"]) for j in jobs] == [(1024, pack), (512, pack)]
+    calls = []
+    runner.drafter = SimpleNamespace(warmup="w", graph_extract=lambda **kw: calls.append(kw))
+    worker._extract_prefill_drafter_graphs([(512, 0)])
+    assert calls[0]["num_reqs"] == pack
+
+
+def test_switch_off_keeps_the_jobs_as_they_were():
+    runner = TraceRunner(graphs="")
+    worker = _worker(runner)
+    targets = [(1, 4096), (8, 8192)]
+    jobs = worker._build_decode_trace_jobs(targets)
+    got = [(j[1]["batch"], j[1]["spec"], j[1]["tokens"]) for j in jobs]
+    assert got == [(8, True, 64), (8, False, 8), (1, True, 8), (1, False, 1)]
+    drafter_jobs = worker._build_drafter_trace_jobs([(512, 0)], targets)
+    assert [j[1] for j in drafter_jobs] == [
+        {"num_tokens": 512, "num_reqs": 1, "attn_metadata": {"prefill": 512, "kv": 0}},
+        {"num_tokens": 64, "num_reqs": 8, "attn_metadata": {"tokens": 64, "reqs": 8, "ctx": 8192, "layout_rows": None}},
+        {"num_tokens": 8, "num_reqs": 1, "attn_metadata": {"tokens": 8, "reqs": 1, "ctx": 4096, "layout_rows": None}},
+    ]
