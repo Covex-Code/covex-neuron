@@ -76,7 +76,8 @@ def runner(pack=2, **extra):
     ns._group_cp = lambda spec: (DCP if getattr(spec, "dcp_sharded", False) else 1, 0)
     ns._build_noop_logit_mask = lambda rows, device, compiled_graph_input=False: None
     ns._compute_swa_num_blocks = lambda *a: 10**6
-    for name in ("_build_warmup_attention_metadata", "_build_prefill_synthetic_inputs"):
+    ns._rows_step = None  # no step of VLLM_NEURON_DSPARK_ROWS was planned
+    for name in ("_build_warmup_attention_metadata", "_build_prefill_synthetic_inputs", "_rows_row_req_for"):
         setattr(ns, name, types.MethodType(getattr(NeuronModelRunner, name), ns))
     for k, v in extra.items():
         setattr(ns, k, v)
