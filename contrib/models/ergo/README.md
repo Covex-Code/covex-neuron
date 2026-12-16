@@ -141,6 +141,13 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   `2 x 5 x (max-num-seqs + 1) x (window + 8) x 128 x 2` bytes plus 4 bytes per position: about 347 MB at window 4096 with
   `--max-num-seqs 32`, about 2.77 GB at 32768. The ring and the drafter's fused context K/V weight (about 21 MB per core)
   are counted as drafter buffers, so vLLM sizes its KV cache without them; the server logs the ring's bytes per core.
+- **Split ring:** at TP 64 each of the 8 KV heads is replicated on 8 ranks, and so is its whole ring.
+  `VLLM_NEURON_DSPARK_GROUP_RING=1` gives slot `s` to replica `s % 8` only. That rank computes the attention of all 8 query
+  heads of its KV head for the requests it holds (at most `ceil(max-num-seqs / 8)` rows a step), and the sum over the ranks
+  that already follows the output projection gives the rows to everybody, so no collective is added. Ring per core at
+  window 32768 and `--max-num-seqs 32`: about 420 MB instead of 2.77 GB, for 147 MB more drafter weights (the query and
+  output projections of 7 more heads). Same attention on the same BF16 ring; the partial sums of the output projection are
+  grouped differently, so drafts can differ in the last bit and the accepted tokens do not. Not run on a device yet.
 - **Ring attention kernel:** `VLLM_NEURON_DSPARK_RING_KERNEL=1` replaces the drafter's torch read of the ring (it gathers
   each request's whole ring, upcasts it to FP32 and builds the full score matrix) with an NKI kernel
   (`vllm_neuron/functional/attention/ring_attention.py`) that reads the ring in place, 512 positions at a time, with an
@@ -263,6 +270,7 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
 | `VLLM_NEURON_DSPARK_WINDOW` | unset (the checkpoint's `sliding_window`, 32768) | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive when set (4096 = the earlier reduced window); only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_DSPARK_RING_KERNEL` | `0` | `1` reads the drafter's KV ring with the NKI ring attention kernel instead of torch (same math; falls back to torch where the kernel cannot run); only with method `dspark` |
+| `VLLM_NEURON_DSPARK_GROUP_RING` | `0` | `1` splits the drafter's ring slots over the ranks that hold the same KV head instead of keeping every slot on each of them (see Split ring): ring memory and ring reads per core / 8 at TP 64. No effect when no KV head is replicated; only with method `dspark` |
 | `VLLM_NEURON_DSPARK_VERIFY_BUCKETS` | `0` | `1` adds the request buckets whose verify step has at most 64 rows (`bucket x (K + 1)`: 1, 2, 4, 8 at K = 7) to an explicit `num_seqs_buckets` list, so a step with few requests does not pad to the largest bucket. No list in the config: nothing changes (the defaults are powers of two). Each added bucket is more graphs to compile and load. Only with method `dspark` |
 | `VLLM_NEURON_DSPARK_ROWS` | unset (off) | Verify rows per step as a fixed list, one graph for each entry, for example `32,64,128` (ascending, each at most 128). The scheduler shares the rows among the running requests each step (equal while they fit, else the requests whose last block was accepted whole first); a request with no drafts decodes plain in the same step, and a step where no request gets a draft is the plain decode step. Replaces `VLLM_NEURON_DSPARK_K_TABLE`; needs synchronous scheduling, no data parallelism, the V1 runner, no synthetic acceptance. The list and K are part of the compile-cache key while it is on. Only with method `dspark` |
 | `VLLM_NEURON_DSPARK_K_TABLE` | unset (off) | Drafts per step from the server's `--max-num-seqs`: `default` (up to 8 requests K = 7, up to 32 K = 3, up to 64 K = 1) or your own pairs `max_running:K`, for example `8:7,32:3`. It lowers K, never raises it, and the server logs the change. One server per concurrency point; the verify graphs then have the table's size, and the resulting K is part of the compile-cache fingerprint while the table is on. Only with method `dspark` |

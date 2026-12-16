@@ -50,6 +50,16 @@ def test_target_weights_are_the_logged_16_98_gib():
     assert round(w / GIB, 2) == 16.98
 
 
+def test_group_ring_counts_the_shared_slots_and_the_wider_weights():
+    """The figures of the model itself (test_dspark_drafter.py, test_group_ring_memory_at_the_shipped_sizes)."""
+    off = hb.dspark_ring_bytes(hb.DSPARK_DRAFTER, 64, 32, 32768)
+    on = hb.dspark_ring_bytes(hb.DSPARK_DRAFTER, 64, 32, 32768, group_ring=True)
+    assert off[0] == 2_773_242_912 and on[0] == off[0] * 5 // 33 and on[1:] == off[1:]
+    layers = [hb.drafter_weight_bytes(hb.DSPARK_DRAFTER, 64, 262144, 8192, g)["drafter layers"] for g in (False, True)]
+    assert layers[1] - layers[0] == 5 * 2 * 8192 * 7 * 128 * 2
+    assert hb.dspark_ring_bytes(hb.DSPARK_DRAFTER, 8, 32, 32768, True) == hb.dspark_ring_bytes(hb.DSPARK_DRAFTER, 8, 32, 32768)
+
+
 def test_dspark_ring_and_fused_weight_match_the_server_log():
     # "DSpark: ring 347247648 bytes per core ... fused context K/V weight 20971520 bytes"
     ring, fused, ring_len = hb.dspark_ring_bytes(hb.DSPARK_DRAFTER, 64, 32, 4096)

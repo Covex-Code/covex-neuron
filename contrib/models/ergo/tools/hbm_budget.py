@@ -202,14 +202,19 @@ def draft_placeholder_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: i
     return 2 * V * H * 2 // tp
 
 
-def drafter_weight_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: int) -> dict[str, int]:
+def ring_groups(dcfg: dict, tp: int, group_ring: bool) -> int:
+    """Ranks that share one KV head's ring slots (``VLLM_NEURON_DSPARK_GROUP_RING``); 1 = every rank holds every slot."""
+    return tp // dcfg["num_key_value_heads"] if group_ring and tp > dcfg["num_key_value_heads"] else 1
+
+
+def drafter_weight_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: int, group_ring: bool = False) -> dict[str, int]:
     """Parameters of a DSpark drafter on one rank (its embedding and head are bf16 placeholders)."""
     H = dcfg.get("hidden_size", hidden_size)
     nq, nkv, hd = dcfg["num_attention_heads"], dcfg["num_key_value_heads"], dcfg.get("head_dim", 128)
     L = dcfg["num_hidden_layers"]
     inter = dcfg["intermediate_size"]
     kv_per_rank = 1 if tp >= nkv else nkv // tp
-    q_size, kv_size = nq // tp * hd, kv_per_rank * hd
+    q_size, kv_size = nq // tp * hd * ring_groups(dcfg, tp, group_ring), kv_per_rank * hd
     bf = 2
     n_target = len((dcfg.get("dflash_config") or {}).get("target_layer_ids") or [])
     rank = dcfg.get("markov_rank") or (dcfg.get("dflash_config") or {}).get("markov_rank", 0)
@@ -224,7 +229,7 @@ def drafter_weight_bytes(dcfg: dict, tp: int, vocab_size: int, hidden_size: int)
     }
 
 
-def dspark_ring_bytes(dcfg: dict, tp: int, slots: int, window: int | None) -> tuple[int, int, int]:
+def dspark_ring_bytes(dcfg: dict, tp: int, slots: int, window: int | None, group_ring: bool = False) -> tuple[int, int, int]:
     """(ring bytes, fused context K/V weight bytes, ring length) of the DSpark KV ring on one rank."""
     hd = dcfg.get("head_dim", 128)
     nkv = dcfg["num_key_value_heads"]
@@ -238,6 +243,7 @@ def dspark_ring_bytes(dcfg: dict, tp: int, slots: int, window: int | None) -> tu
     w = min(w, trained) if trained else w
     ring_len = w + dcfg["block_size"]
     L = dcfg["num_hidden_layers"]
+    slots = -(-slots // ring_groups(dcfg, tp, group_ring))
     kv = 2 * L * (slots + 1) * ring_len * kv_per_rank * hd * 2
     pos = (slots + 1) * ring_len * 4
     fused = L * 2 * kv_per_rank * hd * dcfg.get("hidden_size", 8192) * 2
@@ -327,6 +333,7 @@ class Settings:
     fp8_carrier: str = "alias"  # "separate" adds one FP8 buffer per global layer
     drafter_cfg: dict | None = None
     dspark_window: int | None = 4096
+    dspark_group_ring: bool = False  # VLLM_NEURON_DSPARK_GROUP_RING
     max_concurrent_batches: int | None = None  # default: 1 with a drafter, 2 without (async scheduling)
     kv_cap_fraction: float = 0.30
     reserved_headroom_gib: float | None = None
@@ -387,8 +394,9 @@ def compute_budget(s: Settings, calib: dict) -> dict:
     weights = target_weight_bytes(s.cfg, s.tp)
     drafter: dict[str, int] = {}
     if spec:
-        drafter = drafter_weight_bytes(s.drafter_cfg, s.tp, s.cfg["vocab_size"], s.cfg["hidden_size"])
-        ring, fused, ring_len = dspark_ring_bytes(s.drafter_cfg, s.tp, s.max_num_seqs, s.dspark_window)
+        drafter = drafter_weight_bytes(s.drafter_cfg, s.tp, s.cfg["vocab_size"], s.cfg["hidden_size"], s.dspark_group_ring)
+        ring, fused, ring_len = dspark_ring_bytes(s.drafter_cfg, s.tp, s.max_num_seqs, s.dspark_window,
+                                                  s.dspark_group_ring)
         drafter["dspark ring (K, V, positions)"] = ring
         drafter["dspark fused context K/V weight"] = fused
     w_target, w_draft = sum(weights.values()), sum(drafter.values())
@@ -591,6 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--spec", choices=["none", "dspark"], default="none")
     p.add_argument("--drafter-config", help="drafter config.json (the released DSpark defaults when omitted)")
     p.add_argument("--dspark-window", type=int, default=4096, help="VLLM_NEURON_DSPARK_WINDOW")
+    p.add_argument("--dspark-group-ring", action="store_true", help="VLLM_NEURON_DSPARK_GROUP_RING=1")
     p.add_argument("--max-concurrent-batches", type=int,
                    help="in-flight batches the sliding-window reservation counts (default 2, or 1 with a drafter)")
     p.add_argument("--kv-cap-fraction", type=float, default=0.30, help="VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION")
@@ -621,7 +630,8 @@ def settings_from_args(a: argparse.Namespace) -> tuple[Settings, list[str]]:
         max_num_seqs=a.max_num_seqs, max_num_batched_tokens=a.max_num_batched_tokens,
         num_seqs_buckets=list(buckets), decode_context_buckets=list(ctx),
         kv_dtype="fp8-global" if a.kv_cache_dtype == "fp8_e4m3" else "bf16", fp8_carrier=a.fp8_carrier,
-        drafter_cfg=drafter, dspark_window=a.dspark_window, max_concurrent_batches=a.max_concurrent_batches,
+        drafter_cfg=drafter, dspark_window=a.dspark_window,
+        dspark_group_ring=a.dspark_group_ring, max_concurrent_batches=a.max_concurrent_batches,
         kv_cap_fraction=a.kv_cap_fraction, reserved_headroom_gib=a.reserved_headroom_gib,
         profile=a.profile,
     )

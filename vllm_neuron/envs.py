@@ -177,6 +177,11 @@ if TYPE_CHECKING:
     # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
     # filled). Same math on the same BF16 ring.
     VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # 1 = each ring slot lives on one group of ranks instead of all of them. With more ranks than draft KV heads
+    # (64 ranks, 8 heads) every KV head is replicated on ranks / heads = 8 ranks, and so was its whole ring. Now a
+    # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
+    # ring memory / 8 and ring reads / 8 at a full batch. Needs num_key_value_heads to divide the rank count.
+    VLLM_NEURON_DSPARK_GROUP_RING: int = 0
     # 1 = a DSpark server with an explicit num_seqs_buckets list also gets the small request buckets whose verify
     # steps stay at 64 rows or fewer (batch x (K + 1)), so a step with few requests does not pad to the largest one.
     VLLM_NEURON_DSPARK_VERIFY_BUCKETS: int = 0
@@ -433,6 +438,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
+    ),
+    "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
     ),
     "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_VERIFY_BUCKETS", "0")

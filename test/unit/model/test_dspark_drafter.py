@@ -314,13 +314,14 @@ def test_drafter_matches_reference_across_steps(tmp_path, window, k):
                 r.verify(drafts[b].tolist(), a)
 
 
-@pytest.mark.parametrize("ods", [False, True])
-def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
+@pytest.mark.parametrize("ods,grouped", [(False, 0), (True, 0), (False, 1), (True, 1)])
+def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods, grouped):
     """Four ranks over gloo: one query head and one replicated KV head per rank (as
     Ergo-dspark's 64 / 8 heads at TP 64), vocabulary-sharded LM head and Markov
     head, with and without on-device (distributed) greedy sampling. Each rank
     checks every draft of a prefill and three verify steps against the reference;
-    see ``dspark_tp_worker.py``."""
+    see ``dspark_tp_worker.py``. ``grouped``: the ring slots are split over the two
+    replicas of each KV head (``VLLM_NEURON_DSPARK_GROUP_RING=1``)."""
     import os
     import subprocess
     import sys
@@ -339,7 +340,7 @@ def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
     )
     procs = [
         subprocess.Popen(
-            [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods))],
+            [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods)), str(grouped)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -354,6 +355,73 @@ def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
     for r, (status, _) in enumerate(outs):
         assert status == "ok", f"rank {r}: {status}"
     assert len({drafts for _, drafts in outs}) == 1  # every rank drafts the same
+
+
+class _Rank(_OneRank):
+    def __init__(self, rank, world):
+        self.rank_in_group, self.world_size = rank, world
+        self.rank_in_group_tensor = torch.tensor([rank], dtype=torch.int32)
+
+
+def _grouped_model(monkeypatch, rank, world, slots, stamped=True):
+    group = _Rank(rank, world)
+    if not stamped:
+        group.rank_in_group_tensor = None
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_GROUP_RING", "1")
+    for mod in (qwen3_model, dflash_model, dspark_model):
+        monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    with torch.device("meta"):
+        return DSparkQwen3ForCausalLM.from_configs(_hf_config(8, slots), start_layer_idx=0).model
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+@pytest.mark.parametrize("batch", [[0, 1, 2, 3, 4], [4, 2, 0, 5, 5], [1], [5, 5], [3, 5, 0]])
+def test_every_request_is_computed_by_exactly_one_replica(monkeypatch, batch, stamped):
+    """World 4, 2 KV heads: ranks 0 and 1 share a KV head. Slot 5 is the scratch slot (padding rows)."""
+    owners = [0] * len(batch)
+    for rank in (0, 1):
+        b = _grouped_model(monkeypatch, rank, 4, slots=5, stamped=stamped)
+        assert (b.ring_groups, b.num_local_slots) == (2, 3)
+        got = b._local_rows(torch.tensor(batch, dtype=torch.int32))
+        n = min(len(batch), 3)
+        assert got["rows"].shape == got["slots"].shape == (n,)  # fixed size: one graph for every batch
+        for row, slot in enumerate(batch):
+            j = int(got["back"][row])
+            if slot < 5 and slot % 2 == rank:
+                owners[row] += 1
+                assert int(got["rows"][j]) == row and int(got["slots"][j]) == slot // 2
+            else:
+                assert j == n  # the zero row
+        used = {int(j) for j in got["back"] if j < n}
+        assert all(int(got["slots"][j]) == 3 for j in range(n) if j not in used)  # unused rows write to scratch
+    assert owners == [int(s < 5) for s in batch]
+
+
+def test_group_ring_needs_replicated_kv_heads(monkeypatch, caplog):
+    """Two ranks for two KV heads: nothing is replicated, the switch changes nothing."""
+    b = _grouped_model(monkeypatch, 0, 2, slots=5)
+    assert (b.ring_groups, b.num_local_slots) == (1, 5)
+    assert b.layers[0].self_attn.num_attention_heads_per_rank == 2
+
+
+def test_group_ring_memory_at_the_shipped_sizes(monkeypatch):
+    """64 ranks, 8 KV heads, 32 slots, window 32,768: 5 ring rows per core instead of 33."""
+    group = _Rank(9, 64)
+    for mod in (qwen3_model, dflash_model, dspark_model):
+        monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    cfg = dict(_hf_config(32768, 32), num_attention_heads=64, num_key_value_heads=8, head_dim=128, hidden_size=8192,
+               intermediate_size=16384, num_hidden_layers=5, block_size=8, torch_dtype=torch.bfloat16)
+    size = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("VLLM_NEURON_DSPARK_GROUP_RING", on)
+        with torch.device("meta"):
+            b = DSparkQwen3ForCausalLM.from_configs(dict(cfg), start_layer_idx=0).model
+        b.allocate_ring(torch.device("meta"))
+        attn = b.layers[0].self_attn
+        size[on] = (b.ring_bytes(), 5 * (attn.qkv_proj_weight.nbytes + attn.o_proj_weight.nbytes), b.ring_pos.shape[0])
+    assert size["0"][2] == 33 and size["1"][2] == 5
+    assert size["0"][0] == 2_773_242_912 and size["1"][0] == 2_773_242_912 * 5 // 33
+    assert size["1"][1] - size["0"][1] == 5 * 2 * 8192 * 7 * 128 * 2  # 7 more query heads, in and out, BF16
 
 
 def test_reused_slot_does_not_read_the_previous_request(tmp_path):
