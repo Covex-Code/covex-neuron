@@ -6,7 +6,7 @@ tier) first, in arrival order among equals. Requests that waited ``waiting_order
 go first and keep the hit order among themselves. A request the KV cache refused may be
 passed by others for ``waiting_skip_s`` seconds, then nothing passes it. The cached
 blocks of the request that starts next are kept out of LRU eviction. A request's prefix
-lookup is kept until the cache contents change.
+lookup is kept until the cache contents change, and then for 5 s at most.
 
 Every test runs the real ``NeuronScheduler`` and its KV cache manager. Needs vLLM 0.32
 (CPU is enough); no Neuron device or compiler.
@@ -27,6 +27,8 @@ from test_scheduler_ttft_guard import (
     model_dir,  # noqa: F401  (fixture)
     tokens,
 )
+
+from vllm_neuron.vllm.core.scheduler import HIT_LOOKUP_KEEP_S, HIT_PROTECT_EVERY_S
 
 A_TOKENS = tokens(1, 320)
 B_TOKENS = tokens(2, 160)
@@ -374,12 +376,59 @@ def test_lookup_is_kept_until_the_cache_changes(model_dir):
         assert lookups_of_next_order(s) == 0
 
 
-def test_a_store_invalidates_the_lookup(model_dir):
+def test_a_store_invalidates_the_lookup_after_the_keep_time(model_dir):
     s = memo_scene(model_dir)
     lookups_of_next_order(s)
     store(s, "Y", 12, 64)
+    assert lookups_of_next_order(s) == 0
+    s.test_clock[0] += HIT_LOOKUP_KEEP_S
     assert lookups_of_next_order(s) == 3
     assert lookups_of_next_order(s) == 0
+
+
+def test_a_cache_that_changes_every_step_costs_one_lookup_per_keep_time(model_dir):
+    # A loaded server stores a block on nearly every step. 100 steps of 0.2 s are 20 s:
+    # each of the 3 requests is looked up 4 times, not 100 times.
+    s = memo_scene(model_dir)
+    s._order_waiting()
+    before = s.hit_first_lookups
+    for i in range(100):
+        s.test_clock[0] += 0.2
+        store(s, f"Y{i}", 100 + i, 32)
+        s._order_waiting()
+    assert 3 * 3 <= s.hit_first_lookups - before <= 3 * 4
+
+
+def test_a_request_that_arrives_is_looked_up_at_once(model_dir):
+    s = memo_scene(model_dir)
+    s._order_waiting()
+    store(s, "Y", 12, 64)
+    s.add_request(make_request("A4", A_TOKENS + [7] * 32, 1))
+    assert lookups_of_next_order(s) == 1
+    assert ids(s) == ["A2", "A3", "A4", "C"]
+
+
+def test_protection_of_the_same_path_is_limited_in_time(model_dir):
+    s, a2 = protection_scene(model_dir)
+    s._order_waiting()
+    s._protect_hit_paths()
+    moved = s.hit_first_blocks_protected
+    assert moved == 20
+    store(s, "Y", 12, 32)
+    s.test_clock[0] += HIT_PROTECT_EVERY_S / 2
+    s._protect_hit_paths()
+    assert s.hit_first_blocks_protected == moved
+    s.test_clock[0] += HIT_PROTECT_EVERY_S / 2
+    s._protect_hit_paths()
+    assert s.hit_first_blocks_protected == 2 * moved
+    # Another request at the front is protected at once.
+    store(s, "Y2", 13, 32)
+    s.waiting.remove(a2)
+    s.add_request(make_request("B2", tokens(2, 320) + [5] * 32, 1))
+    s._order_waiting()
+    assert ids(s)[0] == "B2"
+    s._protect_hit_paths()
+    assert s.hit_first_blocks_protected > 2 * moved
 
 
 def test_an_eviction_invalidates_the_lookup_and_the_order_follows(model_dir):
@@ -392,6 +441,7 @@ def test_an_eviction_invalidates_the_lookup_and_the_order_follows(model_dir):
         a2.block_hashes, a2.num_tokens - 1
     )[0][0]
     s.kv_cache_manager.block_pool.evict_blocks({path[-1].block_id})
+    s.test_clock[0] += HIT_LOOKUP_KEEP_S
     assert lookups_of_next_order(s) == 3
     assert s._hit_memo["A2"][0] == cached_hit_tokens(s, a2) == 304
 
@@ -401,6 +451,7 @@ def test_a_reset_invalidates_the_lookup(model_dir):
     s._order_waiting()
     assert ids(s)[0] == "A2"
     assert s.kv_cache_manager.reset_prefix_cache()
+    s.test_clock[0] += HIT_LOOKUP_KEEP_S
     assert lookups_of_next_order(s) == 3
     assert ids(s) == ["C", "A2", "A3"]  # no hit left: arrival order
 
@@ -415,6 +466,7 @@ def test_a_host_change_invalidates_the_lookup(model_dir):
     assert lookups_of_next_order(s) == 3
     assert lookups_of_next_order(s) == 0
     s.connector.host_cache_version = 1
+    s.test_clock[0] += HIT_LOOKUP_KEEP_S
     assert lookups_of_next_order(s) == 3
 
 

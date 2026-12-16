@@ -68,6 +68,12 @@ logger = logging.getLogger(__name__)
 # the scheduler that owns the wrapper.
 _KV_TRACKER_OWNER = "_neuron_kv_tracker_owner"
 
+# waiting_order "hit_first": how long a waiting request's prefix lookup is kept while
+# the cache contents keep changing, and how often the same hit path is moved away from
+# LRU eviction.
+HIT_LOOKUP_KEEP_S = 5.0
+HIT_PROTECT_EVERY_S = 1.0
+
 
 def _dcp_bucket_stride(
     vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
@@ -586,11 +592,13 @@ class NeuronScheduler(Scheduler):
         # evicted. Arrival number of each request. Request id -> free blocks it
         # needed when the KV cache refused it. Last protection pass.
         self._cache_version = CacheVersion()
-        self._hit_memo: dict[str, tuple[int, tuple[int, int]]] = {}
+        # request id -> (cached prompt tokens, cache version, time of the lookup)
+        self._hit_memo: dict[str, tuple[int, tuple[int, int], float]] = {}
         self._arrival_no = 0
         self._arrival: dict[str, int] = {}
         self._skip_needs: dict[str, tuple[int, ...]] = {}
         self._protected: tuple | None = None
+        self._protected_at = 0.0
         self.hit_first_blocks_protected = 0
         self.hit_first_lookups = 0
         self._optional_failed: set[str] = set()
@@ -1040,7 +1048,8 @@ class NeuronScheduler(Scheduler):
         waiting_skip_s and with the missing blocks still missing, goes last, so
         others pass it; after waiting_skip_s it keeps its place and nothing is
         tried behind it. A request's prefix lookup is kept until the cache version
-        changes."""
+        changes, and then for ``HIT_LOOKUP_KEEP_S`` at most: under load every step
+        stores or evicts a block, and one lookup walks the whole prompt's hashes."""
         fixed, movable = [], []
         for req in self.waiting:
             (movable if self._hit_first_eligible(req) else fixed).append(req)
@@ -1055,11 +1064,13 @@ class NeuronScheduler(Scheduler):
             return
         now = self._clock()
         version = self._hit_cache_version()
-        live: dict[str, tuple[int, tuple[int, int]]] = {}
+        live: dict[str, tuple[int, tuple[int, int], float]] = {}
         for req in movable:
             entry = self._hit_memo.get(req.request_id)
-            if entry is None or entry[1] != version:
-                entry = (self._prefix_hit_tokens(req), version)
+            if entry is None or (
+                entry[1] != version and now - entry[2] >= HIT_LOOKUP_KEEP_S
+            ):
+                entry = (self._prefix_hit_tokens(req), version, now)
             live[req.request_id] = entry
         self._hit_memo = live
         age = self.waiting_order_age_s
@@ -1107,7 +1118,9 @@ class NeuronScheduler(Scheduler):
         next request last). The host chunks of the same hit are marked recently
         used in the host tier. Nothing is held, the free count does not change.
         Skipped while neither the waiting requests, the cache contents nor the
-        free count changed since the last pass."""
+        free count changed since the last pass, and for ``HIT_PROTECT_EVERY_S``
+        after a pass for the same requests: the blocks sit at the far end of the
+        free queue, which takes many steps to turn over."""
         if self.waiting_order != "hit_first" or not self.waiting:
             return
         manager = self.kv_cache_manager
@@ -1126,6 +1139,13 @@ class NeuronScheduler(Scheduler):
             pool.free_block_queue.num_free_blocks,
         )
         if stamp == self._protected:
+            return
+        now = self._clock()
+        if (
+            self._protected is not None
+            and stamp[0] == self._protected[0]
+            and now - self._protected_at < HIT_PROTECT_EVERY_S
+        ):
             return
         hits = []
         touchers = [
@@ -1147,6 +1167,7 @@ class NeuronScheduler(Scheduler):
                 touch(req, hbm_tokens)
         self.hit_first_blocks_protected += move_hit_blocks_to_mru(pool, hits)
         self._protected = stamp
+        self._protected_at = now
 
     def _refresh_waiting_prefixes(self) -> None:
         """prefix_refresh_s: move the free cached blocks of every waiting
