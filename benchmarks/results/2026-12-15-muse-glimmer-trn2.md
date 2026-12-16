@@ -1,9 +1,9 @@
 # Muse-Glimmer-30B on AWS Trainium2 — Findings Report
 
-**Date:** 2026-12-15  
+**Date:** 2026-12-15 (updated 2026-12-16)  
 **Model:** `meta-models/Muse-Glimmer-30B` (BF16, 52 layers, 32 Q / 2 KV heads, hidden 6656, vocab 202048)  
-**Environment:** `trn2.48xlarge` Spot (`i-0878e4e15a9990741`, us-west-2b), `NEURON_LOGICAL_NC_CONFIG=2`, Neuron SDK 2.33.1, vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, torch 2.13.0, transformers 5.17.0, Python 3.14 Neuron DLC venv  
-**Scope:** A — fixed-weight rollout serving + throughput / TFT / tokens-per-dollar benchmark (not online GRPO training)
+**Environment:** `trn2.48xlarge` Spot, us-west-2b — `i-0878e4e15a9990741` (TP4/TP8 bring-up and TP4 benchmarks, 15 Dec) and `i-0560beb6b2a2d79b0` (restored from snapshot; TP8 benchmarks, prefix-cache test, OTel GRPO check, 16 Dec); `NEURON_LOGICAL_NC_CONFIG=2`, Neuron SDK 2.33.1, vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, torch 2.13.0, transformers 5.17.0, Python 3.14 Neuron DLC venv  
+**Scope:** A — fixed-weight rollout serving + throughput / TTFT / tokens-per-dollar benchmark (not full online GRPO training); plus OTel GRPO feasibility check
 
 ## 1. Executive summary
 
@@ -20,7 +20,9 @@
   - Logprobs-off gives 28.55 tok/s vs 27.33 with logprobs on (~4.5% overhead), so the ceiling is model/graph-bound, not CPU logprob overhead.
 - TP=8 compiled and served; short greedy/seeded probes match TP4 exactly, seeded `/v1/completions` tokens match 32/32 (max logprob delta 0.0398), but greedy wording on the long telecom prompt diverged (near-tie bf16 reduction-order flip).
 - TP=8 benchmark (restored Spot, 5 telecom prompts, G=8, max_tokens=128, T=1.0, logprobs on): **29.96 completion tok/s** (`n=8`, +9.6% vs TP4) and **30.02 tok/s** (`separate` c=8, +9.4%); TTFT median **0.467 s** (−19.5%); tokens/$ 7,718 completion.
-- Instance was terminated after saving all data; final snapshot `snap-036c10a7905949e4a` remains.
+- Prefix-cache test on the TP8 restored Spot: text-only 477-token repeated prompt hits 1344/1908 (~70.4%); text-only path works, multimodal end-marker crash not triggered without images.
+- OTel GRPO feasibility check: launcher dry-run and host unit tests pass (70 judge + 36 loss/config), but full GRPO on Trainium2 is blocked by OTel as shipped (no published Trainium image, no live LoRA adapter serving, training bases absent). Porting plan is in PR **#34**.
+- All work saved locally and in PR #33/#34; instances terminated and final snapshot `snap-036c10a7905949e4a` remains. Total Spot runtime across three stints: ~4.02 h.
 
 ## 2. Code and platform fixes
 
@@ -130,28 +132,41 @@ Key observations:
   - Greedy telecom prompt (T=0, max 128): wording diverged (`TP4: "RF propagation problem"` vs `TP8: "handover problem"`; both 128 tokens, finish length) — near-tie greedy flip; TP=8 full long-prompt parity is not exact.
 - TP=8 rollout throughput was subsequently benchmarked on a restored Spot instance (see Section 5).
 
-## 7. Time, cost, and persistence
+## 7. OTel GRPO on Trainium2 — feasibility check
 
-- Spot runtime today: **3h 06m 03s (~3.10 h)** total:
+Checked fresh `farbodtavakkoli/OTel` (`a3b23c7`) on the restored Spot `i-0560beb6b2a2d79b0`:
+
+- **Client/config path works:** `training/llm/scalarlm/train_llm_grpo_scalarlm.py --dry-run` with Muse-Glimmer-30B and `grpo_common/data/grpo_prompts.jsonl` (70 prompts) produced a valid GRPO config: `objective=grpo`, LoRA `r=16, alpha=32`, `pytorch_fsdp`, bf16, `clip_eps=0.2`, `kl_beta=0`, `learning_rate=1e-5`, `batch_size=8`, `max_steps=1`, `verify=true`; `rows_needed=16`, `policy_sync_supported=true`.
+- **Host unit tests pass:** `training/llm/grpo_common/tests` **70 passed** (5.44 s); `test_grpo_loss.py` + `test_grpo_config.py` **36 passed** (5.61 s). The dataset-loader test was not collected because the `datasets` package was not installed on the host.
+- **Full Trainium2 GRPO is blocked as shipped:** OTel's `DOCKER_IMAGE_TRAINIUM2.md` is documentation-only/unverified and states the Neuron branch does not enable live adapter serving ("Do not claim job hash inference or GRPO support"); no `farbodatdocker/scalarlm:trainium2-v1.0` image is published; the host lacks `/opt/venv` and `/opt/neuron-beta`. OTel's supported GRPO path is GPU (`GRPO_PLATFORM=rocm|cuda`).
+- **Next steps:** PR **#34** records the feasibility evidence and staged porting plan (`benchmarks/results/2026-12-16-otel-grpo-trainium2-feasibility.md`): B1 build Trainium image + control plane/API judge + training smoke; B2 Muse-Glimmer training + offline merged-adapter loop; B3 live fixed-rank LoRA buffers + adapter sync (Phase 4). Fastest actual basic GRPO demo today is a supported GPU box.
+
+## 8. Time, cost, and persistence
+
+- Spot runtime total: **4h 01m 24s (~4.02 h)** across three stints:
   - `i-008731149e1b84f0d` (us-west-2a, Spot-reclaimed): 06:59:45–08:15:43 UTC = 1h 15m 58s
   - `i-0878e4e15a9990741` (us-west-2b, terminated): 08:21:09–10:11:14 UTC = 1h 50m 05s
-- Approx Spot compute cost: ~$50.5 (before credits), plus small EBS/snapshot storage.
-- Final EBS snapshot: `snap-036c10a7905949e4a` (`muse-trn2-uspw2b-final-tp8-20261215`, completed). Three older snapshots deleted.
-- No trn2 instances are running in us-west-2; the final instance was terminated after all reports were saved.
+  - `i-0560beb6b2a2d79b0` (us-west-2b, restored from snapshot, terminated 16 Dec): 09:41:38–10:36:59 UTC = 55m 21s
+- Approx Spot compute cost: **~$56** before credits (first two stints ~$43.3 at dated $13.9728/hr; restored stint ~$12.8 at dated $13.9232/hr), plus small EBS/snapshot storage.
+- Final EBS snapshot: `snap-036c10a7905949e4a` (`muse-trn2-uspw2b-final-tp8-20261215`, completed). Three older snapshots deleted; temporary restore volume `vol-00216614ab46a22ad` deleted.
+- No trn2 instances are running in us-west-2; all instances were terminated after reports and artifacts were saved.
 
-## 8. Artifacts and PRs
+## 9. Artifacts and PRs
 
 - Local artifacts: `~/Desktop/muse-glimmer-trn2-artifacts/` and archive `~/Desktop/muse-glimmer-trn2-artifacts.tar.gz`
   - `FINDINGS.md` (detailed append-only log), `SUMMARY.json`, all benchmark `.json`/`.out` files, validation logs, parity JSONs, scripts, prompts
-- GitHub PRs on `Covex-Code/covex-neuron`:
+- Local planning docs: `~/Desktop/muse-glimmer-trainium-rollout-plan.md`, `~/Desktop/otel-grpo-trainium2-porting-plan.md`
+- GitHub PRs on `Covex-Code/covex-neuron` (all **open, not merged** — awaiting explicit approval):
   - PR **#31** — `fix(muse_glimmer): use traceable erf GELU in vision encoder` (branch `fix/shivam-muse-glimmer-gelu`)
   - PR **#32** — `fix(neuron): move host-sampling metadata to CPU before vLLM Sampler` incl. CPU generators + padded decode trim (branch `fix/shivam-neuron-host-sampling-cpu`)
   - PR **#33** — `docs(muse_glimmer): add Trainium2 bring-up findings and rollout benchmarks` (branch `docs/shivam-muse-glimmer-trn2-findings`; report + summary JSON + bench scripts)
+  - PR **#34** — `docs(muse_glimmer): add OTel GRPO Trainium2 feasibility and porting plan` (branch `docs/shivam-otel-grpo-trainium2-plan`; report only)
 
-## 9. Open follow-ups
+## 10. Open follow-ups
 
 1. Deeper TP8 parity on long greedy prompts (short/seeded probes exact; long greedy wording differs from near-tie bf16 reduction order).
 2. Text-only config validation (`--limit-mm-per-prompt {"image":0,"video":0}` hit encoder-cache issues earlier; kept validated multimodal config; prefix cache was tested on text-only prompts under multimodal config).
 3. Prefix cache hit rate was 1344/1908 on repeated 477-token prompt; test with image content remains blocked by the vLLM Neuron 0.29 end-marker bug.
-4. OTel upstream fork/PR for the Trainium chat rollout client; OTel repo access is read-only and fork creation was not approved in auto mode.
+4. OTel Trainium2 GRPO porting is gated on AT&T scope confirmation and Phase 4 (live adapter sync); OTel upstream fork/PR needs explicit fork/upstream approval (repo access is read-only).
 5. Investigate ~27–28 tok/s decode plateau (bucketed batch 16 did not scale over 8; model is plain PyTorch paged-KV, optional Phase 3 NKI attention).
+6. No further AWS spend unless requested; next benchmark run must be Spot-only.

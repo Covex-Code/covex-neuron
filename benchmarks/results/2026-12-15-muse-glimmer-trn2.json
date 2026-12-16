@@ -1,6 +1,6 @@
 {
   "model": "meta-models/Muse-Glimmer-30B",
-  "date_utc": "2026-12-15",
+  "date_utc": "2026-12-15/16",
   "environment": {
     "instance_type": "trn2.48xlarge",
     "instance_id": "i-0878e4e15a9990741",
@@ -21,13 +21,17 @@
       16
     ],
     "max_model_len": 2048,
-    "num_gpu_blocks_override": 1024
+    "num_gpu_blocks_override": 1024,
+    "tp8_instance_id": "i-0560beb6b2a2d79b0",
+    "tp8_date_utc": "2026-12-16",
+    "tp8_hourly_rate_usd_spot_derived": 13.9232
   },
   "hourly_rate_usd_spot_derived": 13.9728,
   "notes": [
     "Tokens per dollar is derived from the dated us-west-2b Spot price and makespan.",
     "All max_tokens=128/256 runs truncated at the cap because reasoning+answer exceeded cap.",
-    "Instance terminated 2026-12-15 after TP8 parity to stop spend; TP8 throughput not measured."
+    "TP8 throughput (n=8 and separate c=8) and the prefix-cache test were measured on restored Spot i-0560beb6b2a2d79b0 on 2026-12-16.",
+    "All instances terminated and temporary restore volume deleted; only final snapshot snap-036c10a7905949e4a remains."
   ],
   "benchmarks_tp4": {
     "bench_tp4_n_c1": {
@@ -425,7 +429,31 @@
       },
       "logprobs_checked_requests": 40,
       "logprobs_ok_requests": 40
-    },
+    }
+  },
+  "prefix_cache_test": {
+    "prompt_tokens": 477,
+    "baseline_enable_prefix_caching": false,
+    "baseline_wall_s": [
+      0.8009,
+      0.7889,
+      0.7838,
+      0.7873
+    ],
+    "enabled_enable_prefix_caching": true,
+    "enabled_wall_s": [
+      0.8248,
+      0.8037,
+      0.7893,
+      0.7873
+    ],
+    "prefix_cache_queries_total": 1908,
+    "prefix_cache_hits_total": 1344,
+    "note": "Text-only prompt under multimodal config; TP8 prefix caching enabled. Hits=1344/1908 (3x448 cached blocks); wall dominated by 8-token decode so TTFT change not isolated.",
+    "instance_id": "i-0560beb6b2a2d79b0",
+    "tp": 8
+  },
+  "benchmarks_tp8": {
     "bench_tp8_n_c1": {
       "mode": "n",
       "g": 8,
@@ -591,24 +619,82 @@
       "logprobs_ok_requests": 40
     }
   },
-  "prefix_cache_test": {
-    "prompt_tokens": 477,
-    "baseline_enable_prefix_caching": false,
-    "baseline_wall_s": [
-      0.8009,
-      0.7889,
-      0.7838,
-      0.7873
+  "otel_grpo_check": {
+    "date_utc": "2026-12-16",
+    "otel_revision": "a3b23c7",
+    "instance_id": "i-0560beb6b2a2d79b0",
+    "dry_run_ok": true,
+    "dry_run": {
+      "objective": "grpo",
+      "training_mode": "grpo",
+      "lora_r": 16,
+      "lora_alpha": 32,
+      "distribution_strategy": "pytorch_fsdp",
+      "dtype": "bfloat16",
+      "clip_eps": 0.2,
+      "kl_beta": 0.0,
+      "learning_rate": 1e-05,
+      "batch_size": 8,
+      "max_steps": 1,
+      "verify": true,
+      "rows_needed": 16,
+      "prompt_count": 70,
+      "policy_sync_supported": true
+    },
+    "tests": {
+      "grpo_common_judge_passed": 70,
+      "grpo_loss_and_config_passed": 36,
+      "dataset_loader_note": "not collected; datasets package not installed on host"
+    },
+    "blocked_as_shipped": [
+      "OTel Trainium2 image is documentation-only/unverified; farbodatdocker/scalarlm:trainium2-v1.0 is not published",
+      "Neuron branch does not enable live LoRA adapter serving; OTel docs say not to claim GRPO support",
+      "Training bases /opt/venv and /opt/neuron-beta absent from checked host",
+      "Supported GRPO paths are ROCm/CUDA GPU (GRPO_PLATFORM=rocm|cuda); H100 GRPO also unverified in OTel README"
     ],
-    "enabled_enable_prefix_caching": true,
-    "enabled_wall_s": [
-      0.8248,
-      0.8037,
-      0.7893,
-      0.7873
+    "porting_plan_pr": 34,
+    "porting_plan_file": "benchmarks/results/2026-12-16-otel-grpo-trainium2-feasibility.md"
+  },
+  "runtime_and_cleanup": {
+    "stints": [
+      {
+        "instance_id": "i-008731149e1b84f0d",
+        "region": "us-west-2a",
+        "start_utc": "2026-12-15T06:59:45Z",
+        "end_utc": "2026-12-15T08:15:43Z",
+        "seconds": 4558,
+        "end_reason": "spot_reclaimed"
+      },
+      {
+        "instance_id": "i-0878e4e15a9990741",
+        "region": "us-west-2b",
+        "start_utc": "2026-12-15T08:21:09Z",
+        "end_utc": "2026-12-15T10:11:14Z",
+        "seconds": 6605,
+        "end_reason": "terminated"
+      },
+      {
+        "instance_id": "i-0560beb6b2a2d79b0",
+        "region": "us-west-2b",
+        "start_utc": "2026-12-16T09:41:38Z",
+        "end_utc": "2026-12-16T10:36:59Z",
+        "seconds": 3321,
+        "end_reason": "terminated"
+      }
     ],
-    "prefix_cache_queries_total": 1908,
-    "prefix_cache_hits_total": 1344,
-    "note": "Text-only prompt under multimodal config; TP8 prefix caching enabled. Hits=1344/1908 (3x448 cached blocks); wall dominated by 8-token decode so TTFT change not isolated."
+    "total_seconds": 14484,
+    "total_hours": 4.0233,
+    "approx_compute_usd": 56.16,
+    "approx_compute_note": "first two stints ~$43.3 at dated us-west-2b rate $13.9728/hr; restored stint ~$12.8 at $13.9232/hr; before credits, excluding small EBS/snapshot storage",
+    "final_snapshot": "snap-036c10a7905949e4a",
+    "deleted_snapshots": [
+      "snap-0b896d154e5787b1c",
+      "snap-0bcf856154a470382",
+      "snap-0fbcb557e9d5576cf"
+    ],
+    "deleted_volumes": [
+      "vol-00216614ab46a22ad"
+    ],
+    "running_trn2_us_west_2": []
   }
 }
