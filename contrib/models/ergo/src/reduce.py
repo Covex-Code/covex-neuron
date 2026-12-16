@@ -5,9 +5,12 @@ Official text (POLICY.md, MODELS.md): chip-to-chip reductions (AllReduce, Reduce
 MoE EP combine) are "Native: BF16 input, FP32 accumulation". The Neuron collectives take no
 accumulation-dtype argument (the lowering passes the tensor's own dtype), so the only way to
 state FP32 accumulation in the graph is an FP32 tensor: upcast the BF16 partial before the
-collective, downcast the sum after it. The values entering the collective are the same
-BF16-rounded partials as before, so the input stays "BF16 input"; only the adds change.
-The wire carries FP32, twice the bytes.
+collective, downcast the sum after it. The wire carries FP32, twice the bytes.
+
+A partial that is BF16 by nature (attention o_proj, dense MLP, shared expert: a BF16 matmul
+output) enters with its own values. The routed expert partial comes out of the MoE kernels in
+FP32 and enters as it is: ``ErgoDecoderLayer._ffn`` does not round it to BF16 first while this
+phase accumulates in FP32, and the sum stays FP32 up to the residual add.
 
 Switch ``VLLM_NEURON_ERGO_FP32_REDUCE``:
 

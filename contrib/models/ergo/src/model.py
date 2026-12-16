@@ -1735,7 +1735,10 @@ class ErgoDecoderLayer(nn.Module):
             return out.float()
         # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
         routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
-        both = torch.cat([routed.to(self.dtype), shared.to(self.dtype)], dim=-1)
+        # The kernels return the routed partial in FP32: with FP32 accumulation on it enters the
+        # collective unrounded (no BF16 downcast in between); off keeps the old BF16 tensor.
+        dt = torch.float32 if _reduce.fp32_reduce(is_decode) else self.dtype
+        both = torch.cat([routed.to(dt), shared.to(dt)], dim=-1)
         if self.world_size > 1:
             if sp:
                 both = _reduce.reduce_scatter(self.tp_group, both, is_decode, dim=0)
