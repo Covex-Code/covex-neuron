@@ -11,7 +11,11 @@ with everything the served server turns on, in three engines over the same reque
   * ``k7_rows``: the same drafter with ``VLLM_NEURON_DSPARK_ROWS=16``, so four decoding requests share 16 verify rows
     (``k7`` gives them 32) and their blocks have unequal lengths;
   * ``k7_group``: ``k7_rows`` with a drafter of one KV head, which both ranks replicate, and its ring slots split over
-    them (``VLLM_NEURON_DSPARK_GROUP_RING=1``). Not in the default list.
+    them (``VLLM_NEURON_DSPARK_GROUP_RING=1``). Not in the default list;
+  * ``k7_kv``: ``k7_rows``, but a verify step stores for its sliding-window rows the K/V that the decode kernel itself
+    computes, as plain decode does (a patch of this test, not a mode of the product). The product computes a verify
+    block's K/V in torch before the rows read them, and the two formulas round differently (up to two BF16 steps).
+    With that one difference removed the tokens must equal ``plain`` exactly, with no allowance for a near tie.
 
 ``ERGO_E2E_DSPARK_STACK_RUNS=plain,k7,k3`` picks the engines; ``k3`` is a random drafter (nothing is accepted).
 
@@ -29,8 +33,9 @@ The requests are
   * ``host``: prompt A, A again (a device hit), fillers that evict A from the small global pool, then A together with
     a new short prompt: A comes back from the host tier and shares a packed chunk with the new request.
 
-Checked: (1) the greedy tokens of each DSpark run equal those of ``plain`` for every request, or first differ where
-the plain run's top two logits are a near tie (the rule of ``test_tiny_e2e_dspark``); (2) the host prompt really came
+Checked: (1) the greedy tokens of ``k7_kv`` equal those of ``plain`` for every request; those of the other DSpark runs
+equal them or first differ where the plain run's top two logits are closer than the rounding of the two K/V formulas
+moves them (``TIE_REL``); (2) the host prompt really came
 from the host (cached tokens above 0 after the eviction, 0 without the connector in the control of
 ``test_tiny_e2e_split_offload``), the same number in both engines; (3) the workers ran a packed chunk of two requests
 and the exact decode kernel; (4) the drafter proposed and the target accepted drafts; (5) the split pool was on.
@@ -74,14 +79,23 @@ MAX_TOKENS = dspark_e2e.MAX_TOKENS
 HOST_BYTES = 256 << 20
 OUT = e2e.OUT
 
-RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k7_rows": (7, "bigram"), "k7_group": (7, "bigram"), "k3": (3, "random")}
-RUN_NAMES = [r for r in os.environ.get("ERGO_E2E_DSPARK_STACK_RUNS", "plain,k7,k7_rows").split(",") if r]
+RUNS = {"plain": (None, None), "k7": (7, "bigram"), "k7_rows": (7, "bigram"), "k7_group": (7, "bigram"), "k7_kv": (7, "bigram"),
+        "k3": (3, "random")}
+RUN_NAMES = [r for r in os.environ.get("ERGO_E2E_DSPARK_STACK_RUNS", "plain,k7,k7_rows,k7_kv").split(",") if r]
 ROW_BUDGET = 16
 RUN_ENV = {
     "k7_rows": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET)},
     "k7_group": {"VLLM_NEURON_DSPARK_ROWS": str(ROW_BUDGET), "VLLM_NEURON_DSPARK_GROUP_RING": "1"},
 }
 DRAFT_KV_HEADS = {"k7_group": 1}
+KERNEL_KV = "ERGO_TEST_VERIFY_KERNEL_KV"
+RUN_ENV["k7_kv"] = RUN_ENV["k7_rows"] | {KERNEL_KV: "1"}
+
+# The runs whose verify step computes the sliding layers' K/V in torch: how far the plain run's choice and theirs may lie
+# apart, as a fraction of the row's largest logit. Measured with the expert kernels on (59 rows of ``wave`` with equal
+# context): one logit moves by at most 0.1875 at a largest logit of 18.5, so two of them can trade places over a gap of
+# 0.375, 2 % of it. ``k7_kv`` has no such allowance.
+TIE_REL = 0.02
 
 STACK_ENV = {
     "VLLM_NEURON_FP8_KV_CARRIER": "separate_fp8",
@@ -155,7 +169,53 @@ def _worker_install_probes(worker):
     DSparkQwen3Model._local_rows = rows
     de.partial_attention = partial
     prefill_pack.request_vectors = vectors
+    if os.environ.get(KERNEL_KV) == "1":
+        _store_the_kernels_kv(de._stack_probe)
     return True
+
+
+def _store_the_kernels_kv(probe):
+    """In this worker: a verify step of rows stores the K/V the decode kernel computes for them (sliding-window layers).
+
+    The layer runs twice: the first pass gives the kernel's K/V of every row (they depend on the row's input only), the
+    second one reads them from the pool, with the torch write switched off."""
+    import torch
+
+    from ergo_neuron.model import ErgoAttention
+
+    real_call, real_block, real_decode = (
+        ErgoAttention._attention_decode_call, ErgoAttention._write_block_kv, ErgoAttention.forward_decode)
+    state = {"seen": None, "skip": False}
+    probe["kernel_kv_steps"] = 0
+
+    def call(self, *args, **kwargs):
+        out, k_new, v_new = real_call(self, *args, **kwargs)
+        if state["seen"] is not None:
+            d = k_new.shape[0]
+            state["seen"].append((k_new.permute(1, 2, 0).reshape(-1, d).clone(), v_new.reshape(-1, d).clone()))
+        return out, k_new, v_new
+
+    def block_kv(self, *args, **kwargs):
+        return None if state["skip"] else real_block(self, *args, **kwargs)
+
+    def decode(self, hidden_states, positions, position_embeddings, attn_metadata):
+        md = attn_metadata[self.layer_name]
+        if self.sliding_window is None or md.get("verify_row_req") is None:
+            return real_decode(self, hidden_states, positions, position_embeddings, attn_metadata)
+        state["seen"] = seen = []
+        real_decode(self, hidden_states, positions, position_embeddings, attn_metadata)
+        state["seen"], state["skip"] = None, True
+        k, v = (torch.cat(parts, 0) for parts in zip(*seen))
+        self._write_kv(k, v, md["slot_mapping"], md["block_size"], verify_rows=True)
+        try:
+            probe["kernel_kv_steps"] += 1
+            return real_decode(self, hidden_states, positions, position_embeddings, attn_metadata)
+        finally:
+            state["skip"] = False
+
+    ErgoAttention._attention_decode_call = call
+    ErgoAttention._write_block_kv = block_kv
+    ErgoAttention.forward_decode = decode
 
 
 def _worker_read_probes(worker):
@@ -335,7 +395,17 @@ def _spec_runs(runs):
 def test_greedy_tokens_equal_plain(runs, flow):
     ref = _flow(runs, "plain", flow)
     for name in _spec_runs(runs):
-        dspark_e2e._check_tokens(ref, _flow(runs, name, flow), f"{name}/{flow}")
+        dspark_e2e._check_tokens(ref, _flow(runs, name, flow), f"{name}/{flow}", TIE_REL)
+
+
+@pytest.mark.parametrize("flow", ["wave", "host"])
+def test_with_the_kernels_kv_the_tokens_equal_plain_exactly(runs, flow):
+    if "k7_kv" not in runs:
+        pytest.skip("k7_kv not selected")
+    for rank, probe in enumerate(runs["k7_kv"]["_probes"] or []):
+        assert probe["kernel_kv_steps"] > 0, f"worker {rank}: no verify step stored the kernel's K/V"
+    ref, got = _flow(runs, "plain", flow), _flow(runs, "k7_kv", flow)
+    assert {lab: r["tokens"] for lab, r in got.items()} == {lab: r["tokens"] for lab, r in ref.items()}
 
 
 def test_the_evicted_prompt_comes_back_from_the_host_in_every_engine(runs):
@@ -379,7 +449,7 @@ def test_the_split_ring_ran_on_every_rank(runs):
     assert len(steps) == e2e.TP and min(steps) > 0, steps
 
 
-@pytest.mark.parametrize("name", ["k7", "k7_rows", "k7_group"])
+@pytest.mark.parametrize("name", ["k7", "k7_rows", "k7_group", "k7_kv"])
 def test_the_drafter_proposed_and_the_target_accepted(runs, name):
     if name not in runs:
         pytest.skip(f"{name} not selected")
