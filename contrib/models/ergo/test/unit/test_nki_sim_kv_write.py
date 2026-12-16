@@ -185,3 +185,54 @@ def test_the_verify_write_asks_for_one_call_per_lane(monkeypatch):
     monkeypatch.setattr(M.ErgoAttention, "_write_packed_k_kernel", lambda self, *a, **kw: seen.append(kw))
     layer._write_block_kv(torch.randn(4, D).bfloat16(), torch.tensor([BLOCK + i for i in range(4)]), BLOCK)
     assert seen == [{"per_lane": True}]
+
+
+def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
+    from vllm_neuron.vllm import inductor_cache as IC
+
+    name = "VLLM_NEURON_ERGO_KV_WRITE_KERNEL"
+    monkeypatch.delenv(name, raising=False)
+    assert name not in IC._model_graph_switches()
+    monkeypatch.setenv(name, "1")
+    assert name not in IC._model_graph_switches()
+    monkeypatch.setenv(name, "0")
+    assert IC._model_graph_switches()[name] == "0"
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 17, 128, 130])
+def test_two_cores_write_what_one_core_writes(monkeypatch, n):
+    """On a device the two cores of a pair run the kernel on the same pool: each writes its half of the rows (all rows on core 0
+    when the count is odd). Run the program once per core on one pool; every row must land once, whichever core goes first."""
+    import ergo_neuron.kernels.kv_write as KW
+
+    slots = [(1 + i % (PAGES - 1)) * BLOCK + (i // (PAGES - 1)) * 2 + (i % 2) for i in range(n)]
+    pool, rows = _case(slots, n)
+    want = _run(pool, rows, slots)
+    assert not torch.equal(want, pool)
+    monkeypatch.setattr(KW.nl, "num_programs", lambda axes=0: 2)
+    changed = []
+    for order in ((0, 1), (1, 0)):
+        k = pool
+        for core in order:
+            monkeypatch.setattr(KW.nl, "program_id", lambda axis=0, core=core: core)
+            after = _run(k, rows, slots)
+            changed.append(not torch.equal(after, k))
+            k = after
+        assert torch.equal(k, want)
+    assert changed == ([True, True, True, True] if n % 2 == 0 else [True, False, False, True])
+
+
+def test_a_pool_past_the_slot_limit_keeps_the_torch_write(monkeypatch):
+    import types
+
+    import vllm_neuron.utils.neuron_utils as NU
+
+    monkeypatch.setattr(NU, "can_run_kernel", lambda *a, **kw: True)
+
+    def layer(pages):
+        pool = torch.empty(pages, 1, BLOCK // 2, 128, 2, dtype=torch.float8_e4m3fn, device="meta")
+        return types.SimpleNamespace(k_cache=pool, sliding_window=None)
+
+    limit = (1 << 24) // BLOCK
+    assert M.ErgoAttention._k_write_by_kernel(layer(limit - 1), None, 1)
+    assert not M.ErgoAttention._k_write_by_kernel(layer(limit), None, 1)
