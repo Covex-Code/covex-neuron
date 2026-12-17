@@ -13,6 +13,7 @@ from vllm_neuron.utils.weight_loader import (  # noqa: E402
     set_weight_loader,
     sharding_weight_loader,
 )
+from vllm_neuron.vllm.lora.checkpoint import load_adapter_to_slot  # noqa: E402
 from vllm_neuron.vllm.lora.model import (  # noqa: E402
     LoRAModelConfig,
     apply_lora_to_model,
@@ -20,6 +21,7 @@ from vllm_neuron.vllm.lora.model import (  # noqa: E402
 )
 from vllm_neuron.vllm.lora.validation import check_model_supports_lora  # noqa: E402
 
+from muse_glimmer_neuron.lora import lora_contribution  # noqa: E402
 from muse_glimmer_neuron.model_bf16 import MuseGlimmerForCausalLM  # noqa: E402
 
 
@@ -192,3 +194,97 @@ def test_muse_glimmer_hf_to_vllm_mapper_maps_language_model_prefix():
         "model.layers.0.self_attn.q_proj"
     )
     assert rename.map_name("model.layers.1.mlp.up_proj") == "model.layers.1.mlp.up_proj"
+
+
+def test_peft_adapter_loads_into_slot_and_matches_lora_contribution(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    h, inter, heads, kv_heads, head_dim = 8, 8, 4, 2, 2
+    q_full = heads * head_dim
+    kv_full = kv_heads * head_dim
+    rank, alpha = 2, 4
+    scale = alpha / rank
+    torch.manual_seed(7)
+    shapes = {
+        ("self_attn", "q_proj"): (q_full, h),
+        ("self_attn", "k_proj"): (kv_full, h),
+        ("self_attn", "v_proj"): (kv_full, h),
+        ("self_attn", "o_proj"): (h, q_full),
+        ("self_attn", "gate_proj"): (q_full, h),
+        ("mlp", "gate_proj"): (inter, h),
+        ("mlp", "up_proj"): (inter, h),
+        ("mlp", "down_proj"): (h, inter),
+    }
+    full, state = {}, {}
+    prefix = "base_model.model.model.language_model.layers.0"
+    for (group, target), (out_dim, in_dim) in shapes.items():
+        a = torch.randn(rank, in_dim, dtype=torch.bfloat16)
+        b = torch.randn(out_dim, rank, dtype=torch.bfloat16)
+        full[(group, target)] = (a, b)
+        state[f"{prefix}.{group}.{target}.lora_A.weight"] = a
+        state[f"{prefix}.{group}.{target}.lora_B.weight"] = b
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps({"r": rank, "lora_alpha": alpha, "peft_type": "LORA"})
+    )
+    save_file(state, str(tmp_path / "adapter_model.safetensors"))
+
+    model = _MuseLikeModel(world=1)
+    apply_lora_to_model(
+        model, LoRAModelConfig(max_loras=1, max_lora_rank=rank, dtype=torch.bfloat16)
+    )
+    load_adapter_to_slot(
+        model, str(tmp_path), slot_idx=1, max_lora_rank=rank, tp_rank=0, world_size=1
+    )
+    attn = model.model.layers[0].self_attn
+    mlp = model.model.layers[0].mlp
+    x = torch.randn(3, h, dtype=torch.bfloat16)
+    ids = torch.tensor([1, 1, 1], dtype=torch.int64)
+
+    def expected(group, target, x_in=x):
+        a, b = full[(group, target)]
+        return ((x_in @ a.T) @ b.T) * scale
+
+    torch.testing.assert_close(
+        lora_contribution(
+            x, attn.lora_q_A, attn.lora_qkv_B[:, :, : attn.q_size], ids, is_prefill=True
+        ),
+        expected("self_attn", "q_proj"), rtol=3e-2, atol=3e-2,
+    )
+    torch.testing.assert_close(
+        lora_contribution(
+            x, attn.lora_k_A,
+            attn.lora_qkv_B[:, :, attn.q_size : attn.q_size + attn.kv_size],
+            ids, is_prefill=True,
+        ),
+        expected("self_attn", "k_proj"), rtol=3e-2, atol=3e-2,
+    )
+    torch.testing.assert_close(
+        lora_contribution(
+            x, attn.lora_v_A,
+            attn.lora_qkv_B[:, :, attn.q_size + attn.kv_size :],
+            ids, is_prefill=True,
+        ),
+        expected("self_attn", "v_proj"), rtol=3e-2, atol=3e-2,
+    )
+    torch.testing.assert_close(
+        lora_contribution(x, attn.lora_gate_A, attn.lora_gate_B, ids, is_prefill=True),
+        expected("self_attn", "gate_proj"), rtol=3e-2, atol=3e-2,
+    )
+    torch.testing.assert_close(
+        lora_contribution(x, attn.lora_o_A, attn.lora_o_B, ids, is_prefill=True),
+        expected("self_attn", "o_proj"), rtol=3e-2, atol=3e-2,
+    )
+    for target, attr in (("gate_proj", "gate"), ("up_proj", "up")):
+        torch.testing.assert_close(
+            lora_contribution(
+                x, getattr(mlp, f"lora_{attr}_A"), getattr(mlp, f"lora_{attr}_B"),
+                ids, is_prefill=True,
+            ),
+            expected("mlp", target), rtol=3e-2, atol=3e-2,
+        )
+    torch.testing.assert_close(
+        lora_contribution(x, mlp.lora_down_A, mlp.lora_down_B, ids, is_prefill=True),
+        expected("mlp", "down_proj"), rtol=3e-2, atol=3e-2,
+    )
