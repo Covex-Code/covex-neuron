@@ -202,6 +202,7 @@ def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
 @pytest.mark.parametrize("name", [
     "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER", "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "VLLM_NEURON_ERGO_MOE_COMPACT",
     "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "VLLM_NEURON_ERGO_FP32_REDUCE",
+    "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "VLLM_NEURON_CP_SEG_MAX",
 ])
 def test_a_changed_graph_switch_changes_the_compile_cache_key(monkeypatch, name):
     from vllm_neuron.vllm import inductor_cache as IC

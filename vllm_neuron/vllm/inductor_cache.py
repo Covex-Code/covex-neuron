@@ -270,6 +270,7 @@ def _model_graph_switches() -> dict[str, str]:
     for name in (
         "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
         "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
+        "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE",
         "VLLM_NEURON_ERGO_MOE_COMPACT",
         "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL",
         "VLLM_NEURON_ERGO_MOE_REFERENCE",
@@ -290,6 +291,9 @@ def _model_graph_switches() -> dict[str, str]:
     ):
         if os.environ.get(name, "1") != "1":  # on by default
             switches[name] = "0"
+    seg_max = os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0").strip()
+    if seg_max not in ("", "0"):  # the segment of the context-parallel prefill attention: another graph
+        switches["VLLM_NEURON_CP_SEG_MAX"] = seg_max
     reduce_mode = os.environ.get("VLLM_NEURON_ERGO_FP32_REDUCE", "all")
     if reduce_mode != "all":
         switches["VLLM_NEURON_ERGO_FP32_REDUCE"] = reduce_mode

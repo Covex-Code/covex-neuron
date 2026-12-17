@@ -130,6 +130,9 @@ _KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1
 # The join copies both (128 MiB for a chunk of 2,048 in FP32) and the sum is split again at once; a second collective
 # costs less than the copy by the published collective times. Off by default: no device timing yet.
 _PREFILL_SPLIT_REDUCE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "0") == "1"
+# Prefill QKV: load the hidden states with a plain DMA and transpose them on the tensor engine (an option of the library
+# kernel) instead of a DMA transpose, which is 512 descriptors of 64 KiB per layer and core at a chunk of 2,048.
+_PREFILL_QKV_PE_TRANSPOSE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "0") == "1"
 # The kernel computes slot numbers on the chip, exact below 2^24 (the limit of ``decode_exact.why_not`` too); a larger pool
 # keeps the torch write, whose graphs hold pool-sized copies.
 _KV_WRITE_MAX_SLOTS = 1 << 24
@@ -1106,6 +1109,7 @@ class ErgoAttention(nn.Module):
             qk_norm_pre_rope_eps=self.eps,
             qk_norm_pre_rope_q_gamma=self.q_norm_weight.view(1, -1),
             qk_norm_pre_rope_k_gamma=self.k_norm_weight.view(1, -1),
+            use_dma_transpose=not _PREFILL_QKV_PE_TRANSPOSE,
         ).squeeze(0)
         q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
         q = q.view(tokens, self.num_heads_per_rank, self.head_dim).transpose(0, 1)
