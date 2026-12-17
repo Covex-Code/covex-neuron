@@ -32,6 +32,18 @@ clock:
   hooks).
 * ``total_ms``: ``execute_model`` start to ``sample_tokens`` end.
 
+Context accounting, added at the end of each line (``VLLM_NEURON_HOST_TRACE`` only; they say why two steps of
+the same graph and request count cost different device time):
+
+* ``graph_rows``, ``padded_reqs``, ``live_rows``: from the DSpark row layout of the step
+  (``runner._rows_step``): rows of the verify graph, request slots of its bucket, and ``n + drafts`` rows of the live
+  requests. null when the step has no row layout (plain decode, prefill, ROWS off).
+* ``n_running``: requests in the persistent batch.
+* ``ctx_max_tokens``: the largest ``computed + scheduled`` tokens over the scheduled requests.
+* ``local_slots_max``: ``ceil(ctx_max_tokens / dcp_size)``, the KV slots one DCP rank holds for that request.
+* ``flash_rounds``: ``ceil(local_slots_max / 16384)``, the flash rounds of the decode kernel (the row-mode loop
+  runs only after the first round). null when the runner has no input batch to read.
+
 ``sample_tokens`` of an asynchronous step returns when the output future is built, so
 ``total_ms`` is the host time of the step and not its device time.
 """
@@ -55,6 +67,61 @@ _SPANS = {
 }
 
 
+# Slots of one flash round of the decode kernel: contrib/models/ergo/src/model.py ``_FLASH_ROUND_SLOTS`` (the unit
+# test reads that file and fails when the two differ). Not imported: the model file needs the device stack.
+FLASH_ROUND_SLOTS = 2 * 8192
+
+_NULL_ACCOUNTING = {
+    "graph_rows": None,
+    "padded_reqs": None,
+    "live_rows": None,
+    "n_running": None,
+    "ctx_max_tokens": None,
+    "local_slots_max": None,
+    "flash_rounds": None,
+}
+
+
+def flash_rounds(ctx_tokens: int, dcp_size: int) -> int:
+    """Flash rounds of a request of ``ctx_tokens`` tokens on a DCP group of ``dcp_size`` ranks.
+
+    Example:
+        >>> [flash_rounds(c, 8) for c in (1, 131072, 131073, 524288)]
+        [1, 1, 2, 4]
+    """
+    local = -(-int(ctx_tokens) // max(int(dcp_size), 1))
+    return max(-(-local // FLASH_ROUND_SLOTS), 1)
+
+
+def step_accounting(runner: Any, scheduler_output: Any, tokens: int) -> dict[str, Any]:
+    """The row and context fields of one step, read from the runner after ``_prepare_model_input``.
+
+    ``tokens`` is the step's scheduled token count: a row layout that does not hold exactly that many live rows
+    is one left over from an earlier step and is ignored.
+    """
+    out = dict(_NULL_ACCOUNTING)
+    layout = getattr(runner, "_rows_step", None)
+    if layout is not None and int(layout.live_rows) == tokens:
+        out["graph_rows"] = int(layout.graph_rows)
+        out["padded_reqs"] = int(layout.padded_reqs)
+        out["live_rows"] = int(layout.live_rows)
+    batch = getattr(runner, "input_batch", None)
+    sched = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+    if batch is None:
+        return out
+    out["n_running"] = int(batch.num_reqs)
+    ctx = 0
+    for req_id, n in sched.items():
+        idx = batch.req_id_to_index.get(req_id)
+        if idx is not None:
+            ctx = max(ctx, int(batch.num_computed_tokens_cpu[idx]) + int(n))
+    dcp = max(int(getattr(runner, "_dcp_size", 1) or 1), 1)
+    out["ctx_max_tokens"] = ctx
+    out["local_slots_max"] = -(-ctx // dcp)
+    out["flash_rounds"] = flash_rounds(ctx, dcp)
+    return out
+
+
 class HostStepTrace:
     """Collects the spans of one step and appends its line."""
 
@@ -73,6 +140,7 @@ class HostStepTrace:
         self._kind = "decode"
         self._execute_end = 0.0
         self._dead = False
+        self._acct: dict[str, Any] = {}
         self.steps = 0
 
     def begin(self, scheduler_output: Any) -> None:
@@ -81,6 +149,7 @@ class HostStepTrace:
         self._start = now
         self._mono = time.monotonic()
         self._spans = {}
+        self._acct = {}
         sched = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
         self._rows = len(sched)
         self._tokens = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
@@ -89,6 +158,14 @@ class HostStepTrace:
 
     def add(self, name: str, seconds: float) -> None:
         self._spans[name] = self._spans.get(name, 0.0) + seconds * 1e3
+
+    def observe(self, runner: Any, scheduler_output: Any) -> None:
+        """Read the step's row and context fields; the last call of a step wins. Never fails the step."""
+        try:
+            self._acct = step_accounting(runner, scheduler_output, self._tokens)
+        except Exception:
+            logger.exception("host step trace accounting failed; the fields are null.")
+            self._acct = {}
 
     def execute_done(self) -> None:
         self._execute_end = self._clock()
@@ -120,6 +197,7 @@ class HostStepTrace:
             "sample_ms": round((end - self._execute_end) * 1e3, 3) if execute_ms else 0.0,
             "total_ms": round((end - start) * 1e3, 3),
         }
+        row.update(self._acct or _NULL_ACCOUNTING)
         self.steps += 1
         self._execute_end = 0.0
         try:
@@ -159,9 +237,21 @@ def install(
 
         return wrapper
 
+    def observing(fn: Callable) -> Callable:
+        # Outside the timer: reading the accounting is not charged to prepare_ms.
+        def wrapper(scheduler_output, *args, **kwargs):
+            result = fn(scheduler_output, *args, **kwargs)
+            trace.observe(runner, scheduler_output)
+            return result
+
+        return wrapper
+
     for method, field in _SPANS.items():
         if hasattr(runner, method):
-            setattr(runner, method, timed(field, getattr(runner, method)))
+            wrapped = timed(field, getattr(runner, method))
+            if method == "_prepare_model_input":
+                wrapped = observing(wrapped)
+            setattr(runner, method, wrapped)
 
     execute, sample_tokens = runner.execute_model, runner.sample_tokens
 

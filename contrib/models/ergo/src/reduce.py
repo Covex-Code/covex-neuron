@@ -78,3 +78,13 @@ def reduce_scatter(group, x: torch.Tensor, is_decode: bool, dim: int = 0) -> tor
     if not fp32_reduce(is_decode) or x.dtype == torch.float32:
         return group.reduce_scatter(x, dim=dim)
     return group.reduce_scatter(x.float(), dim=dim).to(x.dtype)
+
+
+def reduce_scatter_f32(group, x32: torch.Tensor, out_dtype: torch.dtype, dim: int = 0) -> torch.Tensor:
+    """Sum an FP32 partial ``x32`` over the group, scatter ``dim``; returns the shard in ``out_dtype``.
+
+    The partial is already FP32 when it enters (the o_proj kernel widens its BF16-rounded tile in its output
+    DMA), so there is no ``x.float()`` copy as in ``reduce_scatter``. The downcast after the sum stays.
+    """
+    assert x32.dtype == torch.float32, x32.dtype
+    return group.reduce_scatter(x32, dim=dim).to(out_dtype)

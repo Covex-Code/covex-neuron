@@ -130,6 +130,10 @@ _KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1
 # The join copies both (128 MiB for a chunk of 2,048 in FP32) and the sum is split again at once; a second collective
 # costs less than the copy by the published collective times. Off by default: no device timing yet.
 _PREFILL_SPLIT_REDUCE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "0") == "1"
+# Prefill o_proj: the library kernel writes its output as FP32 (its BF16-rounded tile widened in the output DMA) and the
+# FP32 reduce-scatter takes it as it is, which drops the x.float() copy in front of the collective (182 us per layer,
+# compiler estimate). Same values as the BF16 output upcast. Only when the reduce-scatter is FP32; off by default.
+_OPROJ_FP32_OUT = os.environ.get("VLLM_NEURON_ERGO_OPROJ_FP32_OUT", "0") == "1"
 # Prefill QKV: load the hidden states with a plain DMA and transpose them on the tensor engine (an option of the library
 # kernel) instead of a DMA transpose, which is 512 descriptors of 64 KiB per layer and core at a chunk of 2,048.
 _PREFILL_QKV_PE_TRANSPOSE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "0") == "1"
@@ -1204,6 +1208,9 @@ class ErgoAttention(nn.Module):
         return self._prefill_o_proj(out)
 
     def _prefill_o_proj(self, out):
+        if _OPROJ_FP32_OUT and self.world_size > 1 and _reduce.fp32_reduce(False):
+            out32 = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None, output_dtype=torch.float32).squeeze(0)
+            return _reduce.reduce_scatter_f32(self.tp_group, out32, out.dtype, dim=0)
         out = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
             out = _reduce.reduce_scatter(self.tp_group, out, is_decode=False, dim=0)
