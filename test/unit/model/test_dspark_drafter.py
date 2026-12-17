@@ -383,7 +383,7 @@ def test_every_request_is_computed_by_exactly_one_replica(monkeypatch, batch, st
         b = _grouped_model(monkeypatch, rank, 4, slots=5, stamped=stamped)
         assert (b.ring_groups, b.num_local_slots) == (2, 3)
         got = b._local_rows(torch.tensor(batch, dtype=torch.int32))
-        n = min(len(batch), 3)
+        n = max(2, min(len(batch), 3))  # one request still gets two rows, the second unused
         assert got["rows"].shape == got["slots"].shape == (n,)  # fixed size: one graph for every batch
         for row, slot in enumerate(batch):
             j = int(got["back"][row])
@@ -395,6 +395,17 @@ def test_every_request_is_computed_by_exactly_one_replica(monkeypatch, batch, st
         used = {int(j) for j in got["back"] if j < n}
         assert all(int(got["slots"][j]) == 3 for j in range(n) if j not in used)  # unused rows write to scratch
     assert owners == [int(s < 5) for s in batch]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_one_slot_per_replica_still_has_two_rows(monkeypatch, rank):
+    """Two slots over two replicas: each rank holds one. The compiler needs at least two local rows."""
+    b = _grouped_model(monkeypatch, rank, 4, slots=2)
+    assert (b.ring_groups, b.num_local_slots) == (2, 1)
+    got = b._local_rows(torch.tensor([1, 0, 2, 2], dtype=torch.int32))
+    assert got["rows"].tolist() == [1 - rank, 0]
+    assert got["slots"].tolist() == [0, 1]  # the unused row points at the scratch row
+    assert got["back"].tolist() == [2 if rank == 0 else 0, 0 if rank == 0 else 2, 2, 2]
 
 
 def test_group_ring_needs_replicated_kv_heads(monkeypatch, caplog):

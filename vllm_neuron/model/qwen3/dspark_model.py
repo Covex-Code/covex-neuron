@@ -294,10 +294,11 @@ class DSparkQwen3Model(DFlashQwen3Model):
         Returns:
             ``rows [b]``: batch row of each local row (0 for an unused one), ``slots [b]``: its ring row (the local
             scratch for an unused one), ``back [B]``: local row of each batch row, ``b`` for a row of another
-            replica. ``b = min(B, local slots)`` always suffices: two requests never share a slot.
+            replica. ``min(B, local slots)`` rows always suffice: two requests never share a slot. At least 2 rows:
+            the compiler fails on the gathers of a single local row (NCC_ILSM902).
         """
         B = ring_slots.shape[0]
-        b = min(B, self.num_local_slots)
+        b = max(2, min(B, self.num_local_slots))
         dev = ring_slots.device
         mine = self._is_local(ring_slots)
         order = torch.arange(B, dtype=torch.int32, device=dev)

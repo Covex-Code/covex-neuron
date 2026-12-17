@@ -521,8 +521,9 @@ class NeuronScheduler(Scheduler):
         # slower prefill. 1 (default) is one decode step per turn.
         # decode_target_ms > 0: choose the decode
         # steps per turn from measured step times, so that a decoding request's
-        # time per token, (N x prefill step + M x decode step) / M, stays within
-        # the target. decode_steps_per_prefill is the floor, 16 the cap; until
+        # time per token, (N x prefill step + M x decode step) / (M x tokens per
+        # decode step), stays within the target. Tokens per decode step is 1, or
+        # measured when verify steps run. decode_steps_per_prefill is the floor, 16 the cap; until
         # both step kinds have been measured the floor is used.
         self._startup_scheduler_options = {
             "prefill_chunks_per_decode_step": _scheduler_option(
@@ -633,6 +634,8 @@ class NeuronScheduler(Scheduler):
         self.max_decode_steps_per_prefill = 16
         # EMA (weight 0.2 on the new value) of measured step seconds per kind.
         self._step_time_ema: dict[str, float] = {}
+        # Tokens a request gets from one decode step (1 without drafts), averaged.
+        self._decode_tokens_ema: float | None = None
         # id(SchedulerOutput) -> (kind, time it was scheduled), until its output.
         self._pending_step_kinds: dict[int, tuple[str, float]] = {}
         self._last_output_time: float | None = None
@@ -1622,11 +1625,12 @@ class NeuronScheduler(Scheduler):
             self._pending_step_kinds.clear()
         self._pending_step_kinds[id(scheduler_output)] = (kind, self._clock())
 
-    def _note_step_done(self, scheduler_output) -> None:
+    def _note_step_done(self, scheduler_output, model_runner_output=None) -> None:
         """decode_target_ms: a step's time is from when it could start (it was
         scheduled, and the previous step's output was back) to its own output.
         With async scheduling the next step is scheduled while one runs, so the
-        later of the two is its start."""
+        later of the two is its start. A decode step also records how many tokens
+        it gave a request: a verify step gives the accepted drafts and one more."""
         now = self._clock()
         entry = self._pending_step_kinds.pop(id(scheduler_output), None)
         if entry is not None:
@@ -1639,13 +1643,21 @@ class NeuronScheduler(Scheduler):
             self._step_time_ema[kind] = (
                 seconds if prev is None else 0.8 * prev + 0.2 * seconds
             )
+            sampled = getattr(model_runner_output, "sampled_token_ids", None)
+            if kind == "decode" and sampled:
+                tokens = max(1.0, sum(len(ids) for ids in sampled) / len(sampled))
+                prev = self._decode_tokens_ema
+                self._decode_tokens_ema = (
+                    tokens if prev is None else 0.8 * prev + 0.2 * tokens
+                )
         self._last_output_time = now
 
     def _decode_steps_this_turn(self) -> int:
         """Decode steps per turn of the decodes: decode_steps_per_prefill, or with
-        decode_target_ms enough that (N x prefill + M x decode) / M stays within
-        the target, capped at max_decode_steps_per_prefill. When the target is
-        below a decode step, the divisor stops at a quarter of a decode step."""
+        decode_target_ms enough that (N x prefill + M x decode) / (M x tokens per
+        decode step) stays within the target, capped at
+        max_decode_steps_per_prefill. When the target is below a decode step's
+        time per token, the divisor stops at a quarter of a decode step."""
         steps = self.decode_steps_per_prefill
         pre = self._step_time_ema.get("prefill")
         dec = self._step_time_ema.get("decode")
@@ -1653,20 +1665,23 @@ class NeuronScheduler(Scheduler):
             self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
         )
         if target and pre is not None and dec is not None:
+            tokens = self._decode_tokens_ema or 1.0
             need = (
                 self.prefill_chunks_per_decode_step
                 * pre
-                / max(0.25 * dec, target - dec)
+                / max(0.25 * dec, target * tokens - dec)
             )
             steps = max(steps, min(self.max_decode_steps_per_prefill, math.ceil(need)))
             if steps != self._logged_decode_steps:
                 self._logged_decode_steps = steps
                 logger.info(
                     "decode_target_ms: %d decode step(s) per turn (prefill step "
-                    "%.0f ms, decode step %.0f ms, measured averages)",
+                    "%.0f ms, decode step %.0f ms, %.2f tokens per decode step, "
+                    "measured averages)",
                     steps,
                     pre * 1e3,
                     dec * 1e3,
+                    tokens,
                 )
         return steps
 
@@ -1775,7 +1790,7 @@ class NeuronScheduler(Scheduler):
         # The grammars accept the sampled tokens here, so a cached bitmask is stale.
         self._grammar_output_cache = None
         if self._measures_step_times():
-            self._note_step_done(scheduler_output)
+            self._note_step_done(scheduler_output, model_runner_output)
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
