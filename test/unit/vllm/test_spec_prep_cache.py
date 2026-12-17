@@ -46,6 +46,7 @@ def lnc2(monkeypatch):
     monkeypatch.setattr(nmr, "get_logical_nc_config", lambda: 2)
     monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", ",".join(str(r) for r in ROWS))
     monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delenv(DEMAND, raising=False)
 
 
 def make_runner():

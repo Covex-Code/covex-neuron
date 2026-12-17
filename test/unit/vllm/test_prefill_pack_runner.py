@@ -29,6 +29,7 @@ MAX_LEN = 8192
 class Table:
     def __init__(self, width):
         self.width = width
+        self.block_table = SimpleNamespace(gpu=torch.zeros(1, width, dtype=torch.int32))
         self.slot_mapping = SimpleNamespace(gpu=torch.zeros(4096, dtype=torch.int64), cpu=torch.zeros(4096, dtype=torch.int64))
 
     def get_device_tensor(self, n):
