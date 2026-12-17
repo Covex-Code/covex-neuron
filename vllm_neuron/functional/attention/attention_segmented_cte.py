@@ -731,13 +731,15 @@ def _get_cp_seg_size(seq_len: int) -> int:
     Returns 0 if no supported segment size divides ``seq_len``, in which case the
     kernel is ineligible and the caller falls back to the torch impl.
     """
-    sizes = [s for s in SUPPORTED_KV_SEGMENT_SIZES if seq_len >= s and seq_len % s == 0]
-    if not sizes:
-        return 0
     limit = int(os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0") or 0)
-    if limit <= 0:
-        return max(sizes)
-    return max((s for s in sizes if s <= limit), default=min(sizes))
+    # Plain loop: the model is traced by torch.compile, which does not take max(..., default=...).
+    best = 0
+    for size in sorted(SUPPORTED_KV_SEGMENT_SIZES, reverse=True):
+        if seq_len >= size and seq_len % size == 0:
+            best = size
+            if limit <= 0 or size <= limit:
+                break
+    return best
 
 
 def _needs_packed_fp8_kvp_kernel(

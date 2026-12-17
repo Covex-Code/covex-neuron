@@ -72,6 +72,17 @@ def test_the_limit_picks_the_largest_segment_under_it(monkeypatch, limit, seq, w
     assert A._get_cp_seg_size(seq) == want
 
 
+@pytest.mark.parametrize("limit, want", [("0", 2048), ("1024", 1024), ("100", 512)])
+def test_the_limit_is_traced_by_torch_compile(monkeypatch, limit, want):
+    """The kernel wrapper runs inside the compiled model: the choice must trace without a graph break."""
+    import torch
+
+    monkeypatch.setenv(SEG_ENV, limit)
+    torch._dynamo.reset()
+    fn = torch.compile(lambda x: x * A._get_cp_seg_size(x.shape[0]), backend="eager", fullgraph=True)
+    assert fn(torch.ones(2048))[0].item() == want
+
+
 @pytest.mark.parametrize("prior", [0, 64])
 def test_a_limited_segment_matches_the_reference(monkeypatch, prior):
     """One chunk of 1,024 rows in two segments of 512 instead of one of 1,024: the same attention."""
