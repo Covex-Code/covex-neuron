@@ -576,6 +576,12 @@ class NeuronScheduler(Scheduler):
             # start, and of the ones passing it, are kept out of LRU eviction.
             "waiting_order": _scheduler_option(neuron_config, "waiting_order", "fcfs"),
             "waiting_skip_s": _scheduler_option(neuron_config, "waiting_skip_s", 600.0),
+            # prefill_pass_tokens > 0: while a long prompt is prefilled, a waiting
+            # request with at most this many uncached prompt tokens may run between
+            # its chunks. See _set_long_prefill_aside. 0 (default): off.
+            "prefill_pass_tokens": _scheduler_option(
+                neuron_config, "prefill_pass_tokens", 0
+            ),
             "waiting_order_age_s": _scheduler_option(
                 neuron_config, "waiting_order_age_s", 0.0
             ),
@@ -591,6 +597,16 @@ class NeuronScheduler(Scheduler):
         # evicted or the cache is reset (HBM), or a host chunk is stored or
         # evicted. Arrival number of each request. Request id -> free blocks it
         # needed when the KV cache refused it. Last protection pass.
+        # prefill_pass_tokens: request id -> (uncached prompt tokens, clock when
+        # looked up); whether a passing prefill is under way; the chunks that the
+        # long prompt has to get before the next one may pass; requests that passed.
+        self._pass_memo: dict[str, tuple[int, float]] = {}
+        self._passing = False
+        self._pass_only: Request | None = None  # the request that may start now
+        self._pass_debt = 0
+        self.prefill_passes = 0
+        self.prefill_pass_refusals: dict[str, int] = {}
+        self._pass_logged_at: float | None = None
         self._cache_version = CacheVersion()
         # request id -> (cached prompt tokens, cache version, time of the lookup)
         self._hit_memo: dict[str, tuple[int, tuple[int, int], float]] = {}
@@ -709,6 +725,9 @@ class NeuronScheduler(Scheduler):
         skip_s = float(options.get("waiting_skip_s", 600.0))
         if not (skip_s >= 0 and math.isfinite(skip_s)):
             raise ValueError(f"waiting_skip_s must be >= 0 and finite, got {skip_s}")
+        pass_tokens = int(options.get("prefill_pass_tokens", 0))
+        if pass_tokens < 0:
+            raise ValueError(f"prefill_pass_tokens must be >= 0, got {pass_tokens}")
         order_boost = float(options.get("waiting_order_boost", 1000.0))
         if not (order_boost > 0 and math.isfinite(order_boost)):
             raise ValueError(
@@ -736,6 +755,7 @@ class NeuronScheduler(Scheduler):
         self.waiting_order_age_s = order_age_s
         self.waiting_order_boost = order_boost
         self.waiting_skip_s = skip_s
+        self.prefill_pass_tokens = pass_tokens
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -754,6 +774,12 @@ class NeuronScheduler(Scheduler):
             )
         elif self._control_file:
             logger.info("Decode steps between prefill chunks: off.")
+        if self.prefill_pass_tokens:
+            logger.info(
+                "Waiting requests with at most %d uncached prompt tokens may pass a "
+                "longer prefill (prefill_pass_tokens).",
+                self.prefill_pass_tokens,
+            )
         if self.prefix_refresh_s:
             logger.info(
                 "Waiting requests' cached prefixes moved to the MRU end of the "
@@ -1111,6 +1137,253 @@ class NeuronScheduler(Scheduler):
                 }
             )
 
+    def _pool_needs(self, count_blocks) -> tuple[int, ...]:
+        """Blocks of each pool for one ``get_num_blocks_to_allocate`` call, in the
+        order of ``_free_kv_blocks()``. With the split KV pool the coordinator keeps
+        the need of each pool; its count alone is a sentinel when the sliding pool
+        is short."""
+        count = count_blocks()
+        coordinator = self.kv_cache_manager.coordinator
+        if getattr(coordinator, "sliding_pool", None) is not None:
+            return tuple(coordinator.last_pool_need)
+        return (count,)
+
+    def _pass_eligible(self, req) -> bool:
+        """Whether a request in ``waiting`` may pass a long prompt: one that
+        hit_first may move, or one whose connector lookup was deferred and would
+        not be deferred again."""
+        if req.lora_request is not None:
+            return False
+        if req not in self.deferred_waiting:
+            return self._hit_first_eligible(req)
+        return (
+            req.status == RequestStatus.WAITING
+            and req.num_computed_tokens == 0
+            and req.num_preemptions == 0
+            and not any(
+                deferred(req.request_id)
+                for deferred in self._connector_lookup_deferred()
+            )
+        )
+
+    def _fits_beside(self, long_prefill: Request, need: tuple[int, ...]) -> bool:
+        """Whether the free blocks of each pool hold ``need``, the rest of the long
+        prompt and one block more for each running request, which decodes on."""
+        rest = self._pool_needs(lambda: self._request_remaining_blocks(long_prefill))
+        spare = len(self.running)
+        return all(
+            free >= a + b + spare
+            for free, a, b in zip(self._free_kv_blocks(), rest, need)
+        )
+
+    def _pass_candidate(self, long_prefill: Request) -> Request | None:
+        """The request that may pass ``long_prefill`` now: at most
+        prefill_pass_tokens uncached prompt tokens, fewer than the long prompt has
+        left, and the free KV blocks hold it and the rest of the long prompt (so
+        that the long prompt is not preempted for it).
+
+        A request with a host-tier hit passes twice: first the base scheduler
+        starts its load, with no tokens, and parks it in ``kv_holding_waiting``;
+        once the load is done it has its last chunk to run. Such a request holds KV
+        blocks, so it goes before the longest waiting one. A prefix lookup is kept
+        for ``HIT_LOOKUP_KEEP_S``; the chosen request is looked up again."""
+        now = self._clock()
+        left = self._prefill_end(long_prefill) - long_prefill.num_computed_tokens
+        limit = min(self.prefill_pass_tokens, left - 1)
+        for req in self._admissible_deferred_waiters([]):
+            if (
+                req.lora_request is None
+                and self._prefill_end(req) - req.num_computed_tokens <= limit
+                and self._kv_in_use() < self._max_kv_concurrent
+                and self._fits_beside(
+                    long_prefill,
+                    self._pool_needs(
+                        lambda req=req: self._request_remaining_blocks(req)
+                    ),
+                )
+            ):
+                return req
+        loading = len(self.kv_holding_waiting)
+        if (
+            self._kv_in_use_for_admission() >= self._max_kv_concurrent
+            or len(self.running) + loading >= self.max_num_active_reqs
+        ):
+            return self._no_pass("no free seat")
+        memo = {}
+        found = None
+        for req in self.waiting:
+            if not self._pass_eligible(req):
+                continue
+            entry = self._pass_memo.get(req.request_id)
+            if entry is None or now - entry[1] >= HIT_LOOKUP_KEEP_S:
+                entry = (req.num_prompt_tokens - self._prefix_hit_tokens(req), now)
+            memo[req.request_id] = entry
+            if entry[0] <= limit and not self._refusal_unmet(req.request_id):
+                if found is None or self._arrival_of(req) < self._arrival_of(found):
+                    found = req
+        self._pass_memo = memo
+        if found is None:
+            return self._no_pass("no nearly cached request")
+        coordinator = self.kv_cache_manager.coordinator
+        blocks, hbm = self.kv_cache_manager.empty_kv_cache_blocks.blocks, 0
+        if self._lookup_enabled(found) and found.block_hashes:
+            blocks, hbm = coordinator.find_longest_cache_hit(
+                found.block_hashes, found.num_tokens - 1
+            )[:2]
+        cached = hbm + self._host_hit_tokens(found, hbm)
+        uncached = found.num_prompt_tokens - cached
+        memo[found.request_id] = (uncached, now)
+        if uncached > limit:
+            return self._no_pass("hit gone")
+        num_tokens = min(found.num_tokens, self.max_model_len)
+        need = self._pool_needs(
+            lambda: coordinator.get_num_blocks_to_allocate(
+                request_id=found.request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=cached,
+                num_local_computed_tokens=hbm,
+                num_tokens_main_model=num_tokens,
+                apply_admission_cap=True,
+                prefill_end=max(found.num_prompt_tokens, found.num_tokens - 1),
+            )
+        )
+        if not self._fits_beside(long_prefill, need):
+            return self._no_pass("too few free KV blocks")
+        return found
+
+    def _no_pass(self, reason: str) -> None:
+        """Count why nothing passed a long prompt in this step; the counts go to the
+        log once a minute while prompts wait behind one."""
+        self.prefill_pass_refusals[reason] = (
+            self.prefill_pass_refusals.get(reason, 0) + 1
+        )
+        now = self._clock()
+        if self._pass_logged_at is None or now - self._pass_logged_at >= 60.0:
+            self._pass_logged_at = now
+            logger.info(
+                "prefill_pass_tokens: %d request(s) passed a long prompt so far; "
+                "steps without a pass, by reason: %s",
+                self.prefill_passes,
+                self.prefill_pass_refusals,
+            )
+
+    def _arrival_of(self, req) -> int:
+        return self._arrival.get(req.request_id, len(self._arrival) + 1)
+
+    def _set_long_prefill_aside(self) -> Request | None:
+        """prefill_pass_tokens: let a nearly cached request run between the chunks
+        of a long prompt.
+
+        One prompt with hundreds of thousands of uncached tokens takes every prefill
+        chunk for minutes, and a request whose prompt is cached but for one chunk
+        waits behind it. With prefill_pass_tokens > 0 such a request (see
+        ``_pass_candidate``) starts while the long prompt is in progress: the long
+        one leaves ``self.running`` for this call, as the decodes do in a prefill
+        step, so a batch still holds one prefill. The passing request runs to the end
+        of its prompt, then the long prompt gets as many chunks as it gave up before
+        the next request may pass: it keeps at least half of the chunks.
+
+        Returns:
+            The request taken out of ``self.running`` (the caller puts it back), or
+            None.
+        """
+        self._pass_only = None
+        if self._pack > 1 or not (self.prefill_pass_tokens or self._passing):
+            return None
+        prefills = [
+            req
+            for req in self.running
+            if self._is_prefill_request(req)
+            and not self._is_bench_last_token_recompute(req)
+        ]
+        if len(prefills) == 2:
+            # A passing request needs another chunk: the shorter of the two runs.
+            aside = max(
+                prefills, key=lambda r: self._prefill_end(r) - r.num_computed_tokens
+            )
+            self.running.remove(aside)
+            return aside
+        self._passing = False
+        if len(prefills) != 1:
+            self._pass_debt = 0
+            return None
+        long_prefill = prefills[0]
+        if (
+            not self.prefill_pass_tokens
+            or self._pass_debt > 0
+            or not (self.waiting or self.kv_holding_waiting)
+            or self.pause_state != PauseState.UNPAUSED
+            or long_prefill.lora_request is not None
+        ):
+            return None
+        if self.at_capacity:
+            return self._no_pass("no free seat")
+        if any(self._is_structured_output_grammar_waiter(r) for r in self.waiting):
+            return self._no_pass("a grammar request waits")
+        if (
+            self.prefill_chunks_per_decode_step
+            and self._prefill_steps_since_decode >= self.prefill_chunks_per_decode_step
+            and len(self.running) > 1
+        ):
+            return None  # the decodes' turn
+        candidate = self._pass_candidate(long_prefill)
+        if candidate is None:
+            return None
+        if candidate in self.waiting:
+            self.waiting.remove(candidate)
+            self.waiting.appendleft(candidate)
+        self._pass_only = candidate
+        self.running.remove(long_prefill)
+        return long_prefill
+
+    def _hide_from_pass(self) -> tuple[list[Request], list[Request]]:
+        """Leave only the request chosen to pass a long prompt to the base scheduler.
+
+        The base takes finished loads before ``waiting`` and scans both in order,
+        so a deferred request could take the place of the chosen one. Loads in
+        progress stay: the base only looks at them.
+
+        Returns:
+            The finished loads and the waiting requests taken out, for
+            ``_restore_after_pass``.
+        """
+        chosen = self._pass_only
+        loaded = [r for r in self._admissible_deferred_waiters([]) if r is not chosen]
+        for req in loaded:
+            self.kv_holding_waiting.remove(req)
+        others = [r for r in self.waiting if r is not chosen]
+        for req in others:
+            self.waiting.remove(req)
+        return loaded, others
+
+    def _restore_after_pass(self, hidden: tuple[list, list]) -> None:
+        loaded, others = hidden
+        self.kv_holding_waiting.extendleft(reversed(loaded))
+        self.waiting.extend(others)
+
+    def _note_pass(self, aside: Request | None, scheduled: dict) -> None:
+        """After a prefill step: count the chunks of passing requests (the debt to
+        the long prompt) and take off the ones the long prompt has had since."""
+        if aside is None:
+            if self._pass_debt and scheduled:
+                self._pass_debt -= 1
+            return
+        self._pass_debt += 1  # also when the KV cache refused the request after all
+        if scheduled and not self._passing:
+            self._passing = True
+            self.prefill_passes += 1
+            logger.log(
+                logging.INFO if self.prefill_passes == 1 else logging.DEBUG,
+                "Request %s passes the prefill of %s, which has %d prompt tokens "
+                "left (prefill_pass_tokens=%d).",
+                next(iter(scheduled)),
+                aside.request_id,
+                self._prefill_end(aside) - aside.num_computed_tokens,
+                self.prefill_pass_tokens,
+            )
+
     def _protect_hit_paths(self) -> None:
         """waiting_order hit_first: keep the cached blocks on the hit path of the
         request that starts next, and of the requests that were refused and may be
@@ -1296,7 +1569,8 @@ class NeuronScheduler(Scheduler):
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
             "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
-            "waiting_order_age_s=%g waiting_order_boost=%g waiting_skip_s=%g",
+            "waiting_order_age_s=%g waiting_order_boost=%g waiting_skip_s=%g "
+            "prefill_pass_tokens=%d",
             self._control_file,
             new[0],
             self._diag_state(),
@@ -1309,6 +1583,7 @@ class NeuronScheduler(Scheduler):
             self.waiting_order_age_s,
             self.waiting_order_boost,
             self.waiting_skip_s,
+            self.prefill_pass_tokens,
         )
         self._log_scheduler_options()
 
@@ -3199,6 +3474,9 @@ class NeuronScheduler(Scheduler):
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
             self._attach_eviction_log()
+        # A long prefill that others pass in this step (prefill_pass_tokens), hidden
+        # like the decodes of a prefill step and put back in step 5.
+        aside = self._set_long_prefill_aside()
         logger.debug(
             "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
             "deferred=%d, running=%d)",
@@ -3387,7 +3665,10 @@ class NeuronScheduler(Scheduler):
             self.running = []
             if cap_deferred_admission:
                 available_slots = max(
-                    0, self.max_num_active_reqs - len(running_holdback)
+                    0,
+                    self.max_num_active_reqs
+                    - len(running_holdback)
+                    - (aside is not None),
                 )
                 max_num_running_reqs_override = min(
                     self.max_prefills_per_batch,
@@ -3478,7 +3759,7 @@ class NeuronScheduler(Scheduler):
             # `assert len(self.running) <= self.max_num_running_reqs`.
             # finally: both caps persist on the instance, so a raise from
             # _call_base_schedule must not leave them permanently decremented.
-            hidden_count = len(running_holdback)
+            hidden_count = len(running_holdback) + (aside is not None)
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
@@ -3486,10 +3767,13 @@ class NeuronScheduler(Scheduler):
         if self._rows_graphs:
             self._share_verify_rows()
         self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
+        hidden_from_pass = self._hide_from_pass() if self._pass_only else None
         try:
             with self._prefill_chunk_budget(prefill_only_step):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
+            if hidden_from_pass is not None:
+                self._restore_after_pass(hidden_from_pass)
             self._pack_cut_stride = 0
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
@@ -3501,6 +3785,12 @@ class NeuronScheduler(Scheduler):
 
         # Step 5: Restore holdbacks
         self.running = self.running + running_holdback
+        if aside is not None:
+            self.running.insert(0, aside)
+        if prefill_only_step and (self.prefill_pass_tokens or aside is not None):
+            self._note_pass(aside, scheduler_output.num_scheduled_tokens)
+        elif self._pass_only is not None:
+            self._pass_debt += 1  # no prefill step came of it: the long prompt is next
         while self.holdback_queue:
             self.waiting.append(self.holdback_queue.popleft())
         # Put the grammar waiters back at the front, in their queue order. A

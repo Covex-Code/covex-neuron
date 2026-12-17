@@ -552,6 +552,22 @@ every step, and one lookup walks all block hashes of the prompt. A request that 
 CPU tests: `test/unit/core/test_scheduler_hit_first.py` (real scheduler and KV cache manager) and the host-tier tests
 at the end of `test/unit/vllm/test_offloading_dcp_scheduler.py`. Not shown by them: the effect on TTFT on a device.
 
+### Nearly cached requests between the chunks of a long prompt (`prefill_pass_tokens`)
+
+Off by default (0). Set it in `neuron_config`, with `VLLM_NEURON_PREFILL_PASS_TOKENS`, or live in the scheduler control
+file. A scheduler option only: no compiled graph changes.
+
+One prompt is prefilled at a time, so a prompt with hundreds of thousands of uncached tokens holds every prefill chunk for
+minutes, and a request that has one chunk left to compute waits behind it. With `prefill_pass_tokens=N` a waiting request
+with at most N uncached prompt tokens (prefix hits in HBM and in the host tier both count as cached) starts while the long
+prompt is in progress. A batch still holds one prefill. The long prompt then gets as many chunks as it gave up before the
+next request may pass, so it keeps at least half of the chunks. A request with a host-tier hit passes in two parts: its load
+starts between two chunks, with nothing to compute, and its last chunk runs once the load is done. Decode turns are unchanged. Nothing passes when no seat is
+free, or when the free KV blocks would not hold both the request and the rest of the long prompt.
+
+CPU tests: `test/unit/core/test_scheduler_prefill_pass.py` (real scheduler and KV cache manager) and, through the engine,
+`test/unit/test_tiny_e2e_prefill_pass.py`. Not shown by them: the effect on TTFT on a device.
+
 ## Compatibility Matrix
 
 | Instance | Neuron SDK | vLLM / vllm-neuron | Python | Parallelism | Max context | KV cache | Status |
