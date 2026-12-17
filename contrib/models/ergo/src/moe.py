@@ -34,9 +34,11 @@ from .config import ErgoConfig
 
 # Routed experts run on two NKI kernels: the block-sparse prefill kernel
 # (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
-# kernel (kernels/moe_tkg.py) for up to 32. Other sizes, and every size with
-# VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
-# dense-masked torch path: every local expert on every token.
+# kernel (kernels/moe_tkg.py) for up to 32 (a kernel limit). 33 to 128 tokens
+# (speculative verify steps: num_seqs x (K + 1), e.g. 8 x 8 and 16 x 8) run the
+# decode kernel on 32-token chunks. With VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to
+# check the kernels' accuracy) every size uses the dense-masked torch path:
+# every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 _TKG_MAX_T = 32
 _PREFILL_MIN_T = 129
@@ -44,6 +46,15 @@ _PREFILL_BLOCK = 256
 from .mxfp4 import MAX_SHIFT, mxfp4_to_fp8_rows
 
 logger = logging.getLogger(__name__)
+
+
+def moe_path(num_tokens: int, reference: bool = False) -> str:
+    """Which routed-expert path ``num_tokens`` tokens take."""
+    if reference:
+        return "reference"
+    if num_tokens >= _PREFILL_MIN_T:
+        return "blocksparse"
+    return "tkg" if num_tokens <= _TKG_MAX_T else "tkg_chunks"
 
 
 def relu2(x: torch.Tensor) -> torch.Tensor:
@@ -275,15 +286,26 @@ class ErgoMoE(nn.Module):
         if self.tp_group.world_size > 1:
             comb = shard_select(comb, 1, self.tp_group)               # [T, El]
 
-        T = x.shape[0]
-        if not _REFERENCE and T >= _PREFILL_MIN_T:
+        path = moe_path(x.shape[0], _REFERENCE)
+        if path == "blocksparse":
             routed = self._routed_blocksparse(x, comb)
-        elif not _REFERENCE and T <= _TKG_MAX_T:
+        elif path == "tkg":
             routed = self._routed_tkg(x, comb)
+        elif path == "tkg_chunks":
+            routed = self._routed_tkg_chunks(x, comb)
         else:
             routed = self._routed_reference(x, comb)
         shared = relu2(x @ self.shared_up) @ self.shared_down
         return routed, shared
+
+    def _routed_tkg_chunks(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """The decode kernel on 32-token chunks (it takes at most 32), for 33 to 128 tokens.
+        Each chunk loads only the experts its own tokens picked. fp32 ``[T, H]``."""
+        T = x.shape[0]
+        return torch.cat(
+            [self._routed_tkg(x[i : i + _TKG_MAX_T], comb[i : i + _TKG_MAX_T]) for i in range(0, T, _TKG_MAX_T)],
+            dim=0,
+        )
 
     def _routed_reference(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Every local expert on every token, in torch. fp32 ``[T, H]``."""

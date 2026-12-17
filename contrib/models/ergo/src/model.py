@@ -29,6 +29,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
@@ -39,6 +40,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -53,6 +55,68 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 1  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
+
+# nkilib's attention_block_tkg (Neuron SDK 2.34) on its DCP path exports the softmax statistics of one batch tile
+# (_copy_and_export_softmax_stats) into a buffer sized for the whole per-core batch. When the per-core batch outgrows
+# one tile (attention_tkg_utils.uses_batch_tiling: a 16 MiB SBUF budget over 8 bytes x q_head x s_active x the
+# flash-attention tile of 8192 prior positions), the two shapes differ and tracing fails with "tensor_copy src and
+# dst must have the same number of elements per partition". A speculative verify step runs num_seqs x (K + 1)
+# one-token rows, so it calls the kernel on row chunks that each fit one tile.
+_KERNEL_SBUF_BATCH_BUDGET = 16 * 1024 * 1024
+_KERNEL_FA_TILE = 8 * 1024
+_KERNEL_PMAX = 128
+
+
+def dcp_rows_per_kernel_call(q_heads: int, s_prior: int, lnc: int = 2) -> int:
+    """Most one-token rows one DCP decode kernel call takes without batch tiling.
+
+    ``q_heads`` = query heads per rank x DCP size (the kernel's q_head after the all-to-all), ``s_prior`` = local
+    KV slots of the call (block table columns x block size). At LNC 2 every call of 128 / q_heads rows or more is
+    batch-sharded, so each core holds half the rows.
+
+    Example (Ergo at TP 64, DCP 8: 8 query heads, a 65,536-slot bucket):
+        >>> dcp_rows_per_kernel_call(8, 65536), dcp_rows_per_kernel_call(8, 262144), dcp_rows_per_kernel_call(8, 4096)
+        (64, 64, 128)
+    """
+    tile = min(s_prior, _KERNEL_FA_TILE)  # flash attention tiles prior slots by 8K above 8K
+    per_core = max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * q_heads * tile))
+    group = max(1, _KERNEL_PMAX // q_heads)  # the QK-swap path tiles whole groups of p_max // q_heads rows
+    if per_core >= group:
+        per_core = per_core // group * group
+    return lnc * per_core
+
+
+def _kernel_call_fits_one_tile(rows: int, q_heads: int, s_prior: int) -> bool:
+    """nkilib 2.34's rule at LNC 2: the call is not batch-tiled (is_batch_sharded, uses_batch_tiling with QK swap)."""
+    sharded = rows % 2 == 0 and (rows * q_heads >= _KERNEL_PMAX or s_prior <= 2 * _KERNEL_PMAX)
+    per_core = rows // 2 if sharded else rows
+    s_core = s_prior if sharded else s_prior // 2
+    tile = min(s_core, _KERNEL_FA_TILE)
+    if per_core > max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * q_heads * max(tile, 1))):
+        return False
+    group = max(1, _KERNEL_PMAX // q_heads)  # QK swap rounds the batch tile down to whole groups
+    return per_core <= group or per_core % group == 0
+
+
+def dcp_row_chunks(rows: int, q_heads: int, s_prior: int) -> list[int]:
+    """Row counts of the DCP decode kernel calls for `rows` one-token rows: one call when it fits one batch tile.
+
+    Example (Ergo: 8 query heads, 65,536 local slots; verify steps of num_seqs x (K + 1) rows):
+        >>> [dcp_row_chunks(n, 8, 65536) for n in (32, 64, 256, 36, 144)]
+        [[32], [64], [64, 64, 64, 64], [32, 4], [64, 64, 16]]
+    """
+    group = max(1, _KERNEL_PMAX // q_heads)
+    sizes = [dcp_rows_per_kernel_call(q_heads, s_prior), 4 * group, 2 * group, group]
+    sizes = sorted({n for n in sizes if _kernel_call_fits_one_tile(n, q_heads, s_prior)}, reverse=True)
+    chunks, left = [], rows
+    while left:
+        if _kernel_call_fits_one_tile(left, q_heads, s_prior):
+            chunks.append(left)
+            break
+        n = next(n for n in sizes if n <= left)  # `group` rows always fit, and fewer rows fit too
+        chunks.append(n)
+        left -= n
+    return chunks
 
 
 def _checkpoint_fingerprint(path: str) -> str:
@@ -416,6 +480,23 @@ class ErgoAttention(nn.Module):
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
 
+    def _write_block_kv(self, hidden_states, slot_mapping, block_size):
+        """K/V of every token of a verify block, written before any row reads.
+
+        Global layers only (no RoPE). Same maths as the decode kernel's K/V:
+        projection, then the per-head RMSNorm of K in fp32. Under DCP the slot
+        mapping sends a token to the null block on every rank but its owner.
+        """
+        assert self.sliding_window is None, "row verify is for the global (NoPE) layers"
+        q, kv = self.q_size, self.kv_size
+        x = hidden_states.to(self.dtype)
+        k = x @ self.qkv_proj_weight[:, q : q + kv]
+        v = x @ self.qkv_proj_weight[:, q + kv :]
+        k32 = k.float()
+        k32 = k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + self.eps)
+        k = (k32 * self.k_norm_weight.float().view(-1)).to(self.dtype)
+        self._write_kv(k, v, slot_mapping, block_size)
+
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
@@ -426,6 +507,17 @@ class ErgoAttention(nn.Module):
         S = tokens // B
         assert tokens == B * S
         half_d = self.head_dim // 2
+
+        # DCP keeps one active token per decode row: its prior-slot mask and its
+        # owner gate are per row. A speculative verify block (S > 1 tokens per
+        # request) therefore runs as B * S rows of one token, each with its own
+        # position and its request's block table. All rows' K/V go to the cache
+        # first, so row j reads rows 0..j-1 of its block as prior tokens.
+        rows = self.dcp_size > 1 and S > 1
+        if rows:
+            self._write_block_kv(hidden_states, slot_mapping, block_size)
+            block_table = block_table.repeat_interleave(S, dim=0)
+            B, S = B * S, 1
 
         cos, sin = self._rope(position_embeddings)
         cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
@@ -445,7 +537,7 @@ class ErgoAttention(nn.Module):
         swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
         if self.dcp_size > 1:
-            assert S == 1, "DCP decode takes one token per request"
+            assert S == 1, "DCP decode takes one token per row"
             mask = self._dcp_decode_mask(
                 positions, attn_metadata, B, S, block_size, block_table.shape[1] * block_size
             )
@@ -464,8 +556,45 @@ class ErgoAttention(nn.Module):
         v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
-        out, K_new, V_new = NF.attention_decode(
-            X=hidden_states.to(self.dtype).view(B, S, hidden),
+        # Verify rows can outgrow one kernel batch tile (see dcp_row_chunks): run them in row chunks.
+        # Every row only reads the cache here (update_cache=False, the block's K/V are already written), so the
+        # chunks are independent and their outputs ([rows, hidden] each) concatenate in row order.
+        chunks = [B]
+        if rows:
+            chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, block_table.shape[1] * block_size)
+        x3 = hidden_states.to(self.dtype).view(B, S, hidden)
+        table = block_table.to(torch.int32)
+        if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
+            out, K_new, V_new = self._attention_decode_call(
+                x3, cos_k, sin_k, table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv
+            )
+        else:
+            outs, i = [], 0
+            for n in chunks:
+                j = i + n
+                part, _, _ = self._attention_decode_call(
+                    x3[i:j], cos_k[:, i:j], sin_k[:, i:j], table[i:j],
+                    None if mask is None else mask[:, i:j],
+                    None if pos_k is None else pos_k[i:j],
+                    None if swa_k is None else swa_k[i:j],
+                    sink, k_cache, v_cache, fp8_kv,
+                )
+                outs.append(part)
+                i = j
+            out = torch.cat(outs, dim=0)
+        if not rows:  # rows already wrote their K/V before the read
+            # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
+            k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
+            v_rows = V_new.reshape(B * S, self.head_dim)
+            self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(out)
+        return out
+
+    def _attention_decode_call(self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv):
+        """One fused decode-attention kernel call (QKV projection, attention, output projection) over x's rows."""
+        return NF.attention_decode(
+            X=x,
             X_hidden_dim_actual=self.hidden_size,
             rmsnorm_X_enabled=False,
             W_qkv=self.qkv_proj_weight,
@@ -479,7 +608,7 @@ class ErgoAttention(nn.Module):
             sin=sin_k,
             rope_contiguous_layout=True,
             K_cache_transposed=False,
-            active_blocks_table=block_table.to(torch.int32),
+            active_blocks_table=block_table,
             K_cache=k_cache,
             V_cache=v_cache,
             attention_mask=mask,
@@ -501,13 +630,6 @@ class ErgoAttention(nn.Module):
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
         )
-        # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
-        k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
-        v_rows = V_new.reshape(B * S, self.head_dim)
-        self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
-        if self.world_size > 1:
-            self.tp_group.all_reduce(out)
-        return out
 
 
 # =============================================================================
@@ -621,8 +743,13 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
+        # Layers whose input stream a speculative drafter reads (set by the runner).
+        self.aux_hidden_state_layers: list[int] = []
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
+        """Returns ``(hidden_states, aux)``: the final normed states of all tokens,
+        and the residual stream entering each layer of ``aux_hidden_state_layers``
+        (BF16, all tokens), concatenated on the last dim, or None."""
         sp = not is_decode and self.world_size > 1
         hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank).float()
         position_embeddings = self.rotary_emb(positions, dtype=self.config.torch_dtype)
@@ -632,17 +759,29 @@ class ErgoModel(nn.Module):
         # expert (decode skips idle experts; prefill runs routed blocks only).
         md0 = attn_metadata.get(self.layers[0].self_attn.layer_name) if attn_metadata else None
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
-        for layer in self.layers:
+        aux = []
+        for idx, layer in enumerate(self.layers):
+            if idx in self.aux_hidden_state_layers:
+                aux.append(hidden_states.to(self.config.torch_dtype))
             hidden_states = layer(
                 hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
             )
         hidden_states = self.norm(hidden_states)
+        aux = torch.cat(aux, dim=-1) if aux else None
         if sp:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return hidden_states
+            if aux is not None:  # one gather for all captured layers
+                aux = self.tp_group.all_gather(aux, dim=0)
+        return hidden_states, aux
 
 
-class ErgoForCausalLM(nn.Module):
+@async_speculative_decoding
+class ErgoForCausalLM(nn.Module, SupportsEagle3):
+    """Ergo target. SupportsEagle3 here means "returns auxiliary hidden states":
+    a DSpark drafter reads the residual stream of the layers it names
+    (set_aux_hidden_state_layers). @async_speculative_decoding appends the last
+    accepted token on verify steps, as the runner expects."""
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
@@ -704,7 +843,7 @@ class ErgoForCausalLM(nn.Module):
         if not is_decode and self.world_size > 1 and T % self.world_size:
             raise ValueError(f"prefill bucket {T} must be a multiple of TP={self.world_size}")
 
-        hidden_states = self.model(input_ids, positions, attn_metadata, rank, is_decode)
+        hidden_states, aux = self.model(input_ids, positions, attn_metadata, rank, is_decode)
         if is_decode and max_query_len == 1 and spec_decode_metadata is None and (
             hidden_states.shape[0] == sampling_positions.shape[0]
         ):
@@ -713,15 +852,30 @@ class ErgoForCausalLM(nn.Module):
             h = torch.index_select(hidden_states, 0, sampling_positions)
         logits = self.lm_head(h.to(self.config.torch_dtype))
 
+        # Return shapes the V1 runner parses (neuron_model_runner, model output
+        # parsing): with aux states the runner expects them in second place.
         if self.on_device_sampling_config is None:
-            return logits.float()
+            return (logits.float(), aux) if aux is not None else logits.float()
         sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled)
+            accepted = rejection_sampler(spec_decode_metadata, sampled)
+            return (accepted, aux, gathered) if aux is not None else accepted
+        if aux is not None:
+            return sampled, aux, gathered
         return sampled, gathered
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers is not None:
+            self.model.aux_hidden_state_layers = list(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.model.aux_hidden_state_layers:
+            return tuple(self.model.aux_hidden_state_layers)
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     # -- KV cache -------------------------------------------------------------
 
