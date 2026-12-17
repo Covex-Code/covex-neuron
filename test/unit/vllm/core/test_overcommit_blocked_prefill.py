@@ -176,16 +176,21 @@ def test_blocked_prompt_waits_while_decodes_run(model_dir):
     assert longest_empty <= 1
 
 
-def test_without_the_hold_the_scheduler_stalls(model_dir, monkeypatch: pytest.MonkeyPatch):
-    # The bug this fix addresses: with the hold disabled, nothing is ever scheduled again.
-    monkeypatch.setattr(NeuronScheduler, "_hold_blocked_prefill", lambda self: False)
+def test_without_the_refusal_handling_the_scheduler_stalls(
+    model_dir, monkeypatch: pytest.MonkeyPatch
+):
+    # The bug: with upstream's prefill-refusal handling (vllm-neuron 0.32,
+    # _note_prefill_refusal / _prefill_waits_for_kv_blocks) disabled, nothing is
+    # ever scheduled again. It replaces covex's own hold from PR 9.
+    monkeypatch.setattr(NeuronScheduler, "_prefill_waits_for_kv_blocks", lambda self: False)
+    monkeypatch.setattr(NeuronScheduler, "_note_prefill_refusal", lambda self, *a, **k: None)
     unfinished, longest_empty, _ = run_blocked_prompt(model_dir)
     assert unfinished > 0
     assert longest_empty >= STALLED
 
 
-def test_without_overcommit_nothing_is_held(model_dir):
+def test_without_overcommit_nothing_is_refused(model_dir):
     unfinished, _, scheduler = run_blocked_prompt(model_dir, overcommit=False)
     assert unfinished == 0
-    assert scheduler._num_blocked_prefills == 0
+    assert scheduler._refused_prefill is None
 
