@@ -27,6 +27,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsLoRA
+from vllm.model_executor.models.utils import WeightsMapper
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
@@ -45,7 +46,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import MuseGlimmerTextConfig
-from .lora import MuseGlimmerHFToVLLM, lora_contribution
+from .lora import lora_contribution
 
 logger = logging.getLogger(__name__)
 
@@ -643,7 +644,12 @@ class MuseGlimmerForCausalLM(nn.Module, SupportsLoRA):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     }
-    hf_to_vllm_mapper = MuseGlimmerHFToVLLM()
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "language_model.": "model.",
+        }
+    )
 
     def get_lora_layout(self) -> tuple[str, ...]:
         # qkv_proj is fused into one weight; gate_proj_weight exists on both

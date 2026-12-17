@@ -9,19 +9,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from lora import MuseGlimmerHFToVLLM, lora_contribution  # noqa: E402
-
-
-def test_hf_to_vllm_mapper_renames_nested_language_model_paths():
-    mapper = MuseGlimmerHFToVLLM()
-    rename = mapper.get_rename_mapper()
-    assert rename.map_name("model.language_model.layers.0.self_attn.q_proj") == (
-        "model.layers.0.self_attn.q_proj"
-    )
-    assert rename.map_name("language_model.layers.2.mlp.gate_proj") == (
-        "model.layers.2.mlp.gate_proj"
-    )
-    assert rename.map_name("model.layers.1.mlp.up_proj") == "model.layers.1.mlp.up_proj"
+from lora import lora_contribution  # noqa: E402
 
 
 def test_lora_contribution_prefill_uses_single_adapter_fast_path():

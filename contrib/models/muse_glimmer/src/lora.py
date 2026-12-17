@@ -2,38 +2,15 @@
 """Runtime helpers for Muse-Glimmer LoRA in vLLM Neuron.
 
 The vLLM Neuron multi-LoRA framework (``vllm_neuron.vllm.lora``) owns slot
-allocation, adapter loading and sharding. This module provides the two small
-Muse-Glimmer-specific pieces needed by ``model_bf16.py``:
-
-* ``MuseGlimmerHFToVLLM`` maps HF MuseGlimmer PEFT names
-  (``model.language_model.layers.N...``) to the vLLM Neuron parameter paths
-  (``model.layers.N...``) for the framework's ``hf_to_vllm_mapper`` hook.
-* ``lora_contribution`` applies the per-slot A/B weights to activations for
-  plain-PyTorch attention/MLP code, using the single-adapter fast path in
-  prefill and per-token slot selection in decode.
+allocation, adapter loading and sharding. This module provides the runtime
+helper used by Muse-Glimmer's plain-PyTorch attention/MLP code to apply
+per-slot A/B weights, with the single-adapter fast path in prefill and
+per-token slot selection in decode.
 """
 
 from __future__ import annotations
 
 import torch
-
-
-class MuseGlimmerHFToVLLM:
-    """Rename HF MuseGlimmer adapter module paths to vLLM Neuron module paths."""
-
-    _PREFIXES = (
-        ("model.language_model.", "model."),
-        ("language_model.", "model."),
-    )
-
-    def get_rename_mapper(self):
-        return self
-
-    def map_name(self, name: str) -> str:
-        for old, new in self._PREFIXES:
-            if name.startswith(old):
-                return new + name[len(old):]
-        return name
 
 
 def lora_contribution(
