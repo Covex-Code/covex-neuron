@@ -916,6 +916,24 @@ def test_preempted_requests_give_their_slot_back(tmp_path, monkeypatch):
     assert p.ring_slots(["z", "x"], 2, cpu).tolist() == [0, 1]
 
 
+def test_requests_that_end_in_one_step_give_slots_back_in_slot_order(tmp_path, monkeypatch):
+    """Every worker process keeps its own slot table. A set of strings iterates in another order in each process, so a
+    release in set order makes the tables differ, and the split ring then reads one request from two requests' slots.
+    Sixteen requests end together: set order equals slot order by chance once in 16! runs."""
+    m = _drafter(tmp_path, _checkpoint(16), _target(16), window=8, slots=16)
+    p = _proposer(m, 16, monkeypatch)
+    cpu = torch.device("cpu")
+    first = [f"chatcmpl-{i}" for i in range(16)]
+    assert p.ring_slots(first, 16, cpu).tolist() == list(range(16))
+    p.release_for_step(
+        types.SimpleNamespace(
+            finished_req_ids=set(first[:9]), preempted_req_ids=set(first[9:])
+        )
+    )
+    later = [f"cmpl-{i}" for i in range(16)]
+    assert p.ring_slots(later, 16, cpu).tolist() == list(range(16))
+
+
 def test_draft_metric_names_dspark_and_its_k(tmp_path, monkeypatch):
     m = _drafter(tmp_path, _checkpoint(15), _target(15), window=8, slots=1)
     p = _proposer(m, 1, monkeypatch)

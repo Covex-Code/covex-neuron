@@ -309,10 +309,12 @@ class DSparkProposer(DFlashProposer):
         """Return the slots of finished and of preempted requests. A preempted request leaves the batch without
         finishing and recomputes when resumed (its new slot is cleared then); keeping its slot would let more
         requests than slots hold one under async scheduling."""
-        self.release_requests(
-            set(scheduler_output.finished_req_ids)
-            | set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        done = set(scheduler_output.finished_req_ids) | set(
+            getattr(scheduler_output, "preempted_req_ids", None) or ()
         )
+        # Slot order, not set order: a set of strings iterates differently in each worker process, and with the
+        # split ring every rank must hold the same request in the same slot.
+        self.release_requests([r for r in self._slot_of if r in done])
 
     def ring_slots(
         self, req_ids: list[str] | None, batch_size: int, device: torch.device
