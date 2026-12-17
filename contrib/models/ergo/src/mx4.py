@@ -114,10 +114,67 @@ def tile_rows(k: int) -> torch.Tensor:
     return torch.tensor([row_of(k, b, j, p) for b in range(NS) for j in range(J) for p in range(P)])
 
 
+def unpack_codes(packed: torch.Tensor) -> torch.Tensor:
+    """Inverse of ``pack_codes`` (``n_shards=1``): uint8 ``[..., k, n / 2]`` -> codes
+    uint8 ``[..., k, n]`` (values 0..15)."""
+    assert packed.dtype == torch.uint8
+    lo = ((packed >> 2) & 8) | (packed & 7)
+    hi = ((packed >> 4) & 8) | ((packed >> 2) & 6) | ((packed >> 6) & 1)
+    return torch.cat((lo, hi), dim=-1)
+
+
+def pack_expert_codes(blocks: torch.Tensor, n_shards: int = 1) -> torch.Tensor:
+    """One expert's checkpoint ``blocks`` uint8 ``[out, in / 2]`` -> packed codes.
+
+    ``n_shards=1`` returns ``[in, out / 2]`` (down weight); ``n_shards > 1`` returns
+    ``[n_shards, in, out / (2 * n_shards)]`` (up weight, split across physical cores).
+    """
+    codes = codes_from_checkpoint(blocks)  # [out, in]
+    out_dim, in_dim = codes.shape
+    kn = codes.t().contiguous()
+    if n_shards == 1:
+        return pack_codes(kn)
+    assert out_dim % (2 * n_shards) == 0, (out_dim, n_shards)
+    return pack_codes(kn.reshape(in_dim, n_shards, out_dim // n_shards).transpose(0, 1).contiguous())
+
+
+def pack_expert_scales(blocks: torch.Tensor, scales: torch.Tensor, n_shards: int = 1) -> torch.Tensor:
+    """One expert's checkpoint ``blocks`` and ``scales`` -> validated E8M0 scales.
+
+    Calls ``safe_scales`` (all-zero blocks get exponent 127; exponent 255 and out-of-range
+    nonzero exponents are refused). ``n_shards=1`` returns ``[in / 32, out]``;
+    ``n_shards > 1`` returns ``[n_shards, in / 32, out / n_shards]``.
+    """
+    codes = codes_from_checkpoint(blocks)
+    sc = scales_t(safe_scales(scales, codes))  # [in / 32, out]
+    if n_shards == 1:
+        return sc
+    k_blk, out_dim = sc.shape
+    assert out_dim % n_shards == 0, (out_dim, n_shards)
+    return sc.reshape(k_blk, n_shards, out_dim // n_shards).transpose(0, 1).contiguous()
+
+
+def dequant_packed_kn(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Exact float32 ``[k, n]`` from one expert's packed codes and validated E8M0 scales.
+
+    Accepts unsharded (``[k, n / 2]``, ``[k / 32, n]``) or core-sharded
+    (``[S, k, n / (2 S)]``, ``[S, k / 32, n / S]``) tensors.
+    """
+    codes = unpack_codes(packed)
+    if codes.ndim == 3:
+        n_sh, k, nh = codes.shape
+        codes = codes.transpose(0, 1).reshape(k, n_sh * nh)
+        scales = scales.transpose(0, 1).reshape(scales.shape[1], n_sh * nh)
+    lut = torch.tensor(FP4_VALUES, dtype=torch.float32, device=codes.device)
+    vals = lut[codes.long()]
+    exp = (scales.to(torch.int32) - 127).repeat_interleave(MX_BLOCK, dim=0)
+    return vals * torch.exp2(exp.to(torch.float32))
+
+
 def dequant_kn(codes_nk: torch.Tensor, scales_nk: torch.Tensor) -> torch.Tensor:
     """Exact reference: codes ``[..., n, k]`` and scales ``[..., n, k / 32]`` -> float32
     ``[..., k, n]`` = ``code * 2**(s - 127)`` (the same values as ``mxfp4.mxfp4_dequant_reference``)."""
-    lut = torch.tensor(FP4_VALUES, dtype=torch.float32)
+    lut = torch.tensor(FP4_VALUES, dtype=torch.float32, device=codes_nk.device)
     v = lut[codes_nk.long()]
     e = (scales_nk.to(torch.int32) - 127).repeat_interleave(MX_BLOCK, dim=-1)
     return torch.ldexp(v, e).transpose(-1, -2).contiguous()

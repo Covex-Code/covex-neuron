@@ -94,6 +94,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+| `VLLM_NEURON_ERGO_EXPERTS_MXFP4` | `0` | `1` keeps routed experts in native 4-bit MXFP4 + E8M0 scales in HBM (0 zeroed blocks, ~7.4 GiB/core saved, separate `_mx4` shard cache, FP32 prefill accumulation via `moe_cte_mx.py`); per-expert decode is slower on Trn2 than FP8. On `vllm-neuron` 0.32, default KV sizing caps the KV budget at `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.30` of `HBM * gpu_memory_utilization` (~6.2 GiB/core at 0.86); raise it or set `VLLM_NEURON_RESERVED_HEADROOM_GIB` to use the freed HBM for KV cache |
 
 ## Compatibility Matrix
 

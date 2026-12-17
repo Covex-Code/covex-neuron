@@ -45,6 +45,7 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
+from . import moe as _moe
 from .config import ErgoConfig
 from .moe import ErgoMoE, relu2
 
@@ -791,6 +792,8 @@ class ErgoForCausalLM(nn.Module):
             f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
             f"_{_checkpoint_fingerprint(checkpoint_path)}"
         )
+        if _moe._EXPERTS_MXFP4:
+            tag += "_mx4"
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 
     def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:
@@ -809,7 +812,12 @@ class ErgoForCausalLM(nn.Module):
             flushed = sum(
                 getattr(layer.mlp, "load_stats", {}).get("clamped", 0) for layer in self.model.layers
             )
-            if flushed:
+            if _moe._EXPERTS_MXFP4:
+                logger.info(
+                    "[ergo] rank %d: loaded native MXFP4 routed experts (0 blocks set to zero; see mx4.py)",
+                    self.rank,
+                )
+            elif flushed:
                 logger.info(
                     "[ergo] rank %d: set %d MXFP4 blocks to zero (scale more than 13 binades below "
                     "their row's largest; see mxfp4.py)", self.rank, flushed,
