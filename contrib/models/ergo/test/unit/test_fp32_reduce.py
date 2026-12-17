@@ -366,6 +366,32 @@ def test_dynamo_fullgraph_trace_has_fp32_collective(monkeypatch, op):
     assert arg.meta["example_value"].dtype == BF16
 
 
+@pytest.mark.parametrize("is_decode", [True, False], ids=["decode", "prefill"])
+@pytest.mark.parametrize("mode", ["all", "prefill", "off"])
+def test_two_collectives_give_the_joined_result(monkeypatch, mode, is_decode):
+    """VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE: prefill sends the two partials one after the other, in the same dtype,
+    and the layer output does not change. Decode keeps the joined tensor."""
+    import ergo_neuron.model as M
+
+    _set_mode(monkeypatch, mode)
+    rows = 8 if is_decode else 16
+    g = torch.Generator().manual_seed(3)
+    routed, shared = torch.randn(rows, HID, generator=g), torch.randn(rows, HID, generator=g).to(BF16)
+    x = torch.randn(8, HID, generator=g).to(BF16)
+    outs, groups = [], []
+    for split in (False, True):
+        monkeypatch.setattr(M, "_PREFILL_SPLIT_REDUCE", split)
+        lyr = _layer(dense=False)
+        lyr.mlp.forward = lambda x, mask=None: (routed, shared)
+        outs.append(lyr._ffn(x, is_decode))
+        groups.append(lyr.tp_group)
+    assert torch.equal(outs[0], outs[1]) and outs[1].dtype == F32
+    joined, split = groups
+    assert joined.shapes == [(rows, 2 * HID)]
+    assert split.shapes == (joined.shapes if is_decode else [(rows, HID)] * 2)
+    assert {t for _, t in split.seen} == {t for _, t in joined.seen}
+
+
 def test_dynamo_fullgraph_trace_of_the_layer_ffn(monkeypatch):
     """The MoE _ffn of a layer traces as one graph with exactly one FP32 collective."""
     _set_mode(monkeypatch, "all")

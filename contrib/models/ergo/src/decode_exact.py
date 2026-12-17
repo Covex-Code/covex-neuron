@@ -82,7 +82,6 @@ def work_list(table: torch.Tensor, filled: torch.Tensor, block_size: int, packed
     rows = tab.unsqueeze(-1) * rpp + torch.arange(rpp, dtype=torch.int32, device=table.device)
     kidx = rows.reshape(n_prg, b, nil, ns, P).permute(0, 1, 2, 4, 3).contiguous()
     items = torch.div(filled.reshape(-1).to(torch.int64) + (ITEM_COLS - 1), ITEM_COLS, rounding_mode="floor")
-    prg = torch.arange(n_prg, device=table.device, dtype=torch.int64).view(-1, 1)
     # both cores run every round of a row: the compiler puts a barrier at the end of the loop body, so a core that
     # stopped early would leave the other one waiting. A round past a program's last item is fully masked.
     trips = torch.div(items.view(1, b) + (n_prg - 1), n_prg, rounding_mode="floor").clamp(0, nil).expand(n_prg, b)
@@ -119,10 +118,10 @@ def partial_torch(qs, k_cache, v_cache, table, filled, block_size: int, packed: 
 def merge_programs(out: torch.Tensor):
     """Kernel output ``[n_prg, B, H, D + 2]`` -> ``(o [B, H, D], m [B, H], l [B, H])``, the programs' partials merged."""
     d = out.shape[-1] - 2
-    o, m, l = out[..., :d], out[..., d], out[..., d + 1]
+    o, m, mass = out[..., :d], out[..., d], out[..., d + 1]
     top = m.amax(dim=0)
     w = torch.exp(m - top)
-    return (o * w.unsqueeze(-1)).sum(dim=0), top, (l * w).sum(dim=0)
+    return (o * w.unsqueeze(-1)).sum(dim=0), top, (mass * w).sum(dim=0)
 
 
 def partial_kernel(qs, k_cache, v_cache, table, filled, block_size: int, packed: bool, cache=None):

@@ -126,6 +126,10 @@ _FP8_DECODE_LANE_SCATTER = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCAT
 # On a device the decode K write of a packed FP8 global layer is a kernel
 # (kernels/kv_write.py), not torch ops: the torch write made the compiler copy the K pool twice per step. 0 = torch write.
 _KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1"
+# Prefill, MoE layers: reduce the routed and the shared partial in two collectives instead of joining them for one.
+# The join copies both (128 MiB for a chunk of 2,048 in FP32) and the sum is split again at once; a second collective
+# costs less than the copy by the published collective times. Off by default: no device timing yet.
+_PREFILL_SPLIT_REDUCE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "0") == "1"
 # The kernel computes slot numbers on the chip, exact below 2^24 (the limit of ``decode_exact.why_not`` too); a larger pool
 # keeps the torch write, whose graphs hold pool-sized copies.
 _KV_WRITE_MAX_SLOTS = 1 << 24
@@ -1740,6 +1744,12 @@ class ErgoDecoderLayer(nn.Module):
         # The kernels return the routed partial in FP32: with FP32 accumulation on it enters the
         # collective unrounded (no BF16 downcast in between); off keeps the old BF16 tensor.
         dt = torch.float32 if _reduce.fp32_reduce(is_decode) else self.dtype
+        if sp and _PREFILL_SPLIT_REDUCE:
+            routed, shared = (
+                _reduce.reduce_scatter(self.tp_group, part.to(dt), is_decode, dim=0).float()
+                for part in (routed, shared)
+            )
+            return routed + self.mlp.shared_norm(shared)
         both = torch.cat([routed.to(dt), shared.to(dt)], dim=-1)
         if self.world_size > 1:
             if sp:

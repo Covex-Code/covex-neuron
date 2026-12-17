@@ -267,9 +267,32 @@ def _model_graph_switches() -> dict[str, str]:
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
             switches[name] = "1"
-    if os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") != "1":
+    for name in (
+        "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
+        "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
+        "VLLM_NEURON_ERGO_MOE_COMPACT",
+        "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL",
+        "VLLM_NEURON_ERGO_MOE_REFERENCE",
+        "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
+        "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
+        "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
+    ):
+        # off by default and read as "1" only: without them here, a restart of the same build with one of them
+        # changed restores the package of the other graph, and the switch does nothing
+        if os.environ.get(name, "0") == "1":
+            switches[name] = "1"
+    for name in (
         # the K write of a packed FP8 pool as torch ops instead of the kernel (the default): other decode and verify graphs
-        switches["VLLM_NEURON_ERGO_KV_WRITE_KERNEL"] = "0"
+        "VLLM_NEURON_ERGO_KV_WRITE_KERNEL",
+        "VLLM_NEURON_ERGO_FP8_PREFILL_BF16",
+        "VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS",
+        "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP",
+    ):
+        if os.environ.get(name, "1") != "1":  # on by default
+            switches[name] = "0"
+    reduce_mode = os.environ.get("VLLM_NEURON_ERGO_FP32_REDUCE", "all")
+    if reduce_mode != "all":
+        switches["VLLM_NEURON_ERGO_FP32_REDUCE"] = reduce_mode
     from vllm_neuron.utils.prefill_pack import pack_size
 
     if pack_size() > 1:

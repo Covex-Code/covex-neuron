@@ -199,6 +199,23 @@ def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
     assert IC._model_graph_switches()[name] == "0"
 
 
+@pytest.mark.parametrize("name", [
+    "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER", "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "VLLM_NEURON_ERGO_MOE_COMPACT",
+    "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "VLLM_NEURON_ERGO_FP32_REDUCE",
+])
+def test_a_changed_graph_switch_changes_the_compile_cache_key(monkeypatch, name):
+    from vllm_neuron.vllm import inductor_cache as IC
+
+    default = {"VLLM_NEURON_ERGO_FP8_PREFILL_BF16": "1", "VLLM_NEURON_ERGO_FP32_REDUCE": "all"}.get(name, "0")
+    other = {"1": "0", "all": "none", "0": "1"}[default]
+    monkeypatch.delenv(name, raising=False)
+    unset = IC._model_graph_switches()
+    monkeypatch.setenv(name, default)
+    assert IC._model_graph_switches() == unset and name not in unset
+    monkeypatch.setenv(name, other)
+    assert IC._model_graph_switches()[name] == other
+
+
 @pytest.mark.parametrize("n", [2, 3, 4, 17, 128, 130])
 def test_two_cores_write_what_one_core_writes(monkeypatch, n):
     """On a device the two cores of a pair run the kernel on the same pool: each writes its half of the rows (all rows on core 0
