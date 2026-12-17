@@ -21,6 +21,9 @@ from vllm_neuron.vllm.spec_decode import dspark_rows
 
 logger = logging.getLogger(__name__)
 
+# Row-to-request tensors a runner keeps (one per row layout and group) before it starts the store again.
+_ROW_REQ_CACHE_LIMIT = 256
+
 
 class RowsVariant(NamedTuple):
     """One graph of a request bucket on the row budget.
@@ -135,16 +138,35 @@ class DSparkRowsRunnerMixin:
         """One new tensor for each KV cache group: the compiled graph refuses a tensor that appears twice."""
         return torch.from_numpy(layout.row_req.astype(np.int64)).to(device)
 
-    def _rows_row_req_for(self, total_tokens: int, device) -> torch.Tensor | None:
+    def _rows_row_req_for(
+        self, total_tokens: int, device, group_id: int | None = None
+    ) -> torch.Tensor | None:
         """The row-to-slot tensor for the metadata of a step of ``total_tokens`` rows, or None.
 
         Only the step that was just planned has one: another builder of metadata (the jump-forward step, a warm-up)
         must not pick up the layout of an earlier step, so the row count has to match the graph's.
+
+        With ``VLLM_NEURON_SPEC_PREP_CACHE`` and a ``group_id``, a layout that came before (same rows for the same
+        group) gets the tensor built then, as a verify step repeats its layout for as long as the drafts per request
+        do. The group is part of the key, because the compiled graph refuses one tensor that appears in two groups.
+        The tensor is a pure function of the key, so reuse gives the bits a rebuild would. The store holds at most
+        ``_ROW_REQ_CACHE_LIMIT`` tensors, then starts again.
         """
         layout = self._rows_step
         if layout is None or layout.graph_rows != total_tokens:
             return None
-        return self._rows_row_req_tensor(layout, device)
+        if group_id is None or not envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            return self._rows_row_req_tensor(layout, device)
+        store = getattr(self, "_row_req_cache", None)
+        if store is None:
+            store = self._row_req_cache = {}
+        key = (group_id, str(device), layout.graph_rows, layout.row_req.tobytes())
+        tensor = store.get(key)
+        if tensor is None:
+            if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                store.clear()
+            tensor = store[key] = self._rows_row_req_tensor(layout, device)
+        return tensor
 
     def _rows_replicate_params(
         self, per_seq_params: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata

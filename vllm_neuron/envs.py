@@ -76,6 +76,19 @@ if TYPE_CHECKING:
     # from its first add, not from its Python lists. Default 0: the stock InputBatch. See
     # vllm_neuron/vllm/worker/neuron_input_batch.py.
     VLLM_NEURON_INPUT_BATCH_CACHE: bool = False
+    # Verify-step input preparation reuses what a step shares with the last one: the device
+    # copies derived from a block table that did not change (the full-table clone, the
+    # trimmed table, the row-to-request tensor of a repeated row layout), and the
+    # sliding-window table check goes by table version, not by comparing the whole table.
+    # The tensors keep the values and shapes of the old path. Default 0: rebuild each step.
+    # See NeuronModelRunner._spec_prep_cache_on.
+    VLLM_NEURON_SPEC_PREP_CACHE: bool = False
+    # Sliding-window groups: upload the whole block table only for a step that reads it (a
+    # prefill). A decode step uploads its window, and gets a constant in place of the whole
+    # table, which no graph reads there unless async speculative decoding corrects positions
+    # on the device (then this switch does nothing). Default 0: upload on every change.
+    # See NeuronModelRunner._swa_table_on_demand.
+    VLLM_NEURON_SWA_TABLE_ON_DEMAND: bool = False
     # The scheduler hands the runner the output tail of a request it does not hold, not a
     # copy of the whole prompt and output. Default 0: the full copy. See
     # NeuronScheduler._make_cached_request_data.
@@ -508,6 +521,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Cached arrays for re-adding an evicted request to the persistent batch; 0 is stock.
     "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: os.getenv(
         "VLLM_NEURON_INPUT_BATCH_CACHE", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Whole block table of a sliding-window group only for a step that reads it; 0 uploads each change.
+    "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: os.getenv(
+        "VLLM_NEURON_SWA_TABLE_ON_DEMAND", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Reuse of the device tensors that did not change in verify-step preparation; 0 rebuilds.
+    "VLLM_NEURON_SPEC_PREP_CACHE": lambda: os.getenv(
+        "VLLM_NEURON_SPEC_PREP_CACHE", "0"
     ).strip()
     not in ("0", "false", "False", ""),
     # Output tail, not the whole token list, in the cached-request data; 0 is stock.

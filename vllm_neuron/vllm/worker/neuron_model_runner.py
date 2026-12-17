@@ -8,6 +8,7 @@ state management.
 """
 
 import functools
+import itertools
 import json
 import logging
 import os
@@ -295,6 +296,11 @@ def _remap_null_block_to_sentinel(block_table: torch.Tensor) -> torch.Tensor:
 # at 4, so 8 leaves two windows of margin.
 _BLOCK_TABLE_STAGE_DEPTH = 8
 
+# Stamps for the device uploads of a block table (VLLM_NEURON_SPEC_PREP_CACHE). Every upload takes a new
+# number, from one counter shared by all groups and runners, so a stamp that two places hold equal names one
+# upload and no other.
+_UPLOAD_STAMPS = itertools.count(1)
+
 # threading.Lock is a factory and not a class, so capture the instance type one time for the
 # seam check in _batch_mutation_lock. A test stand-in holds a Mock there, and a Mock satisfies
 # `is not None` while failing the context-manager protocol.
@@ -313,6 +319,9 @@ class _BlockTableGroupState:
         next_slot: Index of the ring slot for the next remap.
         uploaded_host: Copy of the raw host table of the last upload, or None.
         uploaded_device: Device tensor of the last upload, or None.
+        version: Stamp of the last upload (VLLM_NEURON_SPEC_PREP_CACHE only; 0 before one).
+        derived: Device tensors built from the last upload, by what they were built for
+            (VLLM_NEURON_SPEC_PREP_CACHE only). Dropped on each new upload.
     """
 
     stage: list[np.ndarray] = field(default_factory=list)
@@ -320,6 +329,8 @@ class _BlockTableGroupState:
     next_slot: int = 0
     uploaded_host: np.ndarray | None = None
     uploaded_device: torch.Tensor | None = None
+    version: int = 0
+    derived: dict = field(default_factory=dict)
 
     def fits(self, shape: tuple[int, ...], dtype: np.dtype) -> bool:
         """Report whether the ring fits a table of this shape and this dtype."""
@@ -341,6 +352,8 @@ class _BlockTableGroupState:
         self.next_slot = 0
         self.uploaded_host = None
         self.uploaded_device = None
+        self.version = 0
+        self.derived = {}
 
 
 @dataclass(slots=True)
@@ -357,6 +370,8 @@ class _SwaGroupState:
         rows: Copy of the block-table rows of the last result, or None.
         trimmed_table: Trimmed device block table of the last result, or None.
         position_offset: Device position offset of the last result, or None.
+        table_version: Stamp of the block-table upload the last result came from
+            (VLLM_NEURON_SPEC_PREP_CACHE only; 0 when the result came from a value compare).
     """
 
     stage: list[np.ndarray] = field(default_factory=list)
@@ -366,6 +381,7 @@ class _SwaGroupState:
     rows: np.ndarray | None = None
     trimmed_table: torch.Tensor | None = None
     position_offset: torch.Tensor | None = None
+    table_version: int = 0
 
     def fits(self, shape: tuple[int, ...], dtype: np.dtype) -> bool:
         """Report whether the ring fits a gather of this shape and this dtype."""
@@ -388,6 +404,21 @@ class _SwaGroupState:
         self.rows = None
         self.trimmed_table = None
         self.position_offset = None
+        self.table_version = 0
+
+    def hits_version(self, gather_index: np.ndarray, table_version: int) -> bool:
+        """Report whether the last result came from this gather index and this block-table upload.
+
+        The table version names one upload, and the upload is the table as the host held it, so the
+        same version means the same rows. A table that changed and changed back has a new version
+        and misses, which only costs a rebuild of the same bits.
+        """
+        return (
+            self.trimmed_table is not None
+            and table_version != 0
+            and self.table_version == table_version
+            and np.array_equal(self.gather_index, gather_index)
+        )
 
     def hits(self, gather_index: np.ndarray, rows: np.ndarray) -> bool:
         """Report whether the last result came from these exact inputs.
@@ -889,6 +920,12 @@ class NeuronModelRunner(
     _block_table_groups: "dict[int, _BlockTableGroupState] | None" = None
     _constant_tensors: "dict[tuple, torch.Tensor] | None" = None
     _swa_groups: "dict[int, _SwaGroupState] | None" = None
+    # True from a save of the block tables to the device until the attention metadata of that
+    # step is built. See _save_block_table_to_device.
+    _block_tables_fresh: bool = False
+    # Row-to-request device tensors of recent row layouts (VLLM_NEURON_SPEC_PREP_CACHE), by
+    # (group, graph rows, rows).
+    _row_req_cache: "dict[tuple, torch.Tensor] | None" = None
     # A proven result can be None, so a second flag records whether the proof ran.
     _dp_identity_resolved: bool = False
     _dp_identity_constant: int | None = None
@@ -3348,6 +3385,53 @@ class NeuronModelRunner(
             self._constant_tensors[key] = tensor
         return tensor
 
+    def _derived_tensors(self, group_id: int, blk_table: Any) -> dict | None:
+        """The store of device tensors built from the current upload of one group's block table, or None.
+
+        Valid only between a save of the block tables (``_save_block_table_to_device``) and the end
+        of the attention metadata of that step, and only while the buffer's device tensor is the
+        group's last upload: then the host table has not changed since, and a tensor derived from
+        that upload holds what a rebuild would. Each new upload empties the store.
+
+        Args:
+            group_id: Index of the KV-cache group.
+            blk_table: The group's ``BlockTable``.
+
+        Returns:
+            The store (a dict the caller fills), or None when nothing may be reused.
+        """
+        if not self._block_tables_fresh or not self._block_table_groups:
+            return None
+        state = self._block_table_groups.get(group_id)
+        if (
+            state is None
+            or state.version == 0
+            or state.uploaded_device is None
+            or blk_table.block_table.gpu is not state.uploaded_device
+        ):
+            return None
+        return state.derived
+
+    def _swa_table_on_demand(self) -> bool:
+        """Whether a sliding-window group uploads its whole block table only for a step that reads it.
+
+        A decode graph reads the window of the table. The whole table enters it as
+        ``full_block_table_tensor``, and the one reader of that key is the position correction of
+        async speculative decoding. So the switch holds only while that correction is off.
+        """
+        return (
+            bool(envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND)
+            and not self._model_is_async_spec_decoded()
+        )
+
+    @staticmethod
+    def _spec_prep_cache_on() -> bool:
+        """Whether VLLM_NEURON_SPEC_PREP_CACHE is on: reuse of the device tensors a step shares with the last one.
+
+        Read on each call, as the other switches of the runner are, so a test can set it per runner.
+        """
+        return bool(envs.VLLM_NEURON_SPEC_PREP_CACHE)
+
     @staticmethod
     def _raw_block_table(buffer: Any) -> np.ndarray:
         """Return a zero-copy host view of the raw block table of a buffer.
@@ -3395,10 +3479,18 @@ class NeuronModelRunner(
         slot = state.next_slot
         state.next_slot = (slot + 1) % _BLOCK_TABLE_STAGE_DEPTH
         stage, null_mask = state.stage[slot], state.null_mask[slot]
-        np.copyto(stage, raw)
-        # Reuse the mask and pass ``out`` to keep the hot path free of allocations.
-        np.equal(stage, NULL_BLOCK_ID, out=null_mask)
-        np.copyto(stage, PAD_SLOT_ID, where=null_mask)
+        spec_cache = self._spec_prep_cache_on()
+        if spec_cache:
+            # The null block is 0 and the sentinel is -1, so the remap is one subtraction of the
+            # mask (0 - 1 = -1, any other id unchanged): two passes where the copy, the compare
+            # and the masked copy are three. The values are the same for every int32.
+            np.equal(raw, NULL_BLOCK_ID, out=null_mask)
+            np.subtract(raw, null_mask, out=stage)
+        else:
+            np.copyto(stage, raw)
+            # Reuse the mask and pass ``out`` to keep the hot path free of allocations.
+            np.equal(stage, NULL_BLOCK_ID, out=null_mask)
+            np.copyto(stage, PAD_SLOT_ID, where=null_mask)
 
         # Build a new device tensor for each upload. An in-place copy is unsafe, because
         # the NEFF of the previous step can still reference the old device tensor.
@@ -3406,7 +3498,17 @@ class NeuronModelRunner(
         # Copy the raw table. The scheduler changes the host buffer in place between
         # steps, so a view would compare the next table against itself and report a
         # false cache hit.
-        state.uploaded_host = raw.copy()
+        if spec_cache:
+            held = state.uploaded_host
+            if held is not None and held.shape == raw.shape and held.dtype == raw.dtype:
+                np.copyto(held, raw)  # the same buffer again: no new allocation per upload
+            else:
+                state.uploaded_host = raw.copy()
+            # A new upload ends what was derived from the old one.
+            state.version = next(_UPLOAD_STAMPS)
+            state.derived = {}
+        else:
+            state.uploaded_host = raw.copy()
         state.uploaded_device = device_table
         return device_table
 
@@ -3415,11 +3517,24 @@ class NeuronModelRunner(
         To avoid data dependencies that block async execution, we should store the
         full block table tensor on device instead of updating it in place with commit_block_table
         """
+        on_demand = self._swa_table_on_demand()
         for group_id, block_table in enumerate(
             self.input_batch.block_table.block_tables
         ):
             buffer = block_table.block_table
+            if on_demand and isinstance(
+                self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec,
+                SlidingWindowSpec,
+            ):
+                # No device table yet. _build_attention_metadata uploads it if the step reads it.
+                buffer.gpu = None
+                continue
             buffer.gpu = self._block_table_device_tensor(group_id, buffer)
+        # The device tables now hold the host tables as they are. The attention metadata of this
+        # step may reuse what it derived from an upload (VLLM_NEURON_SPEC_PREP_CACHE), and
+        # clears the flag when it is done, so a caller that builds it without this save gets
+        # the old path.
+        self._block_tables_fresh = True
         # Snapshot block tables for KV cache analysis (survives request freeing).
         # Apply remap on CPU tensor directly to avoid device→CPU transfer.
         if self._kv_snapshot_enabled:
@@ -5663,16 +5778,36 @@ class NeuronModelRunner(
             num_swa_blocks, dtype=start_blocks.dtype
         )
 
+        if self._swa_groups is None:
+            self._swa_groups = {}
+        state = self._swa_groups.setdefault(kv_cache_group_id, _SwaGroupState())
+        # VLLM_NEURON_SPEC_PREP_CACHE: while the group's device table is the upload of this
+        # step, the upload's version stands for the whole table, so the check compares the
+        # gather index and one number, and a hit never reads the table (or pads it).
+        table_state = (
+            self._block_table_groups[kv_cache_group_id]
+            if envs.VLLM_NEURON_SPEC_PREP_CACHE
+            and self._derived_tensors(kv_cache_group_id, blk_table) is not None
+            else None
+        )
+        if table_state is not None and state.hits_version(
+            gather_index, table_state.version
+        ):
+            return state.trimmed_table, state.position_offset
+
         rows = self._raw_block_table(blk_table.block_table)[:padded_num_reqs]
         overflow = int(gather_index.max(initial=0)) + 1 - rows.shape[1]
         if overflow > 0:
             # Near the end of the table, the tail can go past it. Pad with the null block,
             # which the gather changes to the DMA-skip sentinel.
             rows = np.pad(rows, ((0, 0), (0, overflow)), constant_values=NULL_BLOCK_ID)
-        if self._swa_groups is None:
-            self._swa_groups = {}
-        state = self._swa_groups.setdefault(kv_cache_group_id, _SwaGroupState())
-        if state.hits(gather_index, rows):
+        if blk_table.block_table.gpu is None:
+            # VLLM_NEURON_SWA_TABLE_ON_DEMAND: there is no upload of the whole table to go by. The
+            # result depends on the window's values only, so compare and keep those.
+            rows_key = np.take_along_axis(rows, gather_index, axis=1)
+        else:
+            rows_key = rows
+        if table_state is None and state.hits(gather_index, rows_key):
             return state.trimmed_table, state.position_offset
 
         trimmed_bt = self._gather_swa_columns(state, rows, gather_index).to(self.device)
@@ -5682,7 +5817,13 @@ class NeuronModelRunner(
         # Copy both inputs. The scheduler changes the host block table in place, so a
         # view would compare the next step against itself and report a false cache hit.
         state.gather_index = gather_index.copy()
-        state.rows = rows.copy()
+        if table_state is None:
+            state.rows = rows_key.copy()
+            state.table_version = 0
+        else:
+            # The version names the table, so the rows need no copy.
+            state.rows = None
+            state.table_version = table_state.version
         state.trimmed_table = trimmed_bt
         state.position_offset = swa_kv_pos_offset
         return trimmed_bt, swa_kv_pos_offset
@@ -5842,14 +5983,63 @@ class NeuronModelRunner(
             spec = kv_cache_group_spec.kv_cache_spec
             block_size = spec.block_size
             blk_table = self.input_batch.block_table[kv_cache_group_id]
-            blk_table_tensor = blk_table.get_device_tensor(padded_num_reqs)
-            # Clone so ``full_blk_table_tensor`` is a distinct tensor object
-            # from ``blk_table_tensor``. Required because torch.compile's
-            # input guards reject duplicate tensor identities, and warmup
-            # always traces with two distinct tensors. For SWA models, the
-            # clone is also necessary because ``blk_table_tensor`` gets
-            # reassigned to a trimmed view below.
-            full_blk_table_tensor = blk_table_tensor.clone()
+            # VLLM_NEURON_SWA_TABLE_ON_DEMAND: a sliding-window group without a device table.
+            # A decode step that reads only the window goes on without one; any other step
+            # uploads it here.
+            window_only = False
+            if envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND and blk_table.block_table.gpu is None:
+                buffer = blk_table.block_table
+                table_width = self._raw_block_table(buffer).shape[1]
+                window_only = is_decode and (
+                    self._compute_swa_num_blocks(
+                        spec.sliding_window, block_size, padded_num_reqs
+                    )
+                    < table_width
+                )
+                if not window_only:
+                    buffer.gpu = self._block_table_device_tensor(
+                        kv_cache_group_id, buffer
+                    )
+            # VLLM_NEURON_SPEC_PREP_CACHE: what is built from the device table of this group
+            # lives as long as that upload (None: build it each step, as before).
+            derived = (
+                self._derived_tensors(kv_cache_group_id, blk_table)
+                if envs.VLLM_NEURON_SPEC_PREP_CACHE
+                else None
+            )
+            if window_only:
+                # The graph takes the whole table as an input that nothing reads: a constant of
+                # its shape, one object per group. The window replaces blk_table_tensor below.
+                full_blk_table_tensor = self._cached_constant_tensor(
+                    ("unread_full_table", kv_cache_group_id, padded_num_reqs, table_width),
+                    lambda: torch.full(
+                        (padded_num_reqs, table_width),
+                        PAD_SLOT_ID,
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                )
+                blk_table_tensor = full_blk_table_tensor
+            elif derived is None:
+                blk_table_tensor = blk_table.get_device_tensor(padded_num_reqs)
+                # Clone so ``full_blk_table_tensor`` is a distinct tensor object
+                # from ``blk_table_tensor``. Required because torch.compile's
+                # input guards reject duplicate tensor identities, and warmup
+                # always traces with two distinct tensors. For SWA models, the
+                # clone is also necessary because ``blk_table_tensor`` gets
+                # reassigned to a trimmed view below.
+                full_blk_table_tensor = blk_table_tensor.clone()
+            else:
+                # The same two tensors as above, one object each, for as long as the upload lives.
+                # The step before passed them to its graph as inputs and nothing writes into them.
+                blk_table_tensor = derived.get(("view", padded_num_reqs))
+                if blk_table_tensor is None:
+                    blk_table_tensor = blk_table.get_device_tensor(padded_num_reqs)
+                    derived[("view", padded_num_reqs)] = blk_table_tensor
+                full_blk_table_tensor = derived.get(("full", padded_num_reqs))
+                if full_blk_table_tensor is None:
+                    full_blk_table_tensor = blk_table_tensor.clone()
+                    derived[("full", padded_num_reqs)] = full_blk_table_tensor
             # for dcp, slot mapping would set the slot for non-owned tokens to NULL_BLOCK_ID
             # A prefix upload sizes the device tensor for the token count of its own call
             # site. Another caller can ask for more tokens, because the jump-forward branch
@@ -5996,9 +6186,16 @@ class NeuronModelRunner(
                         ("bucket_idx", bucket_blocks),
                         lambda: torch.arange(bucket_blocks, device=self.device),
                     )
-                    blk_table_tensor = torch.index_select(
-                        blk_table_tensor, 1, bucket_idx
+                    trimmed = (
+                        derived.get(("trim", padded_num_reqs, bucket_blocks))
+                        if derived is not None
+                        else None
                     )
+                    if trimmed is None:
+                        trimmed = torch.index_select(blk_table_tensor, 1, bucket_idx)
+                        if derived is not None:
+                            derived[("trim", padded_num_reqs, bucket_blocks)] = trimmed
+                    blk_table_tensor = trimmed
                 swa_kv_pos_offset = self._cached_constant_tensor(
                     ("swa_kv_pos_offset", kv_cache_group_id, padded_num_reqs),
                     lambda: torch.zeros(
@@ -6036,7 +6233,9 @@ class NeuronModelRunner(
                 )
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
-            row_req = self._rows_row_req_for(total_num_scheduled_tokens, self.device)
+            row_req = self._rows_row_req_for(
+                total_num_scheduled_tokens, self.device, group_id=kv_cache_group_id
+            )
             if row_req is not None:
                 # VLLM_NEURON_DSPARK_ROWS: the request slot of each row of the step
                 attn_metadata_i["verify_row_req"] = row_req
@@ -6044,6 +6243,9 @@ class NeuronModelRunner(
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
+        # The device tables may change before the next save, and nothing derived from them is
+        # valid until that save says so.
+        self._block_tables_fresh = False
         return attn_metadata
 
     def _build_warmup_attention_metadata(
