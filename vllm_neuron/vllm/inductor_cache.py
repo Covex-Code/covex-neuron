@@ -230,6 +230,39 @@ def _neff_cache_dir() -> str:
         return ""
 
 
+def _model_graph_switches() -> dict[str, str]:
+    """Return the model env switches that change the traced graph, when they are set.
+
+    A switch that changes traced ops, accumulation dtypes, or parameter dtypes
+    changes the compiled graph, but vLLM's config hash does not see environment
+    variables, so a restored precompile package would run the old graph. Only a
+    non-default value is listed, so a run that does not set a switch keeps the
+    fingerprint it had before the switch existed.
+
+    Examples:
+        >>> _model_graph_switches()  # doctest: +SKIP
+        {}
+        >>> # with VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1 in the environment:
+        >>> _model_graph_switches()  # doctest: +SKIP
+        {'VLLM_NEURON_ERGO_PREFILL_FP32_ACC': '1'}
+    """
+    switches: dict[str, str] = {}
+    for name in (
+        "VLLM_NEURON_ERGO_MOE_REFERENCE",
+        "VLLM_NEURON_ERGO_PREFILL_FP32_ACC",
+    ):
+        # Off by default and read as == "1" in contrib/models/ergo/src/moe.py.
+        if os.environ.get(name, "0") == "1":
+            switches[name] = "1"
+    if (
+        os.environ.get("VLLM_NEURON_ERGO_FP32_COLLECTIVES", "").strip().lower()
+        in ("1", "true", "on", "yes")
+    ):
+        # Off by default and read via optional_perf_bool in vllm_neuron/envs.py (#38).
+        switches["VLLM_NEURON_ERGO_FP32_COLLECTIVES"] = "1"
+    return switches
+
+
 def build_fingerprint_inputs(
     vllm_config: "VllmConfig",
     neuron_config: Any,
@@ -241,8 +274,9 @@ def build_fingerprint_inputs(
     sizing inputs, the prefix match unit, the platform target, the compiler
     options, the versions, and the NEFF cache directory. The bucket sets cover
     the Neuron config and the encoder config. The versions cover the framework,
-    the compiler, and the plugin. The result is rank-independent, so every rank
-    derives the same fingerprint.
+    the compiler, and the plugin. A model switch that changes the traced graph
+    adds a ``model_switches`` entry, only while it is set to a non-default value.
+    The result is rank-independent, so every rank derives the same fingerprint.
 
     Examples:
         >>> inputs = build_fingerprint_inputs(vllm_config, neuron_config)  # doctest: +SKIP
@@ -252,7 +286,7 @@ def build_fingerprint_inputs(
         ...                  "neff_cache_dir"}  # doctest: +SKIP
         True
     """
-    return {
+    inputs: dict[str, Any] = {
         "config_hash": vllm_config.compute_hash(),
         "buckets": _collect_buckets(neuron_config, encoder_neuron_config),
         "kv_cache_sizing": _kv_cache_sizing(vllm_config),
@@ -262,6 +296,10 @@ def build_fingerprint_inputs(
         "versions": _versions(),
         "neff_cache_dir": _neff_cache_dir(),
     }
+    switches = _model_graph_switches()
+    if switches:  # absent when unset, so the default fingerprint does not change
+        inputs["model_switches"] = switches
+    return inputs
 
 
 def compute_fingerprint(inputs: dict[str, Any]) -> str:
