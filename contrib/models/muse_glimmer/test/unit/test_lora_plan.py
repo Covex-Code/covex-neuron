@@ -248,14 +248,14 @@ def test_peft_adapter_loads_into_slot_and_matches_lora_contribution(tmp_path):
 
     torch.testing.assert_close(
         lora_contribution(
-            x, attn.lora_q_A, attn.lora_qkv_B[:, :, : attn.q_size], ids, is_prefill=True
+            x, attn.lora_q_A, attn.lora_qkv_B[:, :, :q_full], ids, is_prefill=True
         ),
         expected("self_attn", "q_proj"), rtol=3e-2, atol=3e-2,
     )
     torch.testing.assert_close(
         lora_contribution(
             x, attn.lora_k_A,
-            attn.lora_qkv_B[:, :, attn.q_size : attn.q_size + attn.kv_size],
+            attn.lora_qkv_B[:, :, q_full : q_full + kv_full],
             ids, is_prefill=True,
         ),
         expected("self_attn", "k_proj"), rtol=3e-2, atol=3e-2,
@@ -263,7 +263,7 @@ def test_peft_adapter_loads_into_slot_and_matches_lora_contribution(tmp_path):
     torch.testing.assert_close(
         lora_contribution(
             x, attn.lora_v_A,
-            attn.lora_qkv_B[:, :, attn.q_size + attn.kv_size :],
+            attn.lora_qkv_B[:, :, q_full + kv_full :],
             ids, is_prefill=True,
         ),
         expected("self_attn", "v_proj"), rtol=3e-2, atol=3e-2,
