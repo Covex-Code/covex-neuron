@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
+from torch.distributed import ProcessGroup
+from torch.distributed._functional_collectives import all_gather_tensor
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
+
+from vllm_neuron.functional.argmax import argmax as distributed_argmax
+from vllm_neuron.functional.cumsum import cumsum
 
 PLACEHOLDER_TOKEN_ID = -1
 # Maximum number of speculative draft tokens allowed per request in a single
 # step. This value is chosen to be large enough to handle typical use cases.
 MAX_SPEC_LEN = 128
+_SAMPLING_EPS = 1e-5
+_PROB_EPS = 1e-30
+_SUPPORTED_DRAFT_METHODS = ("greedy", "probabilistic")
+_SUPPORTED_REJECTION_METHODS = ("standard", "block", "synthetic")
 
 
 def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
@@ -239,3 +248,725 @@ def rejection_sampler(
     )
 
     return result
+
+
+def resolve_spec_sampling_mode() -> tuple[str, str, float | None]:
+    """Read ``(draft_sample_method, rejection_sample_method, draft_temperature_scale)``
+    from the ambient vLLM speculative config.
+
+    Defaults to ``("greedy", "standard", None)`` when no speculative config is active.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    if spec_config is None:
+        return "greedy", "standard", None
+    draft_method = getattr(spec_config, "draft_sample_method", None) or "greedy"
+    rejection_method = (
+        getattr(spec_config, "rejection_sample_method", None) or "standard"
+    )
+    draft_temp_scale = getattr(spec_config, "draft_temperature_scale", None)
+    if draft_method not in _SUPPORTED_DRAFT_METHODS:
+        raise ValueError(
+            f"Unsupported draft_sample_method={draft_method!r}; "
+            f"expected one of {_SUPPORTED_DRAFT_METHODS}."
+        )
+    if rejection_method not in _SUPPORTED_REJECTION_METHODS:
+        raise ValueError(
+            f"Unsupported rejection_sample_method={rejection_method!r}; "
+            f"expected one of {_SUPPORTED_REJECTION_METHODS}."
+        )
+    return draft_method, rejection_method, draft_temp_scale
+
+
+def _tp_degree(process_group: ProcessGroup | None) -> int:
+    if process_group is None:
+        return 1
+    return torch.distributed.get_world_size(group=process_group)
+
+
+def _rank_scalar(
+    tp_rank: torch.Tensor | int | None,
+    process_group: ProcessGroup | None,
+    ref: torch.Tensor,
+) -> torch.Tensor:
+    if isinstance(tp_rank, torch.Tensor):
+        return tp_rank.to(dtype=torch.int64).reshape(1)
+    if isinstance(tp_rank, int):
+        return ref.new_full((1,), tp_rank, dtype=torch.int64)
+    if process_group is not None:
+        return ref.new_full(
+            (1,), torch.distributed.get_rank(group=process_group), dtype=torch.int64
+        )
+    return ref.new_zeros((1,), dtype=torch.int64)
+
+
+def _to_1d(
+    val: int | float | torch.Tensor,
+    size: int,
+    ref: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if isinstance(val, torch.Tensor):
+        t = val.to(dtype=dtype)
+        if t.numel() == 1:
+            return t.reshape(1).expand(size).contiguous()
+        return t.reshape(size)
+    return ref.new_full((size,), val, dtype=dtype)
+
+
+def _apply_logit_mask(
+    logits: torch.Tensor,
+    logit_mask: torch.Tensor | None,
+    process_group: ProcessGroup | None,
+    tp_rank: torch.Tensor | int | None,
+) -> torch.Tensor:
+    if logit_mask is None:
+        return logits
+    if process_group is not None and logit_mask.shape[-1] != logits.shape[-1]:
+        shard_size = logits.shape[-1]
+        if logit_mask.shape[-1] % shard_size != 0:
+            raise ValueError(
+                f"Full logit_mask width {logit_mask.shape[-1]} must be divisible by "
+                f"local shard width {shard_size}."
+            )
+        rank_t = _rank_scalar(tp_rank, process_group, logit_mask)
+        shard_indices = (
+            torch.arange(shard_size, device=logit_mask.device, dtype=torch.int64)
+            + rank_t * shard_size
+        )
+        logit_mask = torch.index_select(logit_mask, dim=-1, index=shard_indices)
+    return logits.masked_fill(~logit_mask, float("-inf"))
+
+
+def _distributed_argmax_ids(
+    logits: torch.Tensor,
+    process_group: ProcessGroup | None = None,
+) -> torch.Tensor:
+    if process_group is not None and _tp_degree(process_group) > 1:
+        return distributed_argmax(
+            tensor=logits,
+            dim=-1,
+            gather_dim=-1,
+            keepdim=False,
+            process_group=process_group,
+        ).to(torch.int32)
+    return torch.argmax(logits, dim=-1).to(torch.int32)
+
+
+def vocab_sharded_softmax(
+    logits: torch.Tensor,
+    temperature: float | torch.Tensor = 1.0,
+    process_group: ProcessGroup | None = None,
+    top_k: int | torch.Tensor | None = None,
+    top_p: float | torch.Tensor | None = None,
+    tp_rank: torch.Tensor | int | None = None,
+    max_top_k: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact normalized ``(probs_local [N, V_local], shard_probs [N, TP])``
+    across vocab-sharded TP ranks without gathering full-vocab logits.
+    """
+    num_rows, local_vocab = logits.shape
+    tp_deg = _tp_degree(process_group)
+    temp = _to_1d(temperature, num_rows, logits, torch.float32)
+    is_greedy = temp < _SAMPLING_EPS
+    temp_safe = torch.where(is_greedy, torch.ones_like(temp), temp)
+    scaled = logits.to(torch.float32) / temp_safe.unsqueeze(-1)
+
+    local_max = torch.max(scaled, dim=-1, keepdim=True)[0]
+    safe_local_max = torch.where(
+        local_max > -1e30, local_max, torch.zeros_like(local_max)
+    )
+    exp_local = torch.exp(scaled - safe_local_max)
+    local_sumexp = exp_local.sum(dim=-1, keepdim=True)
+
+    if tp_deg == 1:
+        raw_probs = exp_local / local_sumexp.clamp_min(_PROB_EPS)
+        if top_k is None and top_p is None:
+            return raw_probs, raw_probs.sum(dim=-1, keepdim=True)
+        sorted_probs, sorted_idx = torch.sort(raw_probs, dim=-1, descending=True)
+        cdf = cumsum(sorted_probs, dim=-1)
+        prefix = cdf - sorted_probs
+        col_idx = torch.arange(
+            local_vocab, device=logits.device, dtype=torch.int32
+        ).unsqueeze(0)
+        keep = torch.ones_like(sorted_probs, dtype=torch.bool)
+        if top_k is not None:
+            tk = _to_1d(top_k, num_rows, raw_probs, torch.int32).unsqueeze(1)
+            keep = keep & ((tk <= 0) | (col_idx < tk))
+        if top_p is not None:
+            tp = _to_1d(top_p, num_rows, raw_probs, torch.float32).unsqueeze(1)
+            keep = keep & ((tp >= 1.0) | (prefix < tp))
+        keep[:, 0] = True
+        kept = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+        kept = kept / kept.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+        probs = torch.zeros_like(raw_probs).scatter(1, sorted_idx, kept)
+        return probs, probs.sum(dim=-1, keepdim=True)
+
+    # Single [N, 2] collective across TP ranks (gather_dim=1 is non-negative for torch 2.13 Dynamo).
+    local_stats = torch.cat([local_max, local_sumexp], dim=1)
+    gathered_stats = all_gather_tensor(local_stats, 1, group=process_group).view(
+        num_rows, tp_deg, 2
+    )
+    maxes = gathered_stats[:, :, 0]
+    sumexps = gathered_stats[:, :, 1]
+    global_max = torch.max(maxes, dim=1, keepdim=True)[0]
+    safe_global_max = torch.where(
+        global_max > -1e30, global_max, torch.zeros_like(global_max)
+    )
+    safe_maxes = torch.where(maxes > -1e30, maxes, torch.zeros_like(maxes))
+    shard_unnorm = sumexps * torch.exp(safe_maxes - safe_global_max)
+    global_z = shard_unnorm.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+    raw_probs_local = torch.exp(scaled - safe_global_max) / global_z
+    raw_shard_probs = shard_unnorm / global_z
+
+    if top_k is None and top_p is None:
+        return raw_probs_local, raw_shard_probs
+
+    from vllm_neuron.functional.topk import topk as neuron_topk
+
+    cand_k = min(max_top_k, local_vocab)
+    rank_t = _rank_scalar(tp_rank, process_group, logits)
+    sorted_probs, sorted_indices = neuron_topk(
+        raw_probs_local,
+        cand_k,
+        dim=-1,
+        gather_dim=-1,
+        process_group=process_group,
+        rank=rank_t.to(torch.int32),
+    )
+    sorted_indices = sorted_indices.to(torch.int64)
+    cdf_k = cumsum(sorted_probs, dim=-1)
+    prefix_k = cdf_k - sorted_probs
+    col_idx = torch.arange(cand_k, device=logits.device, dtype=torch.int32).unsqueeze(0)
+    keep = torch.ones_like(sorted_probs, dtype=torch.bool)
+    has_tk = torch.zeros((num_rows, 1), dtype=torch.bool, device=logits.device)
+    has_tp_cov = torch.zeros((num_rows, 1), dtype=torch.bool, device=logits.device)
+    if top_k is not None:
+        tk = _to_1d(top_k, num_rows, raw_probs_local, torch.int32).unsqueeze(1)
+        keep = keep & ((tk <= 0) | (col_idx < tk))
+        has_tk = (tk > 0) & (tk <= cand_k)
+    if top_p is not None:
+        tp = _to_1d(top_p, num_rows, raw_probs_local, torch.float32).unsqueeze(1)
+        keep = keep & ((tp >= 1.0) | (prefix_k < tp))
+        has_tp_cov = (tp < 1.0) & (cdf_k[:, -1:] >= tp)
+    keep[:, 0] = True
+    kept = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+    kept = kept / kept.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+
+    owner = sorted_indices // local_vocab
+    in_shard = (owner == rank_t) & keep
+    local_cols = (sorted_indices % local_vocab).clamp(min=0, max=local_vocab - 1)
+    sparse_local = torch.zeros_like(raw_probs_local).scatter_add(
+        1,
+        local_cols,
+        torch.where(in_shard, kept, torch.zeros_like(kept)),
+    )
+    sparse_shard_probs = torch.zeros(
+        (num_rows, tp_deg), dtype=torch.float32, device=logits.device
+    ).scatter_add(1, owner.clamp(min=0, max=tp_deg - 1), kept)
+    use_sparse = has_tk | has_tp_cov
+    probs_local = torch.where(use_sparse, sparse_local, raw_probs_local)
+    shard_probs = torch.where(use_sparse, sparse_shard_probs, raw_shard_probs)
+    return probs_local, shard_probs
+
+
+def sample_vocab_sharded_probs(
+    probs_local: torch.Tensor,
+    shard_probs: torch.Tensor | None = None,
+    process_group: ProcessGroup | None = None,
+    draw: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Two-level inverse-CDF multinomial sample from vocab-sharded probabilities.
+
+    Draws one synchronized scalar uniform ``u`` per row across TP ranks (avoiding
+    correlated per-shard Gumbel noise when all TP ranks share the vLLM RNG seed),
+    selects the winning shard from ``shard_probs``, and selects the local column
+    inside that shard using the rescaled residual ``(u - prev_mass) / win_mass``.
+    """
+    num_rows, local_vocab = probs_local.shape
+    tp_deg = _tp_degree(process_group)
+    if draw is None:
+        u = torch.rand(num_rows, dtype=torch.float32, device=probs_local.device)
+    else:
+        u = draw.to(dtype=torch.float32).reshape(num_rows)
+    u = u.clamp(min=0.0, max=1.0 - 1e-7)
+
+    if tp_deg == 1:
+        total = probs_local.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+        cdf = cumsum(probs_local / total, dim=-1)
+        cdf = cdf / cdf[:, -1:].clamp_min(_PROB_EPS)
+        cdf[:, -1:] = 1.0
+        return (
+            (u.unsqueeze(-1) >= cdf)
+            .sum(dim=-1)
+            .clamp(min=0, max=local_vocab - 1)
+            .to(torch.int32)
+        )
+
+    if shard_probs is None:
+        local_m = probs_local.sum(dim=-1, keepdim=True)
+        all_m = all_gather_tensor(local_m, 1, group=process_group)
+        shard_probs = all_m / all_m.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+
+    shard_cdf = cumsum(shard_probs, dim=-1)
+    shard_cdf = shard_cdf / shard_cdf[:, -1:].clamp_min(_PROB_EPS)
+    shard_cdf[:, -1:] = 1.0
+    win_rank = (
+        (u.unsqueeze(-1) >= shard_cdf)
+        .sum(dim=-1)
+        .clamp(min=0, max=tp_deg - 1)
+        .to(torch.int64)
+    )
+    prev_cdf = torch.cat([shard_cdf.new_zeros((num_rows, 1)), shard_cdf[:, :-1]], dim=1)
+    prev_mass = torch.gather(prev_cdf, 1, win_rank.unsqueeze(1)).squeeze(1)
+    win_mass = (
+        torch.gather(shard_probs, 1, win_rank.unsqueeze(1))
+        .squeeze(1)
+        .clamp_min(_PROB_EPS)
+    )
+    inner_u = ((u - prev_mass) / win_mass).clamp(min=0.0, max=1.0 - 1e-7)
+
+    local_total = probs_local.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+    local_cdf = cumsum(probs_local / local_total, dim=-1)
+    local_cdf = local_cdf / local_cdf[:, -1:].clamp_min(_PROB_EPS)
+    local_cdf[:, -1:] = 1.0
+    local_idx = (
+        (inner_u.unsqueeze(-1) >= local_cdf)
+        .sum(dim=-1)
+        .clamp(min=0, max=local_vocab - 1)
+        .to(torch.int32)
+    )
+    all_local_idx = all_gather_tensor(
+        local_idx.unsqueeze(1), 1, group=process_group
+    )
+    chosen_local = torch.gather(all_local_idx, 1, win_rank.unsqueeze(1)).squeeze(1)
+    return (win_rank.to(torch.int32) * local_vocab + chosen_local).to(torch.int32)
+
+
+def _one_hot_vocab_shard(
+    token_ids: torch.Tensor,
+    local_vocab: int,
+    process_group: ProcessGroup | None,
+    tp_rank: torch.Tensor | int | None,
+) -> torch.Tensor:
+    """Build ``[..., V_local]`` float32 one-hot vectors on the owning shard of ``token_ids``."""
+    orig_shape = token_ids.shape
+    flat_ids = token_ids.reshape(-1)
+    safe_ids = flat_ids.clamp(min=0).to(torch.int64)
+    rank_t = _rank_scalar(tp_rank, process_group, flat_ids)
+    in_shard = (flat_ids >= 0) & ((safe_ids // local_vocab) == rank_t)
+    local_col = (safe_ids % local_vocab).clamp(min=0, max=local_vocab - 1)
+    out = torch.zeros(
+        (flat_ids.shape[0], local_vocab), dtype=torch.float32, device=token_ids.device
+    )
+    src = torch.where(
+        in_shard,
+        torch.ones_like(flat_ids, dtype=torch.float32),
+        torch.zeros_like(flat_ids, dtype=torch.float32),
+    ).unsqueeze(1)
+    out.scatter_(1, local_col.unsqueeze(1), src)
+    return out.view(*orig_shape, local_vocab)
+
+
+def draft_sample_step(
+    logits: torch.Tensor,
+    temperature: float | torch.Tensor = 1.0,
+    process_group: ProcessGroup | None = None,
+    tp_rank: torch.Tensor | int | None = None,
+    draw: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample one draft step ``(sampled_ids [B], q_local [B, V_local])`` from vocab-sharded logits."""
+    num_rows, local_vocab = logits.shape
+    temp = _to_1d(temperature, num_rows, logits, torch.float32)
+    is_greedy = temp < _SAMPLING_EPS
+    q_soft, shard_probs = vocab_sharded_softmax(
+        logits, temperature=temp, process_group=process_group
+    )
+    random_tok = sample_vocab_sharded_probs(
+        q_soft, shard_probs=shard_probs, process_group=process_group, draw=draw
+    )
+    greedy_tok = _distributed_argmax_ids(logits, process_group=process_group)
+    sampled_tok = torch.where(is_greedy, greedy_tok, random_tok)
+    one_hot = _one_hot_vocab_shard(
+        greedy_tok, local_vocab, process_group=process_group, tp_rank=tp_rank
+    )
+    q_local = torch.where(is_greedy.unsqueeze(1), one_hot, q_soft)
+    return sampled_tok, q_local
+
+
+def _gather_token_probs(
+    p_local: torch.Tensor,
+    q_local: torch.Tensor,
+    token_ids: torch.Tensor,
+    process_group: ProcessGroup | None = None,
+    tp_rank: torch.Tensor | int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Look up ``(p(token_ids), q(token_ids))`` across vocab-sharded TP ranks."""
+    orig_shape = token_ids.shape
+    local_vocab = p_local.shape[-1]
+    flat_p = p_local.reshape(-1, local_vocab)
+    flat_q = q_local.reshape(-1, local_vocab)
+    flat_ids = token_ids.reshape(-1)
+    safe_ids = flat_ids.clamp(min=0).to(torch.int64)
+    rank_t = _rank_scalar(tp_rank, process_group, flat_ids)
+    in_shard = (flat_ids >= 0) & ((safe_ids // local_vocab) == rank_t)
+    local_col = (safe_ids % local_vocab).clamp(min=0, max=local_vocab - 1).unsqueeze(1)
+    zeros = torch.zeros_like(flat_ids, dtype=torch.float32)
+    my_p = torch.where(in_shard, flat_p.gather(1, local_col).squeeze(1), zeros)
+    my_q = torch.where(in_shard, flat_q.gather(1, local_col).squeeze(1), zeros)
+    tp_deg = _tp_degree(process_group)
+    if tp_deg == 1:
+        return my_p.view(orig_shape), my_q.view(orig_shape)
+    packed = torch.stack([my_p, my_q], dim=1)
+    gathered = all_gather_tensor(packed, 1, group=process_group).view(
+        flat_ids.shape[0], tp_deg, 2
+    )
+    summed = gathered.sum(dim=1)
+    return summed[:, 0].view(orig_shape), summed[:, 1].view(orig_shape)
+
+
+def _sample_residual_vocab_sharded(
+    unnorm_local: torch.Tensor,
+    fallback_probs_local: torch.Tensor,
+    process_group: ProcessGroup | None = None,
+    draw: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize residual ``unnorm_local [B, V_local]`` across TP ranks (falling back to
+    ``fallback_probs_local`` when residual mass is zero) and sample one token per row."""
+    num_rows = unnorm_local.shape[0]
+    tp_deg = _tp_degree(process_group)
+    local_mass = unnorm_local.sum(dim=-1, keepdim=True)
+    if tp_deg == 1:
+        has_mass = local_mass > _PROB_EPS
+        norm_local = torch.where(
+            has_mass,
+            unnorm_local / local_mass.clamp_min(_PROB_EPS),
+            fallback_probs_local,
+        )
+        return sample_vocab_sharded_probs(norm_local, draw=draw)
+
+    fb_mass = fallback_probs_local.sum(dim=-1, keepdim=True)
+    packed_m = torch.cat([local_mass, fb_mass], dim=1)
+    gathered_m = all_gather_tensor(packed_m, 1, group=process_group).view(
+        num_rows, tp_deg, 2
+    )
+    res_shards = gathered_m[:, :, 0]
+    fb_shards = gathered_m[:, :, 1]
+    res_total = res_shards.sum(dim=1, keepdim=True)
+    fb_total = fb_shards.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+    has_mass = res_total > _PROB_EPS
+    probs_local = torch.where(
+        has_mass,
+        unnorm_local / res_total.clamp_min(_PROB_EPS),
+        fallback_probs_local / fb_total,
+    )
+    shard_probs = torch.where(
+        has_mass,
+        res_shards / res_total.clamp_min(_PROB_EPS),
+        fb_shards / fb_total,
+    )
+    return sample_vocab_sharded_probs(
+        probs_local,
+        shard_probs=shard_probs,
+        process_group=process_group,
+        draw=draw,
+    )
+
+
+@torch.no_grad()
+def probabilistic_rejection_sampler(
+    spec_decode_metadata: SpecDecodeMetadata,
+    logits: torch.Tensor,
+    sampling_params: torch.Tensor | None = None,
+    draft_probs: torch.Tensor | None = None,
+    rejection_method: str = "standard",
+    process_group: ProcessGroup | None = None,
+    tp_rank: torch.Tensor | int | None = None,
+    logit_mask: torch.Tensor | None = None,
+    max_top_k: int = 256,
+    accept_coins: torch.Tensor | None = None,
+    resample_coins: torch.Tensor | None = None,
+    bonus_coins: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Lossless vocab-sharded speculative rejection sampler supporting both
+    ``"standard"`` (Leviathan et al., 2023) and ``"block"`` (Sun et al., 2024)
+    verification on ``[N_total, V_local]`` target logits.
+
+    Args:
+        spec_decode_metadata: SpecDecodeMetadata with ``draft_token_ids``,
+            ``cu_num_draft_tokens``, ``max_spec_len``, and optional
+            ``target_logits_indices`` / ``bonus_logits_indices``.
+        logits: ``[N_total, V_local]`` target model logits at ``sampling_positions``.
+        sampling_params: Optional ``[N_total, 3]`` tensor ``[top_k, top_p, temperature]``.
+            Defaults to ``[0, 1.0, 1.0]`` when ``None``.
+        draft_probs: Optional ``[batch_size, max_spec_len, V_local]`` draft probabilities
+            from probabilistic drafting. ``None`` treats drafts as one-hot (greedy drafts).
+        rejection_method: ``"standard"`` or ``"block"``.
+        process_group: Optional TP process group when ``logits`` and ``draft_probs`` are
+            sharded along ``dim=-1`` (vocabulary).
+        tp_rank: Optional scalar tensor or int rank in ``process_group``.
+        logit_mask: Optional structured-output boolean mask.
+        max_top_k: Candidate buffer width for distributed top-k/top-p filtering.
+
+    Returns:
+        ``[batch_size, max_spec_len + 1]`` int32 tensor with ``-1`` for rejected columns.
+    """
+    if rejection_method not in ("standard", "block"):
+        raise ValueError(
+            f"probabilistic_rejection_sampler expects rejection_method in "
+            f"('standard', 'block'), got {rejection_method!r}."
+        )
+    assert spec_decode_metadata.max_spec_len <= MAX_SPEC_LEN
+
+    device = logits.device
+    max_spec_len = spec_decode_metadata.max_spec_len
+    draft_ids = spec_decode_metadata.draft_token_ids
+    cu = spec_decode_metadata.cu_num_draft_tokens
+    batch_size = cu.shape[0]
+    local_vocab = logits.shape[-1]
+
+    logits = _apply_logit_mask(logits, logit_mask, process_group, tp_rank)
+
+    batch_idx = torch.arange(batch_size, device=device)
+    pos = torch.arange(max_spec_len, device=device).unsqueeze(0)
+    num_drafts = torch.diff(
+        cu, prepend=torch.zeros(1, device=device, dtype=cu.dtype)
+    )
+    valid = pos < num_drafts.unsqueeze(1)
+
+    cu_start = torch.cat(
+        [torch.zeros(1, device=device, dtype=cu.dtype), cu[:-1]]
+    )
+    max_draft_idx = max(draft_ids.shape[0] - 1, 0)
+    draft_flat_idx = (cu_start.unsqueeze(1) + pos).clamp(min=0, max=max_draft_idx)
+    if draft_ids.numel() > 0:
+        drafts_2d = torch.where(
+            valid,
+            draft_ids[draft_flat_idx].to(torch.int32),
+            torch.full_like(draft_flat_idx, PLACEHOLDER_TOKEN_ID, dtype=torch.int32),
+        )
+    else:
+        drafts_2d = torch.full(
+            (batch_size, max_spec_len),
+            PLACEHOLDER_TOKEN_ID,
+            dtype=torch.int32,
+            device=device,
+        )
+
+    bonus_indices = getattr(spec_decode_metadata, "bonus_logits_indices", None)
+    if bonus_indices is None:
+        bonus_indices = cu + batch_idx
+    bonus_indices = bonus_indices.to(device=device, dtype=torch.long).clamp(
+        min=0, max=logits.shape[0] - 1
+    )
+
+    target_indices_flat = getattr(spec_decode_metadata, "target_logits_indices", None)
+    if target_indices_flat is not None and target_indices_flat.numel() > 0:
+        t_flat = target_indices_flat.to(device=device, dtype=torch.long)
+        t_idx = draft_flat_idx.clamp(min=0, max=t_flat.shape[0] - 1)
+        target_pos_2d = t_flat[t_idx]
+    else:
+        target_pos_2d = cu_start.unsqueeze(1) + batch_idx.unsqueeze(1) + pos
+    target_pos_2d = target_pos_2d.to(dtype=torch.long).clamp(
+        min=0, max=logits.shape[0] - 1
+    )
+
+    all_pos = torch.cat([target_pos_2d.reshape(-1), bonus_indices], dim=0)
+    sel_logits = logits.index_select(0, all_pos)
+    num_verify = batch_size * max_spec_len
+
+    if sampling_params is None:
+        top_k_arg: torch.Tensor | None = None
+        top_p_arg: torch.Tensor | None = None
+        temp_arg: float | torch.Tensor = 1.0
+        is_greedy_req = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    else:
+        sel_params = sampling_params.index_select(0, all_pos)
+        top_k_arg = sel_params[:, 0].to(torch.int32)
+        top_p_arg = sel_params[:, 1]
+        temp_arg = sel_params[:, 2]
+        is_greedy_req = sel_params[num_verify:, 2] < _SAMPLING_EPS
+
+    sel_p_local, sel_shard_probs = vocab_sharded_softmax(
+        sel_logits,
+        temperature=temp_arg,
+        process_group=process_group,
+        top_k=top_k_arg,
+        top_p=top_p_arg,
+        tp_rank=tp_rank,
+        max_top_k=max_top_k,
+    )
+    p_target_local = sel_p_local[:num_verify].view(
+        batch_size, max_spec_len, local_vocab
+    )
+    p_bonus_local = sel_p_local[num_verify:]
+    bonus_shard_probs = sel_shard_probs[num_verify:]
+
+    sel_argmax = _distributed_argmax_ids(sel_logits, process_group=process_group)
+    target_argmax_2d = sel_argmax[:num_verify].view(batch_size, max_spec_len)
+    bonus_greedy = sel_argmax[num_verify:]
+    bonus_random = sample_vocab_sharded_probs(
+        p_bonus_local,
+        shard_probs=bonus_shard_probs,
+        process_group=process_group,
+        draw=bonus_coins,
+    )
+    bonus_tokens = torch.where(is_greedy_req, bonus_greedy, bonus_random)
+
+    if draft_probs is not None:
+        q_local_3d = draft_probs[:, :max_spec_len, :].to(torch.float32)
+    else:
+        q_local_3d = _one_hot_vocab_shard(
+            drafts_2d, local_vocab, process_group=process_group, tp_rank=tp_rank
+        )
+
+    p_draft, q_draft = _gather_token_probs(
+        p_target_local,
+        q_local_3d,
+        drafts_2d,
+        process_group=process_group,
+        tp_rank=tp_rank,
+    )
+
+    if accept_coins is None:
+        u = torch.rand(
+            (batch_size, max_spec_len), dtype=torch.float32, device=device
+        ).clamp_min(1e-12)
+    else:
+        u = accept_coins.to(dtype=torch.float32).view(batch_size, max_spec_len)
+
+    if rejection_method == "standard":
+        step_ok = (
+            valid
+            & (drafts_2d >= 0)
+            & (q_draft > 0.0)
+            & (p_draft > 0.0)
+            & ((p_draft / q_draft.clamp_min(_PROB_EPS)) >= u)
+        )
+        still = torch.ones(batch_size, dtype=torch.bool, device=device)
+        acc_len_prob = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        for i in range(max_spec_len):
+            still = still & step_ok[:, i]
+            acc_len_prob = acc_len_prob + still.to(torch.int32)
+
+        tau = acc_len_prob.clamp(min=0, max=max(max_spec_len - 1, 0)).long()
+        tau_idx = tau.view(batch_size, 1, 1).expand(batch_size, 1, local_vocab)
+        p_tau_local = p_target_local.gather(1, tau_idx).squeeze(1)
+        q_tau_local = q_local_3d.gather(1, tau_idx).squeeze(1)
+        res_unnorm = torch.clamp(p_tau_local - q_tau_local, min=0.0)
+    else:
+        # Block verification (Sun et al., 2024; matches vLLM 0.32 rejection_sampler_utils).
+        step_valid = valid & (drafts_2d >= 0)
+        pos_ratio = step_valid & (p_draft > 0.0) & (q_draft > 0.0)
+        log_ratio = torch.where(
+            pos_ratio,
+            torch.log(p_draft.clamp_min(_PROB_EPS))
+            - torch.log(q_draft.clamp_min(_PROB_EPS)),
+            torch.full_like(p_draft, -1e30),
+        )
+        running_log_p = torch.zeros(batch_size, dtype=torch.float32, device=device)
+        cum_p_cols = []
+        for i in range(max_spec_len):
+            running_log_p = torch.clamp(running_log_p + log_ratio[:, i], max=0.0)
+            cum_p_cols.append(torch.exp(running_log_p))
+        cum_p = torch.stack(cum_p_cols, dim=1)  # [batch_size, max_spec_len]
+
+        if max_spec_len > 1:
+            local_res_next = torch.clamp(
+                cum_p[:, :-1].unsqueeze(-1) * p_target_local[:, 1:, :]
+                - q_local_3d[:, 1:, :],
+                min=0.0,
+            ).sum(dim=-1)
+            tp_deg = _tp_degree(process_group)
+            if tp_deg > 1:
+                global_res_next = (
+                    all_gather_tensor(local_res_next, 1, group=process_group)
+                    .view(batch_size, tp_deg, max_spec_len - 1)
+                    .sum(dim=1)
+                )
+            else:
+                global_res_next = local_res_next
+        else:
+            global_res_next = cum_p.new_zeros((batch_size, 0))
+
+        still_valid = torch.ones(batch_size, dtype=torch.bool, device=device)
+        acc_len_prob = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        for i in range(max_spec_len):
+            still_valid = still_valid & step_valid[:, i]
+            if i + 1 < max_spec_len:
+                has_next = (i + 1 < num_drafts) & (drafts_2d[:, i + 1] >= 0)
+                res_m = global_res_next[:, i]
+                denom = res_m + 1.0 - cum_p[:, i]
+                h_next = torch.where(
+                    denom > 0.0,
+                    res_m / denom.clamp_min(_PROB_EPS),
+                    torch.ones_like(denom),
+                )
+                h_i = torch.where(has_next, h_next, cum_p[:, i])
+            else:
+                h_i = cum_p[:, i]
+            acc_len_prob = torch.where(
+                still_valid & (u[:, i] <= h_i),
+                torch.full_like(acc_len_prob, i + 1),
+                acc_len_prob,
+            )
+
+        tau = acc_len_prob.clamp(min=0, max=max(max_spec_len - 1, 0)).long()
+        tau_idx = tau.view(batch_size, 1, 1).expand(batch_size, 1, local_vocab)
+        p_tau_local = p_target_local.gather(1, tau_idx).squeeze(1)
+        q_tau_local = q_local_3d.gather(1, tau_idx).squeeze(1)
+        p_prev_table = torch.cat(
+            [
+                torch.ones((batch_size, 1), dtype=torch.float32, device=device),
+                cum_p[:, :-1],
+            ],
+            dim=1,
+        )
+        p_tau_prev = p_prev_table.gather(1, tau.unsqueeze(1))
+        res_unnorm = torch.clamp(p_tau_prev * p_tau_local - q_tau_local, min=0.0)
+
+    recovered_random = _sample_residual_vocab_sharded(
+        res_unnorm,
+        fallback_probs_local=p_tau_local,
+        process_group=process_group,
+        draw=resample_coins,
+    )
+
+    greedy_matches = (drafts_2d == target_argmax_2d) & valid
+    still_g = torch.ones(batch_size, dtype=torch.bool, device=device)
+    acc_len_greedy = torch.zeros(batch_size, dtype=torch.int32, device=device)
+    for i in range(max_spec_len):
+        still_g = still_g & greedy_matches[:, i]
+        acc_len_greedy = acc_len_greedy + still_g.to(torch.int32)
+    tau_g = acc_len_greedy.clamp(min=0, max=max(max_spec_len - 1, 0)).long()
+    recovered_greedy = target_argmax_2d.gather(1, tau_g.unsqueeze(1)).squeeze(1)
+
+    acc_len = torch.where(is_greedy_req, acc_len_greedy, acc_len_prob)
+    recovered_tok = torch.where(is_greedy_req, recovered_greedy, recovered_random)
+    boundary_tok = torch.where(
+        acc_len >= num_drafts.to(torch.int32), bonus_tokens, recovered_tok
+    )
+
+    cols = torch.arange(max_spec_len + 1, dtype=torch.int32, device=device).unsqueeze(0)
+    drafts_padded = torch.cat(
+        [
+            drafts_2d,
+            torch.full(
+                (batch_size, 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device
+            ),
+        ],
+        dim=1,
+    )
+    accepted_mask = cols < acc_len.unsqueeze(1)
+    boundary_mask = cols == acc_len.unsqueeze(1)
+    return torch.where(
+        accepted_mask,
+        drafts_padded,
+        torch.where(
+            boundary_mask,
+            boundary_tok.unsqueeze(1),
+            torch.full_like(drafts_padded, PLACEHOLDER_TOKEN_ID),
+        ),
+    )
