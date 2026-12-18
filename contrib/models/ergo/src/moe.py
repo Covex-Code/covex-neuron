@@ -38,8 +38,8 @@ from .config import ErgoConfig
 # VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
 # dense-masked torch path: every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
-# VLLM_NEURON_ERGO_PREFILL_FP32_ACC=0: the prefill kernel sums experts in bf16 (as before SA-3).
-_PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "1") == "1"
+# VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1: opt-in fp32 expert accumulation in the prefill kernel (SA-3).
+_PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "0") == "1"
 _TKG_MAX_T = 32
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256

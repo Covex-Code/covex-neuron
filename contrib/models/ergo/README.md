@@ -17,7 +17,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 | Part | On Trn2 |
 |---|---|
 | Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
-| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it, and a token's experts on the same core are summed in FP32; the per-core sums cross cores in BF16, as at decode ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
+| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it; sums a token's experts per core in BF16 by default, or in FP32 with `VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1` (SemiAnalysis SA-3); per-core sums cross cores in BF16, as at decode ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
@@ -94,7 +94,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
-| `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `1` | The prefill MoE kernel sums a token's experts on each core in an FP32 output; `0` sums them in BF16 as before, rounding at every add |
+| `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `0` | `1` sums a token's experts on each core in an FP32 output during prefill (SemiAnalysis SA-3; +5.6–6.0% prefill latency, GSM8K 93.93% → 94.24%). `0` sums in BF16 (bit-identical to stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
 
 ## Compatibility Matrix
 
