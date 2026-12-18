@@ -144,6 +144,10 @@ if TYPE_CHECKING:
     VLLM_NEURON_MEGA_SBUF_ALLOC: bool = True
     # "c512" or "c1024" on every process of a decode server with that GK variant, else unset.
     VLLM_NEURON_MEGA_GIGA: Optional[str] = None
+    # Accumulate Ergo TP/EP collectives (attention, dense layer-0 MLP, MoE routed+shared)
+    # in FP32 instead of BF16 so multi-hop ring reductions do not round at every hop.
+    # Off by default (set to 1 to opt in).
+    VLLM_NEURON_ERGO_FP32_COLLECTIVES: bool = False
 
 
 def maybe_convert_bool(value: str | None) -> bool | None:
@@ -627,6 +631,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # server, else unset. vllm_neuron/__init__.py reads it before the first kernel import, and
     # MegaDecodeRunner raises when it does not agree with neuron_config.gk_variant.
     "VLLM_NEURON_MEGA_GIGA": lambda: os.getenv("VLLM_NEURON_MEGA_GIGA"),
+    # Accumulate Amazon Ergo TP/EP collectives (attention reduce-scatter/all-reduce and
+    # dense/MoE FFN reduce-scatter/all-reduce) in FP32 so 64-rank ring reductions do not
+    # round partial sums to BF16 at each hop or downcast FP32 routed-expert partials before
+    # reducing. Off by default; set VLLM_NEURON_ERGO_FP32_COLLECTIVES=1 to enable.
+    "VLLM_NEURON_ERGO_FP32_COLLECTIVES": lambda: optional_perf_bool(
+        "VLLM_NEURON_ERGO_FP32_COLLECTIVES", False
+    ),
 }
 
 
