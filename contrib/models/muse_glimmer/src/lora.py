@@ -52,6 +52,15 @@ def lora_contribution(
             f"Muse-Glimmer decode LoRA adapter_ids has {ids.numel()} entries, "
             f"expected {x.shape[0]}"
         )
-    a = torch.index_select(lora_a, 0, ids)  # [T, in, rank]
-    b = torch.index_select(lora_b, 0, ids)  # [T, rank, out]
-    return torch.bmm(torch.bmm(x.unsqueeze(1), a), b).squeeze(1)
+    # A per-token bmm over gathered slot weights makes the Neuron compiler
+    # unroll the batch dimension and exceeds its decode graph instruction
+    # budget. Compute one dense A projection per slot instead, mask to the
+    # token's slot, and finish with one dense B projection over the stacked
+    # slot ranks.
+    num_slots, in_features, rank = lora_a.shape
+    u = torch.stack([x @ lora_a[s] for s in range(num_slots)], dim=1)  # [T,S,r]
+    slots = torch.arange(num_slots, device=x.device)
+    mask = (ids.unsqueeze(1) == slots.unsqueeze(0)).unsqueeze(-1).to(x.dtype)
+    u = (u * mask).reshape(x.shape[0], num_slots * rank)
+    b = lora_b.reshape(num_slots * rank, lora_b.shape[2])
+    return u @ b
