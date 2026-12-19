@@ -1,0 +1,7 @@
+[
+  "A telecom customer reports dropped calls whenever they enter their office building. Explain the likely causes and the first three checks a support agent should run.",
+  "Draft a concise customer-facing message explaining a planned 4-hour LTE maintenance window, including what users should do during the outage.",
+  "A business customer says their SIP trunk has one-way audio on outbound calls. Write a step-by-step troubleshooting plan for the NOC.",
+  "Explain the difference between a 5G non-standalone and standalone deployment to a regional carrier executive in under 200 words.",
+  "A customer on a metered satellite plan is hitting their data cap every month. Recommend three plan or configuration changes."
+]
