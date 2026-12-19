@@ -110,13 +110,13 @@ def test_platform_rejects_invalid_probabilistic_combinations(monkeypatch):
     import vllm_neuron.model.registry as registry
     from vllm_neuron.vllm.platform import NeuronPlatform
 
-    with pytest.raises(ValueError, match="cannot be combined"):
+    with pytest.raises(ValueError, match="draft_sample_method"):
         NeuronPlatform._validate_dspark_probabilistic_acceptance(
             types.SimpleNamespace(
                 speculative_config=types.SimpleNamespace(
                     method="dspark",
-                    draft_sample_method="probabilistic",
-                    rejection_sample_method="synthetic",
+                    draft_sample_method="invalid_mode",
+                    rejection_sample_method="standard",
                     enable_adaptive_verification=False,
                 ),
                 model_config=types.SimpleNamespace(architectures=["ErgoForCausalLM"]),
@@ -150,6 +150,73 @@ def test_platform_rejects_invalid_probabilistic_combinations(monkeypatch):
                 model_config=types.SimpleNamespace(architectures=["ToyForCausalLM"]),
             )
         )
+
+
+@pytest.mark.parametrize("golden_al", [3.01, 3.06])
+def test_inferencex_synthetic_throughput_override_with_probabilistic_drafting(
+    monkeypatch, golden_al
+):
+    """InferenceX throughput runs keep draft_sample_method='probabilistic' from the eval
+    recipe while injecting rejection_sample_method='synthetic' and synthetic_acceptance_length."""
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm_neuron.vllm.platform import NeuronPlatform
+
+    k = 3
+    rates = SpeculativeConfig._resolve_synthetic_acceptance_rates(8, None, golden_al)
+    spec = types.SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=k,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="synthetic",
+        synthetic_acceptance_rates=rates,
+        enable_adaptive_verification=False,
+    )
+    cfg = types.SimpleNamespace(
+        speculative_config=spec,
+        model_config=types.SimpleNamespace(architectures=["ErgoForCausalLM"]),
+    )
+    NeuronPlatform._fit_dspark_synthetic_acceptance(cfg)
+    NeuronPlatform._validate_dspark_probabilistic_acceptance(cfg)
+    assert len(spec.synthetic_acceptance_rates) == k
+
+    lm = _build(
+        monkeypatch,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="synthetic",
+        synthetic_acceptance_rates=spec.synthetic_acceptance_rates,
+    )
+    assert lm._use_probabilistic_rejection is False
+    assert lm._synthetic_conditional_rates is not None
+
+    g = torch.Generator().manual_seed(41)
+    torch.manual_seed(42)
+    steps, batch = 150, 256
+    total_tokens = batch * (k + 1)
+    md = {"layers.0.self_attn": {"max_query_len": k + 1, "decode_token_threshold": 16}}
+    emitted = 0
+    for _ in range(steps):
+        hidden = torch.randn(total_tokens, H, generator=g)
+        lm.model.forward = lambda *a, _h=hidden, **kw: (_h, None)
+        target = lm.lm_head(hidden).argmax(-1).view(batch, k + 1)
+        # Disjoint drafts so real acceptance would emit 1.0 token/row.
+        drafts = ((target[:, :k] + 1) % V).reshape(-1).to(torch.int32)
+        meta = types.SimpleNamespace(
+            draft_token_ids=drafts,
+            cu_num_draft_tokens=torch.arange(1, batch + 1) * k,
+            max_spec_len=k,
+        )
+        raw = lm(
+            torch.zeros(total_tokens, dtype=torch.int32),
+            positions=torch.arange(total_tokens),
+            attn_metadata=md,
+            sampling_positions=torch.arange(total_tokens),
+            spec_decode_metadata=meta,
+            rank=0,
+        )
+        out = raw[0] if isinstance(raw, tuple) else raw
+        emitted += (out != -1).sum().item()
+    mean_al = emitted / (steps * batch)
+    assert abs(mean_al - golden_al) < 0.02, (mean_al, golden_al)
 
 
 @pytest.mark.parametrize("rejection_method", ["standard", "block"])

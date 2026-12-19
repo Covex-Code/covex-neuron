@@ -2924,11 +2924,11 @@ class NeuronPlatform(Platform):
                 f"DSpark supports rejection_sample_method 'standard', 'block' or "
                 f"'synthetic'; got {rejection_method!r}."
             )
-        if draft_method == "probabilistic" and rejection_method == "synthetic":
-            raise ValueError(
-                "draft_sample_method='probabilistic' cannot be combined with "
-                "rejection_sample_method='synthetic'."
-            )
+        if rejection_method == "synthetic":
+            # InferenceX throughput runs set rejection_sample_method='synthetic' while
+            # keeping draft_sample_method='probabilistic' from the eval recipe.
+            # _fit_dspark_synthetic_acceptance already validated synthetic support.
+            return
         if draft_method != "probabilistic" and rejection_method != "block":
             return
         if getattr(spec, "enable_adaptive_verification", False):

@@ -365,8 +365,10 @@ def vocab_sharded_softmax(
     max_top_k: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact normalized ``(probs_local [N, V_local], shard_probs [N, TP])``
-    across vocab-sharded TP ranks without gathering full-vocab logits.
+    across vocab-sharded TP ranks without gathering full-vocab logits and without
+    truncating ``top_p`` or ``top_k`` to ``max_top_k``.
     """
+    del max_top_k
     num_rows, local_vocab = logits.shape
     tp_deg = _tp_degree(process_group)
     temp = _to_1d(temperature, num_rows, logits, torch.float32)
@@ -374,102 +376,240 @@ def vocab_sharded_softmax(
     temp_safe = torch.where(is_greedy, torch.ones_like(temp), temp)
     scaled = logits.to(torch.float32) / temp_safe.unsqueeze(-1)
 
-    local_max = torch.max(scaled, dim=-1, keepdim=True)[0]
-    safe_local_max = torch.where(
-        local_max > -1e30, local_max, torch.zeros_like(local_max)
-    )
-    exp_local = torch.exp(scaled - safe_local_max)
-    local_sumexp = exp_local.sum(dim=-1, keepdim=True)
-
     if tp_deg == 1:
-        raw_probs = exp_local / local_sumexp.clamp_min(_PROB_EPS)
-        if top_k is None and top_p is None:
+        if top_k is not None:
+            tk = _to_1d(top_k, num_rows, scaled, torch.int32).unsqueeze(1)
+            sorted_vals, sorted_idx = torch.sort(
+                scaled, dim=-1, descending=True, stable=True
+            )
+            col_idx = torch.arange(
+                local_vocab, device=logits.device, dtype=torch.int32
+            ).unsqueeze(0)
+            keep_k = (tk <= 0) | (col_idx < tk)
+            keep_k[:, 0] = True
+            masked_vals = torch.where(
+                keep_k, sorted_vals, torch.full_like(sorted_vals, float("-inf"))
+            )
+            scaled = torch.empty_like(scaled).scatter(1, sorted_idx, masked_vals)
+
+        local_max = torch.max(scaled, dim=-1, keepdim=True)[0]
+        safe_local_max = torch.where(
+            local_max > -1e30, local_max, torch.zeros_like(local_max)
+        )
+        exp_local = torch.where(
+            scaled > -1e30,
+            torch.exp(scaled - safe_local_max),
+            torch.zeros_like(scaled),
+        )
+        raw_probs = exp_local / exp_local.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+        if top_p is None:
             return raw_probs, raw_probs.sum(dim=-1, keepdim=True)
-        sorted_probs, sorted_idx = torch.sort(raw_probs, dim=-1, descending=True)
+        tp = _to_1d(top_p, num_rows, raw_probs, torch.float32).unsqueeze(1)
+        sorted_probs, sorted_idx = torch.sort(
+            raw_probs, dim=-1, descending=True, stable=True
+        )
         cdf = cumsum(sorted_probs, dim=-1)
         prefix = cdf - sorted_probs
-        col_idx = torch.arange(
-            local_vocab, device=logits.device, dtype=torch.int32
-        ).unsqueeze(0)
-        keep = torch.ones_like(sorted_probs, dtype=torch.bool)
-        if top_k is not None:
-            tk = _to_1d(top_k, num_rows, raw_probs, torch.int32).unsqueeze(1)
-            keep = keep & ((tk <= 0) | (col_idx < tk))
-        if top_p is not None:
-            tp = _to_1d(top_p, num_rows, raw_probs, torch.float32).unsqueeze(1)
-            keep = keep & ((tp >= 1.0) | (prefix < tp))
-        keep[:, 0] = True
-        kept = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+        keep_p = (tp >= 1.0) | (prefix < tp)
+        keep_p[:, 0] = True
+        kept = torch.where(keep_p, sorted_probs, torch.zeros_like(sorted_probs))
         kept = kept / kept.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
         probs = torch.zeros_like(raw_probs).scatter(1, sorted_idx, kept)
         return probs, probs.sum(dim=-1, keepdim=True)
 
-    # Single [N, 2] collective across TP ranks (gather_dim=1 is non-negative for torch 2.13 Dynamo).
-    local_stats = torch.cat([local_max, local_sumexp], dim=1)
-    gathered_stats = all_gather_tensor(local_stats, 1, group=process_group).view(
-        num_rows, tp_deg, 2
-    )
-    maxes = gathered_stats[:, :, 0]
-    sumexps = gathered_stats[:, :, 1]
-    global_max = torch.max(maxes, dim=1, keepdim=True)[0]
+    if top_k is None and top_p is None:
+        # Unconstrained fast path (e.g. probabilistic drafting): single [N, 2] collective.
+        local_max = torch.max(scaled, dim=-1, keepdim=True)[0]
+        safe_local_max = torch.where(
+            local_max > -1e30, local_max, torch.zeros_like(local_max)
+        )
+        exp_local = torch.where(
+            scaled > -1e30,
+            torch.exp(scaled - safe_local_max),
+            torch.zeros_like(scaled),
+        )
+        local_sumexp = exp_local.sum(dim=-1, keepdim=True)
+        local_stats = torch.cat([local_max, local_sumexp], dim=1)
+        gathered_stats = all_gather_tensor(local_stats, 1, group=process_group).view(
+            num_rows, tp_deg, 2
+        )
+        maxes = gathered_stats[:, :, 0]
+        sumexps = gathered_stats[:, :, 1]
+        global_max = torch.max(maxes, dim=1, keepdim=True)[0]
+        safe_global_max = torch.where(
+            global_max > -1e30, global_max, torch.zeros_like(global_max)
+        )
+        safe_maxes = torch.where(maxes > -1e30, maxes, torch.zeros_like(maxes))
+        shard_unnorm = sumexps * torch.exp(safe_maxes - safe_global_max)
+        global_z = shard_unnorm.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+        raw_probs_local = (
+            torch.where(
+                scaled > -1e30,
+                torch.exp(scaled - safe_global_max),
+                torch.zeros_like(scaled),
+            )
+            / global_z
+        )
+        return raw_probs_local, shard_unnorm / global_z
+
+    # Exact distributed top-k + top-p via 8-round 16-way bracket refinement + rank-prefix
+    # tie breaking across vocab shards (handles any nucleus size 1..V without gathering V).
+    rank_t = _rank_scalar(tp_rank, process_group, logits)
+    rank_ids = torch.arange(tp_deg, device=logits.device, dtype=torch.int64).unsqueeze(0)
+    before_my_rank = (rank_ids < rank_t).to(torch.float32)
+
+    valid_tok = scaled > -1e30
+    local_max = torch.max(scaled, dim=-1, keepdim=True)[0]
+    local_min_valid = torch.where(
+        valid_tok, scaled, torch.full_like(scaled, 1e30)
+    ).min(dim=-1, keepdim=True)[0]
+    local_valid_cnt = valid_tok.to(torch.float32).sum(dim=-1, keepdim=True)
+    init_g = all_gather_tensor(
+        torch.cat([local_max, local_min_valid, local_valid_cnt], dim=1),
+        1,
+        group=process_group,
+    ).view(num_rows, tp_deg, 3)
+    global_max = torch.max(init_g[:, :, 0], dim=1, keepdim=True)[0]
     safe_global_max = torch.where(
         global_max > -1e30, global_max, torch.zeros_like(global_max)
     )
-    safe_maxes = torch.where(maxes > -1e30, maxes, torch.zeros_like(maxes))
-    shard_unnorm = sumexps * torch.exp(safe_maxes - safe_global_max)
-    global_z = shard_unnorm.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
-    raw_probs_local = torch.exp(scaled - safe_global_max) / global_z
-    raw_shard_probs = shard_unnorm / global_z
+    global_min = torch.min(init_g[:, :, 1], dim=1, keepdim=True)[0]
+    total_valid = init_g[:, :, 2].sum(dim=1, keepdim=True)
+    shifted = torch.where(
+        valid_tok,
+        scaled - safe_global_max,
+        torch.full_like(scaled, float("-inf")),
+    )
+    min_shifted = torch.where(
+        global_min < 1e29,
+        global_min - safe_global_max,
+        torch.zeros_like(safe_global_max),
+    )
+    steps = (
+        torch.arange(1, 16, device=logits.device, dtype=torch.float32).unsqueeze(0)
+        / 16.0
+    )
 
-    if top_k is None and top_p is None:
+    if top_k is not None:
+        tk = _to_1d(top_k, num_rows, scaled, torch.int32).unsqueeze(1)
+        tk_f = tk.to(torch.float32)
+        active_k = (tk > 0) & (tk_f < total_valid)
+        eff_k = torch.where(active_k, tk_f, torch.ones_like(tk_f))
+        lo = min_shifted - 1e-4
+        hi = torch.full_like(min_shifted, 1e-4)
+        for _ in range(8):
+            grid = lo + (hi - lo) * steps
+            l_cnt = (
+                valid_tok.unsqueeze(-1) & (shifted.unsqueeze(-1) >= grid.unsqueeze(1))
+            ).to(torch.float32).sum(dim=1)
+            g_cnt = (
+                all_gather_tensor(l_cnt, 1, group=process_group)
+                .view(num_rows, tp_deg, 15)
+                .sum(dim=1)
+            )
+            n_true = (g_cnt >= eff_k).to(torch.int64).sum(dim=1, keepdim=True)
+            bounds = torch.cat([lo, grid, hi], dim=1)
+            lo = bounds.gather(1, n_true)
+            hi = bounds.gather(1, n_true + 1)
+        strict_k = valid_tok & (shifted >= hi)
+        tie_k = valid_tok & (shifted >= lo) & ~strict_k
+        kt_stats = torch.cat(
+            [
+                strict_k.to(torch.float32).sum(dim=1, keepdim=True),
+                tie_k.to(torch.float32).sum(dim=1, keepdim=True),
+            ],
+            dim=1,
+        )
+        kt_g = all_gather_tensor(kt_stats, 1, group=process_group).view(
+            num_rows, tp_deg, 2
+        )
+        g_strict_cnt = kt_g[:, :, 0].sum(dim=1, keepdim=True)
+        need_ties = (eff_k - g_strict_cnt).clamp_min(0.0)
+        rank_tie_off = (kt_g[:, :, 1] * before_my_rank).sum(dim=1, keepdim=True)
+        local_tie_ord = cumsum(tie_k.to(torch.float32), dim=-1) - 1.0
+        keep_tie_k = tie_k & ((rank_tie_off + local_tie_ord) < (need_ties - 0.5))
+        valid_tok = torch.where(active_k, strict_k | keep_tie_k, valid_tok)
+        shifted = torch.where(
+            valid_tok, shifted, torch.full_like(shifted, float("-inf"))
+        )
+
+    exp_local = torch.where(valid_tok, torch.exp(shifted), torch.zeros_like(shifted))
+    l_sum = exp_local.sum(dim=-1, keepdim=True)
+    g_sums = all_gather_tensor(l_sum, 1, group=process_group)
+    g_z = g_sums.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+    raw_probs_local = exp_local / g_z
+    raw_shard_probs = g_sums / g_z
+
+    if top_p is None:
         return raw_probs_local, raw_shard_probs
 
-    from vllm_neuron.functional.topk import topk as neuron_topk
-
-    cand_k = min(max_top_k, local_vocab)
-    rank_t = _rank_scalar(tp_rank, process_group, logits)
-    sorted_probs, sorted_indices = neuron_topk(
-        raw_probs_local,
-        cand_k,
-        dim=-1,
-        gather_dim=-1,
-        process_group=process_group,
-        rank=rank_t.to(torch.int32),
+    tp = _to_1d(top_p, num_rows, raw_probs_local, torch.float32).unsqueeze(1)
+    active_p = tp < 1.0
+    g_prob_sum = raw_shard_probs.sum(dim=1, keepdim=True)
+    eff_p = torch.where(
+        active_p,
+        torch.minimum(tp * g_prob_sum, (g_prob_sum - 1e-7).clamp_min(0.0)),
+        g_prob_sum,
     )
-    sorted_indices = sorted_indices.to(torch.int64)
-    cdf_k = cumsum(sorted_probs, dim=-1)
-    prefix_k = cdf_k - sorted_probs
-    col_idx = torch.arange(cand_k, device=logits.device, dtype=torch.int32).unsqueeze(0)
-    keep = torch.ones_like(sorted_probs, dtype=torch.bool)
-    has_tk = torch.zeros((num_rows, 1), dtype=torch.bool, device=logits.device)
-    has_tp_cov = torch.zeros((num_rows, 1), dtype=torch.bool, device=logits.device)
-    if top_k is not None:
-        tk = _to_1d(top_k, num_rows, raw_probs_local, torch.int32).unsqueeze(1)
-        keep = keep & ((tk <= 0) | (col_idx < tk))
-        has_tk = (tk > 0) & (tk <= cand_k)
-    if top_p is not None:
-        tp = _to_1d(top_p, num_rows, raw_probs_local, torch.float32).unsqueeze(1)
-        keep = keep & ((tp >= 1.0) | (prefix_k < tp))
-        has_tp_cov = (tp < 1.0) & (cdf_k[:, -1:] >= tp)
-    keep[:, 0] = True
-    kept = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
-    kept = kept / kept.sum(dim=-1, keepdim=True).clamp_min(_PROB_EPS)
+    lo = torch.full((num_rows, 1), -88.0, dtype=torch.float32, device=logits.device)
+    hi = torch.full((num_rows, 1), 1e-4, dtype=torch.float32, device=logits.device)
+    for _ in range(8):
+        grid = lo + (hi - lo) * steps
+        l_mass = (
+            raw_probs_local.unsqueeze(-1)
+            * (
+                valid_tok.unsqueeze(-1) & (shifted.unsqueeze(-1) >= grid.unsqueeze(1))
+            ).to(torch.float32)
+        ).sum(dim=1)
+        g_mass = (
+            all_gather_tensor(l_mass, 1, group=process_group)
+            .view(num_rows, tp_deg, 15)
+            .sum(dim=1)
+        )
+        n_true = (g_mass >= eff_p).to(torch.int64).sum(dim=1, keepdim=True)
+        bounds = torch.cat([lo, grid, hi], dim=1)
+        lo = bounds.gather(1, n_true)
+        hi = bounds.gather(1, n_true + 1)
 
-    owner = sorted_indices // local_vocab
-    in_shard = (owner == rank_t) & keep
-    local_cols = (sorted_indices % local_vocab).clamp(min=0, max=local_vocab - 1)
-    sparse_local = torch.zeros_like(raw_probs_local).scatter_add(
-        1,
-        local_cols,
-        torch.where(in_shard, kept, torch.zeros_like(kept)),
+    strict_p = valid_tok & (shifted >= hi)
+    tie_p = valid_tok & (shifted >= lo) & ~strict_p
+    strict_probs = torch.where(
+        strict_p, raw_probs_local, torch.zeros_like(raw_probs_local)
     )
-    sparse_shard_probs = torch.zeros(
-        (num_rows, tp_deg), dtype=torch.float32, device=logits.device
-    ).scatter_add(1, owner.clamp(min=0, max=tp_deg - 1), kept)
-    use_sparse = has_tk | has_tp_cov
-    probs_local = torch.where(use_sparse, sparse_local, raw_probs_local)
-    shard_probs = torch.where(use_sparse, sparse_shard_probs, raw_shard_probs)
-    return probs_local, shard_probs
+    tie_probs = torch.where(tie_p, raw_probs_local, torch.zeros_like(raw_probs_local))
+    pt_stats = torch.cat(
+        [
+            strict_probs.sum(dim=1, keepdim=True),
+            strict_p.to(torch.float32).sum(dim=1, keepdim=True),
+            tie_probs.sum(dim=1, keepdim=True),
+            tie_p.to(torch.float32).sum(dim=1, keepdim=True),
+        ],
+        dim=1,
+    )
+    pt_g = all_gather_tensor(pt_stats, 1, group=process_group).view(
+        num_rows, tp_deg, 4
+    )
+    g_strict_mass = pt_g[:, :, 0].sum(dim=1, keepdim=True)
+    g_strict_cnt = pt_g[:, :, 1].sum(dim=1, keepdim=True)
+    rank_tie_mass_off = (pt_g[:, :, 2] * before_my_rank).sum(dim=1, keepdim=True)
+    rank_tie_cnt_off = (pt_g[:, :, 3] * before_my_rank).sum(dim=1, keepdim=True)
+    local_tie_cdf = cumsum(tie_probs, dim=-1)
+    local_tie_prefix = local_tie_cdf - tie_probs
+    local_tie_ord = cumsum(tie_p.to(torch.float32), dim=-1) - 1.0
+    is_first_tok = (g_strict_cnt < 0.5) & ((rank_tie_cnt_off + local_tie_ord) < 0.5)
+    keep_tie_p = tie_p & (
+        ((g_strict_mass + rank_tie_mass_off + local_tie_prefix) < eff_p)
+        | is_first_tok
+    )
+    keep_p = torch.where(active_p, strict_p | keep_tie_p, valid_tok)
+    filtered_local = torch.where(
+        keep_p, raw_probs_local, torch.zeros_like(raw_probs_local)
+    )
+    f_sums = all_gather_tensor(
+        filtered_local.sum(dim=-1, keepdim=True), 1, group=process_group
+    )
+    f_total = f_sums.sum(dim=1, keepdim=True).clamp_min(_PROB_EPS)
+    return filtered_local / f_total, f_sums / f_total
 
 
 def sample_vocab_sharded_probs(

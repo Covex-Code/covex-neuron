@@ -186,6 +186,72 @@ def test_multiprocess_tp4_ranks_emit_identical_accepted_tokens(rejection_method)
         assert by_rank[r][1] == by_rank[0][1], f"rank {r} accepted tokens diverged"
 
 
+def _tp_topp_1024_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    full_logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    out_q,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        v_local = full_logits.shape[-1] // world_size
+        lo, hi = rank * v_local, (rank + 1) * v_local
+        probs_local, shard_probs = vocab_sharded_softmax(
+            full_logits[:, lo:hi].contiguous(),
+            temperature=1.0,
+            process_group=dist.group.WORLD,
+            top_k=top_k,
+            top_p=top_p,
+            tp_rank=torch.tensor([rank], dtype=torch.int32),
+            max_top_k=256,
+        )
+        out_q.put((rank, probs_local, shard_probs))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multiprocess_distributed_top_p_matches_full_vocab_above_256_tokens():
+    """Regression test: distributed top_p=0.99 over V=1024 near-flat logits (where ~1012
+    tokens exceed the old max_top_k=256 cap) retains the exact same nucleus count and
+    probabilities as single-rank full-vocab top_p."""
+    g = torch.Generator().manual_seed(123)
+    near_flat = torch.randn(1, 1024, generator=g, dtype=torch.float32) * 0.25
+    all_tied = torch.full((1, 1024), 1.5, dtype=torch.float32)
+    topk_and_topp = torch.randn(1, 1024, generator=g, dtype=torch.float32) * 0.4
+    full_logits = torch.cat([near_flat, all_tied, topk_and_topp], dim=0)
+    top_k = torch.tensor([-1, -1, 600], dtype=torch.int32)
+    top_p = torch.tensor([0.99, 0.99, 0.99], dtype=torch.float32)
+
+    ref_probs, _ = vocab_sharded_softmax(
+        full_logits, temperature=1.0, process_group=None, top_k=top_k, top_p=top_p
+    )
+    ref_counts = (ref_probs > 0.0).sum(dim=-1).tolist()
+    assert 256 < ref_counts[0] < 1024, ref_counts
+
+    port = _free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.SimpleQueue()
+    mp.spawn(
+        _tp_topp_1024_worker,
+        args=(4, port, full_logits, top_k, top_p, q),
+        nprocs=4,
+        join=True,
+    )
+    pieces = dict(q.get() for _ in range(4))
+    got_probs = torch.cat([pieces[r][0] for r in range(4)], dim=1)
+    got_counts = (got_probs > 0.0).sum(dim=-1).tolist()
+    assert got_counts == ref_counts, (got_counts, ref_counts)
+    assert torch.allclose(got_probs, ref_probs, atol=1e-6)
+
+
 # -- 2. Joint 3-token trajectory unbiasedness for standard and block -----------
 
 

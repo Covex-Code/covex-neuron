@@ -11137,13 +11137,17 @@ class NeuronModelRunner(
                 return sampler_output
 
             # CPU rejection sampling
-            if self.speculative_config is not None and (
-                getattr(self.speculative_config, "draft_sample_method", "greedy")
-                == "probabilistic"
-                or getattr(
-                    self.speculative_config, "rejection_sample_method", "standard"
+            rej_method_cfg = getattr(
+                self.speculative_config, "rejection_sample_method", "standard"
+            )
+            if (
+                self.speculative_config is not None
+                and rej_method_cfg != "synthetic"
+                and (
+                    getattr(self.speculative_config, "draft_sample_method", "greedy")
+                    == "probabilistic"
+                    or rej_method_cfg == "block"
                 )
-                == "block"
             ):
                 from vllm_neuron.nn.rejection_sampler import (
                     probabilistic_rejection_sampler,

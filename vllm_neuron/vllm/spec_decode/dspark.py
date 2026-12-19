@@ -204,6 +204,10 @@ class DSparkProposer(DFlashProposer):
         self.draft_sample_method = (
             getattr(self.speculative_config, "draft_sample_method", None) or "greedy"
         )
+        self.rejection_sample_method = (
+            getattr(self.speculative_config, "rejection_sample_method", None)
+            or "standard"
+        )
         self.draft_temperature_scale = getattr(
             self.speculative_config, "draft_temperature_scale", None
         )
@@ -250,7 +254,8 @@ class DSparkProposer(DFlashProposer):
         )
         backbone = self.model.model
         backbone.allocate_ring(ring_device)
-        self.model.allocate_draft_probs_ring(ring_device)
+        if self.rejection_sample_method != "synthetic":
+            self.model.allocate_draft_probs_ring(ring_device)
         fused = backbone._fused_kv_weight
         logger.info(
             "DSpark: ring %d bytes per core (%.1f MiB: %d layers x %d slots + scratch x %d rows, window %d), "
@@ -365,7 +370,10 @@ class DSparkProposer(DFlashProposer):
     ) -> torch.Tensor | None:
         """Gather ``[batch_size, max_spec_len, V_local]`` cached draft probabilities
         for the current verify batch (without allocating ring slots for new requests)."""
-        if self.draft_sample_method != "probabilistic":
+        if (
+            self.draft_sample_method != "probabilistic"
+            or self.rejection_sample_method == "synthetic"
+        ):
             return None
         base = getattr(self.model, "_orig_mod", self.model)
         ring = getattr(base, "draft_probs_ring", None)

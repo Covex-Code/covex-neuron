@@ -506,8 +506,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             _,
         ) = resolve_spec_sampling_mode()
         self._use_probabilistic_rejection = (
-            self._draft_sample_method == "probabilistic"
-            or self._rejection_sample_method == "block"
+            self._rejection_sample_method != "synthetic"
+            and (
+                self._draft_sample_method == "probabilistic"
+                or self._rejection_sample_method == "block"
+            )
         )
         self._log_decode_opt_level()
 
