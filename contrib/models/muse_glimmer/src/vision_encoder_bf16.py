@@ -26,6 +26,7 @@ from transformers.vision_utils import (
     get_vision_position_ids,
     get_vision_window_index,
 )
+from vllm_neuron.utils.dynamo_graph import allow_in_graph_cacheable
 
 from .shapes import GRIDS
 
@@ -94,6 +95,26 @@ def _vision_attention_forward(
     return self.proj(out)
 
 
+@allow_in_graph_cacheable
+def _gelu_erf(x: torch.Tensor) -> torch.Tensor:
+    """Exact (erf) GELU, traceable by torch.compile/Dynamo.
+
+    libtorch_neuronx_lite replaces F.gelu with a Python wrapper around a builtin
+    that Dynamo cannot trace. The HF vision MLP and adapter call ACT2FN["gelu"],
+    i.e. that wrapper; the vision graph compiles fullgraph, so replace those two
+    forwards with the same erf math as F.gelu(approximate="none").
+    """
+    return 0.5 * x * (1.0 + torch.erf(x * 0.7071067811865476))
+
+
+def _vision_mlp_forward(self, x):
+    return self.fc2(_gelu_erf(self.fc1(x)))
+
+
+def _vision_adapter_forward(self, x):
+    return _gelu_erf(self.fc2(_gelu_erf(self.fc1(x))))
+
+
 class MuseGlimmerVisionEncoder(nn.Module):
     """HF vision tower + adapter + projection + perception norm; writes into the encoder cache."""
 
@@ -112,6 +133,8 @@ class MuseGlimmerVisionEncoder(nn.Module):
         # class (a per-instance method is not saved by the torch.compile cache), here so
         # that only the process that builds the vision encoder (a worker) changes it.
         mg.MuseGlimmerVisionAttention.forward = _vision_attention_forward
+        mg.MuseGlimmerVisionMLP.forward = _vision_mlp_forward
+        mg.MuseGlimmerVisionAdapter.forward = _vision_adapter_forward
         self.tower = mg.MuseGlimmerVisionModel(vcfg)
         self.adapter = mg.MuseGlimmerVisionAdapter(hf_config)
         self.projection = nn.Linear(
