@@ -71,6 +71,7 @@ def _ensure_ergo_import_stubs():
         nps = _pkg("vllm_neuron.parallel.neuron_parallel_state")
         nps.shard_select = lambda t, dim, group: t.chunk(group.world_size, dim=dim)[group.rank_in_group]
 
+        _pkg("vllm_neuron.envs").VLLM_NEURON_ERGO_FP32_COLLECTIVES = False
         _pkg("vllm_neuron.functional")
         nnn = _pkg("vllm_neuron.nn")
         nnn.ColumnParallelLinear = object
@@ -309,9 +310,11 @@ def test_env_flag_defaults_and_enables():
                 with open(p, "w") as f:
                     f.write(body)
         env.pop("VLLM_NEURON_ERGO_EXPERTS_MXFP4", None)
-        assert subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip() == "0"
+        out0 = subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
+        assert out0.strip().splitlines()[-1] == "0"
         env["VLLM_NEURON_ERGO_EXPERTS_MXFP4"] = "1"
-        assert subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip() == "1"
+        out1 = subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
+        assert out1.strip().splitlines()[-1] == "1"
     finally:
         import shutil
 

@@ -16,9 +16,9 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 
 | Part | On Trn2 |
 |---|---|
-| Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
-| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it; sums a token's experts per core in BF16 by default, or in FP32 with `VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1` (SemiAnalysis SA-3); per-core sums cross cores in BF16, as at decode ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
-| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
+| Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). With `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1` (SemiAnalysis SA-2), kept in native 4-bit MXFP4 + per-32-block E8M0 scales in HBM with 0 zeroed blocks ([src/mx4.py](src/mx4.py)). Expert parallel: 4 experts per core. |
+| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it; sums a token's experts per core in BF16 by default, or in FP32 with `VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1` (SemiAnalysis SA-3, [src/kernels/moe_cte.py](src/kernels/moe_cte.py)), or unpacks native MXFP4 on-chip with FP32 sum via `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1` ([src/kernels/moe_cte_mx.py](src/kernels/moe_cte_mx.py)) |
+| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py), or [src/kernels/moe_tkg_mx.py](src/kernels/moe_tkg_mx.py) with `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1`) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
 
