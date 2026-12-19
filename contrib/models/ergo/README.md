@@ -17,7 +17,7 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 | Part | On Trn2 |
 |---|---|
 | Routed experts | MXFP4 converted at load to FP8 (e4m3) with one power-of-two scale per output row: exact except 13,571 of 33.8 billion blocks in three experts, whose tiny values are set to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
-| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
+| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it; sums a token's experts per core in BF16 by default, or in FP32 with `VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1` (SemiAnalysis SA-3); per-core sums cross cores in BF16, as at decode ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
 | Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)) |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
@@ -94,7 +94,9 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
-| `VLLM_NEURON_ERGO_EXPERTS_MXFP4` | `0` | `1` keeps routed experts in native 4-bit MXFP4 + E8M0 scales in HBM (0 zeroed blocks, ~7.4 GiB/core saved, separate `_mx4` shard cache, FP32 prefill accumulation via `moe_cte_mx.py`); per-expert decode is slower on Trn2 than FP8. On `vllm-neuron` 0.32, default KV sizing caps the KV budget at `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.30` of `HBM * gpu_memory_utilization` (~6.2 GiB/core at 0.86); raise it or set `VLLM_NEURON_RESERVED_HEADROOM_GIB` to use the freed HBM for KV cache |
+| `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `0` | `1` sums a token's experts on each core in an FP32 output during prefill (SemiAnalysis SA-3; +5.6–6.0% prefill latency, GSM8K 93.93% → 94.24%). `0` sums in BF16 (bit-identical to stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
+| `VLLM_NEURON_ERGO_FP32_COLLECTIVES` | `0` | `1` keeps cross-chip TP/EP collectives (attention, layer-0 dense MLP, MoE `routed`+`shared`) in FP32 across 64 ranks (SemiAnalysis SA-4; batch-1 decode +0.87%, batch-24 decode +2.36%, prefill +6.4–8.0%, GSM8K 94.31% → 93.86%). `0` reduces in BF16 (stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
+| `VLLM_NEURON_ERGO_EXPERTS_MXFP4` | `0` | `1` keeps routed experts in native 4-bit MXFP4 + per-32-block E8M0 scales in HBM (SemiAnalysis SA-2: 0 zeroed blocks, separate `_mx4` shard cache, FP32 prefill sum via `moe_cte_mx.py`, weights drop to 9.59 GiB/core; GSM8K 94.09%, AgentX `c24` 8.73M KV / P90 ITL 3.033 / E2E-norm 2.556 / TTFT p90 9.89 s, batch-1 decode +21.6 ms / +70%). On `vllm-neuron` 0.32, raise `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (e.g. `0.60`, default `0.30`) to unlock the freed ~7.4 GiB/core for KV cache, and use a separate `VLLM_CACHE_ROOT` when toggling this flag |
 
 ## Compatibility Matrix
 

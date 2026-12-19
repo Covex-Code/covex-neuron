@@ -42,6 +42,8 @@ from .config import ErgoConfig
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
+# VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1: opt-in fp32 expert accumulation in the prefill kernel (SA-3).
+_PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "0") == "1"
 _TKG_MAX_T = 32
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
@@ -400,6 +402,7 @@ class ErgoMoE(nn.Module):
             block_size=_PREFILL_BLOCK,
             num_static_block=0,
             eps=self.eps,
+            fp32_acc=_PREFILL_FP32_ACC,
         )
         out = out[0] if isinstance(out, (tuple, list)) else out
         return out.float()

@@ -13,11 +13,14 @@ Ergo's experts:
 A block holds up to ``block_size`` tokens routed to one local expert. Its
 tokens are gathered, run through up -> ReLU^2 -> down with the FP8 weights
 upcast in SBUF (bf16 matmuls, activations stay bf16), normalized, scaled by
-their routing weight and added into their output rows. Only real blocks run:
+their routing weight and added into their output rows. With ``fp32_acc`` (the
+default) the output rows are float32, so the sum over a token's local experts
+is not rounded to bf16 at every add (SemiAnalysis SA-3); the caller wants
+float32 anyway. Only real blocks run:
 the loop count is read on device, so the work follows the routing instead of
 ``T x E_local`` as a dense masked MoE does.
 
-The two Ergo changes are hooks around two library functions. They act only
+The Ergo changes are hooks around three library functions. They act only
 while an Ergo kernel is being traced; otherwise they call the originals.
 """
 
@@ -39,10 +42,13 @@ from nkilib.core.moe.moe_cte.moe_cte_utils import (
 )
 from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
-# Set while an Ergo kernel is traced: {"norm": HBM [E, H] fp32, "eps": float}.
+# Set while an Ergo kernel is traced: {"norm": HBM [E, H] fp32, "eps": float,
+# "own_tiles": row tiles per core in a block, or None}. Shared by both cores'
+# programs (the simulator runs them together), so nothing per core goes here.
 _ctx: dict = {}
 _orig_load_up = _K.load_gate_up_proj_weights_shard_intermediate
 _orig_down = _K.compute_down_proj_shard_on_intermediate
+_orig_load_old = _K.load_old_block
 
 
 def _load_up(gate_or_up, w, block_expert, cfg, num_shards, shard_id, load_dst=None):
@@ -98,7 +104,7 @@ def _down(intermediate_states, inps, dims, cfg, block_expert, expert_affinity, b
     first = dims.NUM_B_TILES_SHARDED * shard_id
     for b in range(dims.NUM_B_TILES_SHARDED):
         y = rows[b]
-        sq = nl.ndarray((TILE_SIZE, H), dtype=y.dtype, buffer=nl.sbuf)
+        sq = nl.ndarray((TILE_SIZE, H), dtype=nl.bfloat16, buffer=nl.sbuf)  # unused squares; the sum is fp32
         ss = nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.activation_reduce(dst=sq, op=nl.square, data=y, reduce_op=nl.add, reduce_res=ss)
         r = nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -110,8 +116,21 @@ def _down(intermediate_states, inps, dims, cfg, block_expert, expert_affinity, b
     return rows
 
 
+def _load_old(output, token_indices, num_tiles, dtype, skip_dma, **kw):
+    """Load only the old output rows this core adds to and stores; the library
+    loads the whole block on both cores. With an fp32 output this keeps the old
+    rows at the bytes of main's bf16 block, in SBUF and in HBM reads."""
+    count = _ctx.get("own_tiles")
+    if count is None or kw:
+        return _orig_load_old(output, token_indices, num_tiles, dtype, skip_dma, **kw)
+    first = count * nl.program_id(axis=0)
+    mine = _orig_load_old(output, token_indices, count, dtype, skip_dma, token_indices_offset=first)
+    return [None] * first + mine + [None] * (num_tiles - first - count)
+
+
 _K.load_gate_up_proj_weights_shard_intermediate = _load_up
 _K.compute_down_proj_shard_on_intermediate = _down
+_K.load_old_block = _load_old
 
 
 @nki.jit(mode="trace")
@@ -129,6 +148,7 @@ def ergo_moe_cte_kernel(
     block_size: int,
     num_static_block: int = 0,
     eps: float = 1e-6,
+    fp32_acc: bool = True,
 ):
     """Routed experts for one core's ``E`` local experts.
 
@@ -144,9 +164,12 @@ def ergo_moe_cte_kernel(
             real blocks (which come first), 0 after.
         block_size: B, a multiple of 256. num_static_block: blocks run in the
             static loop (must be real); the rest run in the dynamic loop.
+        fp32_acc: sum the experts in an fp32 output (default). False sums in
+            a bf16 output, rounding at every add (the kernel before SA-3).
 
     Returns:
-        bf16 ``[T, H]``: sum over local experts of ``w * g_e * y / rms(y)``.
+        ``[T, H]`` sum over local experts of ``w * g_e * y / rms(y)``: fp32 with
+        ``fp32_acc``, else bf16.
     """
     T, H = hidden_states.shape
     E, I, _ = down_weight.shape
@@ -156,6 +179,7 @@ def ergo_moe_cte_kernel(
     up_weight = up_weight.view(nl.float8_e4m3)
     down_weight = down_weight.view(nl.float8_e4m3)
     shard = nl.program_id(axis=0)
+    acc = nl.float32 if fp32_acc else hidden_states.dtype
     dims = _K.DimensionSizes(T=T, H=H, B=block_size, E=E, N=N, I_TP=I)
     dims.derive_all_dims()
     inps = InputTensors(
@@ -190,15 +214,16 @@ def ergo_moe_cte_kernel(
         quant_activation_mode=ActivationQuantMode.NONE,
         quant_is_per_tensor=False,
         is_block_quant=False,
-        accumulation_dtype=hidden_states.dtype,
+        accumulation_dtype=acc,  # with fp32: block rows, partial sums and the output (SA-3)
     )
     _K.check_blockwise_mm_shard_I_kernel_compatibility(dims, cfg)
-    output = nl.ndarray(hidden_states.shape, dtype=hidden_states.dtype, buffer=nl.shared_hbm)
+    output = nl.ndarray(hidden_states.shape, dtype=acc, buffer=nl.shared_hbm)
     outs = _K.OutputTensors(gate_up_activations_T=None, down_activations=None, output=output)
     _K.output_initialization(output)
 
     _ctx["norm"] = expert_norm
     _ctx["eps"] = eps
+    _ctx["own_tiles"] = dims.NUM_B_TILES_SHARDED if fp32_acc else None
     for block_idx in nl.sequential_range(num_static_block):
         _K.compute_one_block(block_idx, dims, inps, outs, cfg, shard)
         nisa.core_barrier(output, (0, 1))

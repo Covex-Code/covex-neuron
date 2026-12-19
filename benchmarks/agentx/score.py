@@ -1,6 +1,6 @@
 """Score one AgentX run (agentx-harness's AIPerf artifact directory) with InferenceX's AgentX metric definitions.
 
-    python3 -I benchmarks/agentx/score.py ARTIFACT_DIR [--chips 16] [--price NAME=USD_PER_CHIP_HOUR ...] [--label L]
+    python3 -I benchmarks/agentx/score.py ARTIFACT_DIR [--chips 16] [--price NAME=USD_PER_CHIP_HOUR ...] [--label L] [--markdown-pr [--baseline-dir BASE_DIR]]
 
 A restatement of InferenceX's scoring (SemiAnalysisAI/InferenceX, inferencex-e2e/infx/results/agentic:
 artifacts.load_records_with_accounting, request_metrics.compute_latency_stats / compute_throughput_stats,
@@ -20,11 +20,16 @@ and it gave the same numbers as the scores we published for the same artifacts.
 - Time to first token, end-to-end latency and inter-token latency: per record, ms -> s, finite and > 0 only; their
   mean and linearly interpolated p50 / p75 / p90 / p95.
 - Interactivity (tokens / s / user) at a statistic = 1 / that statistic of the inter-token latency, so P90
-  interactivity = 1 / p90 ITL: the slow decile, the x axis of InferenceX's AgentX page.
+  interactivity = 1 / p90 ITL: the slow decile, the classic x axis of InferenceX's AgentX page.
+- E2E normalized interactivity (InferenceX `request_metrics._e2e_normalized_interactivity_stats` &
+  `published_metrics.x_axes["e2e_norm_intvty"]`, default P90 for AgentX): per record compute
+  `e2el_per_osl = (request_latency_ms / 1000.0) / output_sequence_length` for finite positive values, then invert
+  each latency statistic (`p90_e2e_norm_interactivity_tok_s_per_user = 1 / p90(e2el_per_osl)`). This includes TTFT
+  and queue wait before the first token.
 - Tokens per dollar (millions) at each --price = total tokens / s / chip x 3,600 / price per chip-hour / 10^6, with
   the defaults of benchmarks/prices.py (SemiAnalysis's $0.58 and AWS's Capacity Block $2.235 per chip-hour).
 
-Prints one JSON object.
+Prints one JSON object (or one 8-column PR table row with `--markdown-pr`).
 """
 
 from __future__ import annotations
@@ -64,12 +69,33 @@ def _metric(rec: dict, key: str):
 def _seconds(recs: list[dict], key: str) -> list[float]:
     out = []
     for r in recs:
+        raw = _metric(r, key)
+        if isinstance(raw, bool):
+            continue
         try:
-            v = float(_metric(r, key))
+            v = float(raw)
         except (TypeError, ValueError):
             continue
         if math.isfinite(v) and v > 0:
             out.append(v / 1000.0)
+    return out
+
+
+def _e2e_per_osl_seconds(recs: list[dict]) -> list[float]:
+    """Per-record E2EL (seconds) / OSL (tokens), matching InferenceX `_e2e_normalized_interactivity_stats`."""
+    out = []
+    for r in recs:
+        e2e_raw = _metric(r, "request_latency")
+        osl_raw = _metric(r, "output_sequence_length")
+        if isinstance(e2e_raw, bool) or isinstance(osl_raw, bool):
+            continue
+        try:
+            e2e_ms = float(e2e_raw)
+            osl = float(osl_raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(e2e_ms) and math.isfinite(osl) and e2e_ms > 0 and osl > 0:
+            out.append(e2e_ms / 1000.0 / osl)
     return out
 
 
@@ -191,11 +217,14 @@ def score(
     ttft_vals = _seconds(recs, "time_to_first_token")
     e2e_vals = _seconds(recs, "request_latency")
     itl_vals = _seconds(recs, "inter_token_latency")
+    e2e_per_osl_vals = _e2e_per_osl_seconds(recs)
     multi_tok_reqs = sum(1 for r in recs if int(_metric(r, "output_sequence_length") or 0) >= 2)
     ttft = stats(ttft_vals)
     e2e = stats(e2e_vals)
     itl = stats(itl_vals)
     intv = {k: 1.0 / v for k, v in itl.items() if v > 0}
+    e2e_per_osl = stats(e2e_per_osl_vals)
+    e2e_norm_intv = {k: 1.0 / v for k, v in e2e_per_osl.items() if v > 0}
     tps_chip = (isl + osl) / dur / chips
     out = {
         "label": label or artifact_dir.name,
@@ -211,6 +240,9 @@ def score(
         "output_tok_s_per_chip": round(osl / dur / chips, 3),
         "p90_interactivity_tok_s_per_user": round(intv.get("p90", 0.0), 3),
         "mean_interactivity_tok_s_per_user": round(intv.get("mean", 0.0), 2),
+        "p90_e2e_norm_interactivity_tok_s_per_user": round(e2e_norm_intv.get("p90", 0.0), 3),
+        "p50_e2e_norm_interactivity_tok_s_per_user": round(e2e_norm_intv.get("p50", 0.0), 3),
+        "mean_e2e_norm_interactivity_tok_s_per_user": round(e2e_norm_intv.get("mean", 0.0), 3),
         "ttft_p50_s": round(ttft.get("p50", 0.0), 2),
         "ttft_p90_s": round(ttft.get("p90", 0.0), 2),
         "e2e_p50_s": round(e2e.get("p50", 0.0), 2),
@@ -225,18 +257,46 @@ def score(
             "time_to_first_token": len(ttft_vals),
             "request_latency": len(e2e_vals),
             "inter_token_latency": len(itl_vals),
+            "e2e_per_osl": len(e2e_per_osl_vals),
             "multi_token_requests": multi_tok_reqs,
         },
     }
     if include_unrounded:
         out["_unrounded"] = {
             "p90_interactivity_tok_s_per_user": float(intv.get("p90", 0.0)),
+            "p90_e2e_norm_interactivity_tok_s_per_user": float(e2e_norm_intv.get("p90", 0.0)),
             "total_tok_s_per_chip": float(tps_chip),
             "output_tok_s_per_chip": float(osl / dur / chips),
             "ttft_p90_s": float(ttft.get("p90", 0.0)),
             "e2e_p90_s": float(e2e.get("p90", 0.0)),
         }
     return out
+
+
+def format_pr_markdown_row(result: dict, baseline: dict | None = None, *, label: str | None = None) -> str:
+    """Format a scored result (or paired base -> PR) into the 8-column `### Ergo AgentX` PR table row."""
+    point = str(label or result.get("label") or "").upper()
+    if baseline is None:
+        return (
+            f"| {point} "
+            f"| {result['p90_interactivity_tok_s_per_user']} "
+            f"| {result['total_tok_s_per_chip']} "
+            f"| {result['output_tok_s_per_chip']} "
+            f"| {result['ttft_p90_s']} "
+            f"| {result['e2e_p90_s']} "
+            f"| {result['duration_s']}s / {result['profiling_requests_ok']} "
+            f"| {result['profiling_requests_error']} / {result['warmup_requests_error']} |"
+        )
+    return (
+        f"| {point} "
+        f"| {baseline['p90_interactivity_tok_s_per_user']} -> {result['p90_interactivity_tok_s_per_user']} "
+        f"| {baseline['total_tok_s_per_chip']} -> {result['total_tok_s_per_chip']} "
+        f"| {baseline['output_tok_s_per_chip']} -> {result['output_tok_s_per_chip']} "
+        f"| {baseline['ttft_p90_s']} -> {result['ttft_p90_s']} "
+        f"| {baseline['e2e_p90_s']} -> {result['e2e_p90_s']} "
+        f"| {result['duration_s']}s / {result['profiling_requests_ok']} "
+        f"| {result['profiling_requests_error']} / {result['warmup_requests_error']} |"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -250,9 +310,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--price", type=parse_price, action="append", default=None, help="NAME=USD_PER_CHIP_HOUR (repeat)")
     ap.add_argument("--label", default=None)
+    ap.add_argument(
+        "--markdown-pr",
+        action="store_true",
+        help="print one 8-column `### Ergo AgentX (C1-C32)` Markdown PR table row instead of JSON",
+    )
+    ap.add_argument(
+        "--baseline-dir",
+        type=Path,
+        default=None,
+        help="optional same-instance baseline artifact directory for `base -> PR` formatting with --markdown-pr",
+    )
     a = ap.parse_args(argv)
+    if a.baseline_dir is not None and not a.markdown_pr:
+        ap.error("--baseline-dir requires --markdown-pr")
     prices = dict(a.price) if a.price else dict(DEFAULT_PRICES)
-    print(json.dumps(score(a.artifact_dir, a.chips, prices, a.label)))
+    res = score(a.artifact_dir, a.chips, prices, a.label)
+    if a.markdown_pr:
+        base = score(a.baseline_dir, a.chips, prices, a.label) if a.baseline_dir is not None else None
+        print(format_pr_markdown_row(res, base, label=a.label))
+        return 0
+    print(json.dumps(res))
     return 0
 
 

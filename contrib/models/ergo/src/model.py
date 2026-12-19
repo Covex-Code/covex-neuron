@@ -30,6 +30,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
 
+import vllm_neuron.envs as envs
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
@@ -202,6 +203,7 @@ class ErgoAttention(nn.Module):
 
         self.tp_group = get_tp_group()
         self.world_size = tp = self.tp_group.world_size
+        self.fp32_collectives = envs.VLLM_NEURON_ERGO_FP32_COLLECTIVES
         nq, nkv = config.num_attention_heads, config.num_key_value_heads
         assert nq % tp == 0, f"{nq} Q heads do not split over TP={tp}"
         self.num_heads_per_rank = nq // tp
@@ -386,6 +388,8 @@ class ErgoAttention(nn.Module):
 
         out = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
+            if self.fp32_collectives:
+                out = out.float()
             out = self.tp_group.reduce_scatter(out, dim=0)
         return out
 
@@ -507,7 +511,9 @@ class ErgoAttention(nn.Module):
         v_rows = V_new.reshape(B * S, self.head_dim)
         self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
         if self.world_size > 1:
-            self.tp_group.all_reduce(out)
+            if self.fp32_collectives:
+                out = out.float()
+            out = self.tp_group.all_reduce(out)
         return out
 
 
@@ -552,6 +558,7 @@ class ErgoDecoderLayer(nn.Module):
         self.dtype = config.torch_dtype
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
+        self.fp32_collectives = envs.VLLM_NEURON_ERGO_FP32_COLLECTIVES
         self.self_attn = ErgoAttention(config, layer_idx)
         self.dense = config.is_dense(layer_idx)
         self.mlp = ErgoDenseMLP(config) if self.dense else ErgoMoE(config)
@@ -570,19 +577,24 @@ class ErgoDecoderLayer(nn.Module):
         if self.dense:
             out = self.mlp(x)
             if self.world_size > 1:
+                if self.fp32_collectives:
+                    out = out.float()
                 if sp:
                     out = self.tp_group.reduce_scatter(out, dim=0)
                 else:
-                    self.tp_group.all_reduce(out)
+                    out = self.tp_group.all_reduce(out)
             return out.float()
-        # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
+        # MoE: routed partial (EP) and shared partial (TP) reduced in one collective.
+        # When VLLM_NEURON_ERGO_FP32_COLLECTIVES=1, keep FP32 across the 64-rank collective
+        # so routed FP32 partials are not downcast to BF16 and rounded at every ring hop.
         routed, shared = self.mlp(x, token_mask)
-        both = torch.cat([routed.to(self.dtype), shared.to(self.dtype)], dim=-1)
+        reduce_dtype = torch.float32 if self.fp32_collectives else self.dtype
+        both = torch.cat([routed.to(reduce_dtype), shared.to(reduce_dtype)], dim=-1)
         if self.world_size > 1:
             if sp:
                 both = self.tp_group.reduce_scatter(both, dim=0)
             else:
-                self.tp_group.all_reduce(both)
+                both = self.tp_group.all_reduce(both)
         routed, shared = both.float().chunk(2, dim=-1)
         return routed + self.mlp.shared_norm(shared)
 

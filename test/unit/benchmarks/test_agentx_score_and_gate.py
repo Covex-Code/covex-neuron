@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import sys
@@ -895,6 +897,168 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
             )
             self.assertTrue(ok, errs)
             self.assertEqual(warns, [])
+
+    def test_25_score_computes_e2e_normalized_interactivity_matching_inferencex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Four valid profiled records with per-record E2EL(s)/OSL = [0.1, 0.2, 0.5, 1.0]
+            # plus one OSL=0 record and one boolean latency record that must be excluded,
+            # and one warmup + one error record that must be excluded.
+            rows = [
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 1_000_000_000,
+                        "request_end_ns": 11_000_000_000,
+                    },
+                    "metrics": {
+                        "input_sequence_length": 1000,
+                        "output_sequence_length": 100,
+                        "time_to_first_token": 1000.0,
+                        "request_latency": 10_000.0,
+                        "inter_token_latency": 50.0,
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 12_000_000_000,
+                        "request_end_ns": 32_000_000_000,
+                    },
+                    "metrics": {
+                        "input_sequence_length": 1000,
+                        "output_sequence_length": 100,
+                        "time_to_first_token": 2000.0,
+                        "request_latency": 20_000.0,
+                        "inter_token_latency": 100.0,
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 33_000_000_000,
+                        "request_end_ns": 83_000_000_000,
+                    },
+                    "metrics": {
+                        "input_sequence_length": 1000,
+                        "output_sequence_length": 100,
+                        "time_to_first_token": 5000.0,
+                        "request_latency": 50_000.0,
+                        "inter_token_latency": 200.0,
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 84_000_000_000,
+                        "request_end_ns": 184_000_000_000,
+                    },
+                    "metrics": {
+                        "input_sequence_length": 1000,
+                        "output_sequence_length": 100,
+                        "time_to_first_token": 10_000.0,
+                        "request_latency": 100_000.0,
+                        "inter_token_latency": 400.0,
+                    },
+                },
+                # OSL == 0 must not trigger ZeroDivisionError or pollute e2e_per_osl
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 185_000_000_000,
+                        "request_end_ns": 186_000_000_000,
+                    },
+                    "metrics": {
+                        "input_sequence_length": 500,
+                        "output_sequence_length": 0,
+                        "time_to_first_token": 500.0,
+                        "request_latency": 1000.0,
+                        "inter_token_latency": True,
+                    },
+                },
+                # Warmup and error records excluded from e2e_per_osl
+                {
+                    "metadata": {"benchmark_phase": "warmup"},
+                    "metrics": {
+                        "input_sequence_length": 100,
+                        "output_sequence_length": 1,
+                        "request_latency": 999_000.0,
+                    },
+                },
+                {
+                    "metadata": {"benchmark_phase": "profiling"},
+                    "error": {"type": "TimeoutError"},
+                },
+            ]
+            (d / "profile_export.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+            sc = score_mod.score(d, 16, dict(DEFAULT_PRICES), "c1", include_unrounded=True)
+            # Sorted [0.1, 0.2, 0.5, 1.0]:
+            # p50 -> idx 1.5 -> 0.35 -> 1 / 0.35 = 2.857142...
+            # p90 -> idx 2.7 -> 0.5 + 0.7 * 0.5 = 0.85 -> 1 / 0.85 = 1.176470...
+            # mean -> 0.45 -> 1 / 0.45 = 2.222222...
+            self.assertEqual(sc["latency_sample_counts"]["e2e_per_osl"], 4)
+            self.assertEqual(sc["latency_sample_counts"]["inter_token_latency"], 4)
+            self.assertEqual(sc["p90_e2e_norm_interactivity_tok_s_per_user"], 1.176)
+            self.assertEqual(sc["p50_e2e_norm_interactivity_tok_s_per_user"], 2.857)
+            self.assertEqual(sc["mean_e2e_norm_interactivity_tok_s_per_user"], 2.222)
+            self.assertAlmostEqual(
+                sc["_unrounded"]["p90_e2e_norm_interactivity_tok_s_per_user"],
+                1.0 / 0.85,
+                places=6,
+            )
+
+    def test_26_score_e2e_norm_on_committed_ergo_exports(self) -> None:
+        expected = {
+            "2026-12-05-ergo-agentx-baseline/c1": 11.026,
+            "2026-12-06-ergo-agentx-c24-c32/c24": 0.316,
+            "2026-12-10-ergo-decode-buckets/c1": 13.04,
+            "2026-12-12-ergo-decode-interleave/c24-off": 0.148,
+            "2026-12-12-ergo-decode-interleave/c24-target200": 0.076,
+        }
+        for rel, exp_val in expected.items():
+            sc = score_mod.score(
+                REPO_ROOT / "benchmarks/results" / rel,
+                16,
+                dict(DEFAULT_PRICES),
+                strict_finalized=True,
+            )
+            self.assertEqual(sc["p90_e2e_norm_interactivity_tok_s_per_user"], exp_val, rel)
+            self.assertGreater(sc["latency_sample_counts"]["e2e_per_osl"], 0, rel)
+
+    def test_27_markdown_pr_row_cli_passes_internal_pr_gate(self) -> None:
+        base_dir = REPO_ROOT / "benchmarks/results/2026-12-12-ergo-decode-interleave/c24-off"
+        cand_dir = REPO_ROOT / "benchmarks/results/2026-12-12-ergo-decode-interleave/c24-target200"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = score_mod.main(
+                [
+                    str(cand_dir),
+                    "--chips",
+                    "16",
+                    "--label",
+                    "C24",
+                    "--markdown-pr",
+                    "--baseline-dir",
+                    str(base_dir),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        row = buf.getvalue().strip()
+        self.assertEqual(
+            row,
+            "| C24 | 0.849 -> 5.375 | 201.1 -> 213.0 | 0.989 -> 1.242 | 507.81 -> 1317.43 | 1340.25 -> 1491.58 | 3621.0s / 98 | 0 / 31 |",
+        )
+        body = self.template.replace("| C24 | | | | | | | |", row)
+        for c_up in ("C1", "C4", "C8", "C16", "C32"):
+            body = body.replace(f"| {c_up} | | | | | | | |", f"| {c_up} | not run (c24 test) | | | | | | |")
+        ok, errs, warns = gate_mod.validate_gate(
+            REPO_ROOT,
+            ["vllm_neuron/vllm/core/scheduler.py", "benchmarks/results/2026-12-12-ergo-decode-interleave.json"],
+            body,
+        )
+        self.assertTrue(ok, errs)
+        self.assertTrue(any("TTFT" in w for w in warns), warns)
 
 
 if __name__ == "__main__":
