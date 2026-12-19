@@ -95,6 +95,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `0` | `1` sums a token's experts on each core in an FP32 output during prefill (SemiAnalysis SA-3; +5.6–6.0% prefill latency, GSM8K 93.93% → 94.24%). `0` sums in BF16 (bit-identical to stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
+| `VLLM_NEURON_ERGO_FP32_COLLECTIVES` | `0` | `1` keeps cross-chip TP/EP collectives (attention, layer-0 dense MLP, MoE `routed`+`shared`) in FP32 across 64 ranks (SemiAnalysis SA-4; batch-1 decode +0.87%, batch-24 decode +2.36%, prefill +6.4–8.0%, GSM8K 94.31% → 93.86%). `0` reduces in BF16 (stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
 
 ## Compatibility Matrix
 

@@ -1,0 +1,95 @@
+{
+  "date": "2026-12-18",
+  "model": "Amazon-FMR/Ergo",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "base_main_commit_sha": "4c5791b",
+  "measured_commit_sha": "58deb6995844f904dc778876d205c07748090db5",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "python": "3.12.3",
+  "change": {
+    "env_var": "VLLM_NEURON_ERGO_FP32_COLLECTIVES",
+    "default": "0",
+    "baseline": "0 (BF16 collectives)",
+    "candidate": "1 (FP32 cross-chip TP/EP collectives, SemiAnalysis SA-4)"
+  },
+  "same_instance_ab": true,
+  "server_buckets": {
+    "max_model_len": 65536,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 24,
+    "num_seqs_buckets": [1, 24],
+    "gpu_memory_utilization": 0.82
+  },
+  "compile_time_s": {
+    "baseline": 838.01,
+    "candidate": 824.25
+  },
+  "status": "internal, unofficial; opt-in correctness gate (SA-4), not an AgentX headline curve",
+  "prefill_3pass_median_s": {
+    "2048": {
+      "baseline": 0.8429,
+      "candidate": 0.9102,
+      "change_pct": 7.98,
+      "spread_pct": {"baseline": 0.62, "candidate": 0.80}
+    },
+    "8192": {
+      "baseline": 2.3250,
+      "candidate": 2.4938,
+      "change_pct": 7.26,
+      "spread_pct": {"baseline": 0.49, "candidate": 0.19}
+    },
+    "32768": {
+      "baseline": 8.5664,
+      "candidate": 9.1112,
+      "change_pct": 6.36,
+      "spread_pct": {"baseline": 0.49, "candidate": 0.27}
+    }
+  },
+  "prefill_errors": {"baseline": 0, "candidate": 0},
+  "decode_itl_ms": {
+    "batch1": {
+      "p50": {"baseline": 29.728, "candidate": 29.987, "change_pct": 0.87},
+      "p90": {"baseline": 30.342, "candidate": 30.671, "change_pct": 1.08},
+      "mean": {"baseline": 29.721, "candidate": 29.998, "change_pct": 0.93}
+    },
+    "batch24": {
+      "p50": {"baseline": 149.772, "candidate": 153.304, "change_pct": 2.36},
+      "p90": {"baseline": 151.926, "candidate": 155.024, "change_pct": 2.04},
+      "mean": {"baseline": 150.194, "candidate": 153.922, "change_pct": 2.48}
+    }
+  },
+  "accuracy": {
+    "gsm8k_nothink": {
+      "baseline": {"accuracy": 0.943139, "correct": 1244, "total": 1319, "errors": 0, "wall_s": 1299.21},
+      "candidate": {"accuracy": 0.93859, "correct": 1238, "total": 1319, "errors": 0, "wall_s": 1379.81},
+      "answer_agreement": {"same_pred": 1262, "total": 1319, "both_correct": 1217, "baseline_only": 27, "candidate_only": 21}
+    },
+    "passkey_36k": {
+      "baseline": {"ok": 3, "total": 3, "pass": true},
+      "candidate": {"ok": 3, "total": 3, "pass": true}
+    },
+    "echo_28k": {
+      "baseline": {"exact": true, "chars": 1201},
+      "candidate": {"exact": true, "chars": 1201}
+    },
+    "short_greedy_12": {
+      "baseline_correct": 12,
+      "candidate_correct": 12,
+      "byte_identical": 9,
+      "total": 12
+    }
+  }
+}

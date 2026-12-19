@@ -61,7 +61,15 @@ def test_env_flag_defaults_off_and_toggles(monkeypatch):
 
 def test_module_init_captures_flag_as_bool(monkeypatch):
     """Reading the flag once in __init__ keeps forward() free of os.getenv() during torch.compile."""
+    import types
+
+    import vllm.distributed.parallel_state as vllm_ps
+    from ergo_neuron import model as ergo_model
     from ergo_neuron.config import ErgoConfig, ErgoHFConfig
+
+    dummy_group = types.SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(ergo_model, "get_tp_group", lambda: dummy_group)
+    monkeypatch.setattr(vllm_ps, "get_dcp_group", lambda: dummy_group)
 
     cfg = ErgoConfig.from_configs(
         ErgoHFConfig(
