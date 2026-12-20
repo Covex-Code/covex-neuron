@@ -38,7 +38,8 @@ P = 128         # partitions / PE rows
 
 
 CT = 32          # PE column tile width for T <= 32 (4 quarters per PSUM bank)
-CT_MAX = 64      # PE column tile width for 33..64 (2 halves per PSUM bank, 8 banks for H=8192)
+CT_MED = 64      # PE column tile width for 33..64 (2 halves per PSUM bank, 8 banks for H=8192)
+CT_MAX = 128     # PE column tile width for 65..128 (full 128-col PE, 2 half-H down passes for H=8192)
 CT_N = 512       # moving columns per matmul = one 2 KB fp32 PSUM bank
 UP_G = 4         # H tiles per up-weight DMA
 
@@ -81,8 +82,9 @@ def ergo_moe_tkg_ctl_kernel(
     ``[2, E, T, H]`` in HBM.
 
     Args:
-        x: bf16 ``[T, H]`` tokens, T <= 64 (uses 32-col PE tiles for T <= 32 and
-            64-col PE tiles with all 8 PSUM banks for 33 <= T <= 64).
+        x: bf16 ``[T, H]`` tokens, T <= 128 (uses 32-col PE tiles for T <= 32,
+            64-col PE tiles for 33 <= T <= 64, and full 128-col PE with two
+            half-H down passes for 65 <= T <= 128; every weight byte is read once).
         up_weight: FP8 bits ``[E, H, I]``; up_scale: fp32 ``[E, I]``.
         down_weight: FP8 bits ``[E, I, H]``.
         dge: how the weight DMAs inside the loop get their descriptors: "auto"
@@ -106,17 +108,24 @@ def ergo_moe_tkg_ctl_kernel(
     HT, IT = H // P, Ih // P
     NQ = Ih // CT_N
     HQ = H // CT_N
-    ct = CT if T <= CT else CT_MAX
+    ct = CT if T <= CT else (CT_MED if T <= CT_MED else CT_MAX)
     QB = P // ct
     up_banks = (NQ + QB - 1) // QB
-    dn_banks = (HQ + QB - 1) // QB
+    dn_banks_full = (HQ + QB - 1) // QB
+    two_pass_dn = dn_banks_full > 8
+    dn_passes = 2 if two_pass_dn else 1
+    dn_q = HQ // dn_passes
+    dn_cols = H // dn_passes
+    dn_banks = (dn_q + QB - 1) // QB
     fused = down_scale is not None
-    assert T <= CT_MAX and up_banks <= 8 and dn_banks <= 8 and HT % UP_G == 0, (
+    assert T <= CT_MAX and up_banks <= 8 and dn_banks <= 8 and HQ % dn_passes == 0 and HT % UP_G == 0, (
         f"moe_tkg shape limits: (1) T={T} <= CT_MAX={CT_MAX}; (2) up_banks={up_banks} (NQ={NQ}, QB={QB}) <= 8; "
-        f"(3) dn_banks={dn_banks} (HQ={HQ}, QB={QB}) <= 8; (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
+        f"(3) dn_banks={dn_banks} (dn_q={dn_q}, QB={QB}) <= 8; (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
     )
     if fused:
         assert expert_norm is not None and comb is not None and H % n_shards == 0
+        if two_pass_dn and n_shards == 2:
+            assert dn_cols == H // n_shards
 
     f8 = expert_fp8_dtype(up_weight)  # e5m2 (default format) or legacy e4m3, as the tensor holds
     assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"
@@ -146,17 +155,19 @@ def ergo_moe_tkg_ctl_kernel(
     cur = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
 
     wu = [nl.ndarray((P, UP_G, Ih), dtype=f8, buffer=nl.sbuf) for _ in range(nbuf)]
-    wd = [nl.ndarray((P, H), dtype=f8, buffer=nl.sbuf) for _ in range(nbuf)]
+    wd = [nl.ndarray((P, dn_cols), dtype=f8, buffer=nl.sbuf) for _ in range(nbuf)]
     usb = nl.ndarray((T, Ih), dtype=nl.float32, buffer=nl.sbuf)
     hpre = nl.ndarray((T, Ih), dtype=nl.float32, buffer=nl.sbuf)
     h = nl.ndarray((T, Ih), dtype=x.dtype, buffer=nl.sbuf)
     hT = nl.ndarray((P, IT, T), dtype=x.dtype, buffer=nl.sbuf)
-    y = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+    fused_half_passes = fused and two_pass_dn and n_shards == 2
+    y = None if fused_half_passes else nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
 
     if fused:
         acc = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(acc, value=0.0)
         y_half = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+        y_peer = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf) if fused_half_passes else None
         tmp_h = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
         eps_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(eps_sb, value=eps)
@@ -164,6 +175,44 @@ def ergo_moe_tkg_ctl_kernel(
         ss_peer = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
         r_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
         w_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+
+    def _run_down_pass(dst_sb, dst_col_off, weight_col_off):
+        ps_dn = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(dn_banks)]
+        for it in range(IT):
+            buf = wd[it % nbuf]
+            nisa.dma_copy(
+                dst=buf,
+                src=dn_w.ap(
+                    pattern=[[H, P], [1, dn_cols]],
+                    offset=(s * Ih + it * P) * H + weight_col_off,
+                    scalar_offset=cur,
+                    indirect_dim=0,
+                ),
+                dge_mode=mode,
+                engine=engines[it % 2],
+            )
+            for k in range(dn_q):
+                b, p0 = k // QB, (k % QB) * ct
+                if ct < P:
+                    nisa.nc_matmul(
+                        dst=ps_dn[b][p0:p0 + T, 0:CT_N],
+                        stationary=hT[0:P, it, 0:T],
+                        moving=buf[0:P, k * CT_N:(k + 1) * CT_N],
+                        tile_position=(0, p0),
+                        tile_size=(P, ct),
+                    )
+                else:
+                    nisa.nc_matmul(
+                        dst=ps_dn[b][0:T, 0:CT_N],
+                        stationary=hT[0:P, it, 0:T],
+                        moving=buf[0:P, k * CT_N:(k + 1) * CT_N],
+                    )
+        for k in range(dn_q):
+            b, p0 = k // QB, (k % QB) * ct
+            nisa.tensor_copy(
+                dst=dst_sb[0:T, dst_col_off + k * CT_N:dst_col_off + (k + 1) * CT_N],
+                src=ps_dn[b][p0:p0 + T, 0:CT_N],
+            )
 
     def body(i):
         nisa.tensor_copy(dst=cur, src=ids_sb.select(1, i))
@@ -182,9 +231,13 @@ def ergo_moe_tkg_ctl_kernel(
                 j = g * UP_G + jj
                 for q in range(NQ):
                     b, p0 = q // QB, (q % QB) * ct
-                    nisa.nc_matmul(dst=ps_up[b][p0:p0 + T, 0:CT_N], stationary=xT[0:P, j, 0:T],
-                                   moving=buf[0:P, jj, q * CT_N:(q + 1) * CT_N],
-                                   tile_position=(0, p0), tile_size=(P, ct))
+                    if ct < P:
+                        nisa.nc_matmul(dst=ps_up[b][p0:p0 + T, 0:CT_N], stationary=xT[0:P, j, 0:T],
+                                       moving=buf[0:P, jj, q * CT_N:(q + 1) * CT_N],
+                                       tile_position=(0, p0), tile_size=(P, ct))
+                    else:
+                        nisa.nc_matmul(dst=ps_up[b][0:T, 0:CT_N], stationary=xT[0:P, j, 0:T],
+                                       moving=buf[0:P, jj, q * CT_N:(q + 1) * CT_N])
         for q in range(NQ):
             b, p0 = q // QB, (q % QB) * ct
             cols = slice(q * CT_N, (q + 1) * CT_N)
@@ -194,34 +247,38 @@ def ergo_moe_tkg_ctl_kernel(
         nisa.activation(dst=h, op=nl.square, data=hpre)
         _transpose_tiles(hT, h, ident, IT, T)
 
-        ps_dn = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(dn_banks)]
-        for it in range(IT):
-            buf = wd[it % nbuf]
-            nisa.dma_copy(dst=buf, src=dn_w.ap(pattern=[[H, P], [1, H]], offset=(s * Ih + it * P) * H,
-                                               scalar_offset=cur, indirect_dim=0),
-                          dge_mode=mode, engine=engines[it % 2])
-            for k in range(HQ):
-                b, p0 = k // QB, (k % QB) * ct
-                nisa.nc_matmul(dst=ps_dn[b][p0:p0 + T, 0:CT_N], stationary=hT[0:P, it, 0:T],
-                               moving=buf[0:P, k * CT_N:(k + 1) * CT_N],
-                               tile_position=(0, p0), tile_size=(P, ct))
-        for k in range(HQ):
-            b, p0 = k // QB, (k % QB) * ct
-            nisa.tensor_copy(dst=y[0:T, k * CT_N:(k + 1) * CT_N], src=ps_dn[b][p0:p0 + T, 0:CT_N])
+        if fused_half_passes:
+            # Pass 0: peer core's half of H; immediately kick off LNC2 sendrecv so it overlaps Pass 1.
+            _run_down_pass(y_peer, 0, (1 - s) * Hh)
+            nisa.sendrecv(
+                src=y_peer,
+                dst=tmp_h,
+                send_to_rank=(1 - s),
+                recv_from_rank=(1 - s),
+                pipe_id=0,
+            )
+            # Pass 1: own half of H (disjoint weight columns -> 1.0x total weight DMA).
+            _run_down_pass(y_half, 0, s * Hh)
+            nisa.tensor_tensor(dst=y_half, data1=y_half, data2=tmp_h, op=nl.add)
+        else:
+            for p_idx in range(dn_passes):
+                _run_down_pass(y, p_idx * dn_cols, p_idx * dn_cols)
 
         if fused:
-            # Half-H LNC2 reduce-scatter + down_scale + RMSNorm + expert_norm + routing weight + accumulate.
-            if n_shards == 2:
-                nisa.sendrecv(
-                    src=y[0:T, (1 - s) * Hh:(2 - s) * Hh],
-                    dst=tmp_h[0:T, 0:Hh],
-                    send_to_rank=(1 - s),
-                    recv_from_rank=(1 - s),
-                    pipe_id=0,
-                )
-                nisa.tensor_tensor(dst=y_half, data1=y[0:T, s * Hh:(s + 1) * Hh], data2=tmp_h, op=nl.add)
-            else:
-                nisa.tensor_copy(dst=y_half, src=y)
+            # Half-H LNC2 reduce-scatter (already done for fused_half_passes) + down_scale +
+            # RMSNorm + expert_norm + routing weight + accumulate.
+            if not fused_half_passes:
+                if n_shards == 2:
+                    nisa.sendrecv(
+                        src=y[0:T, (1 - s) * Hh:(2 - s) * Hh],
+                        dst=tmp_h[0:T, 0:Hh],
+                        send_to_rank=(1 - s),
+                        recv_from_rank=(1 - s),
+                        pipe_id=0,
+                    )
+                    nisa.tensor_tensor(dst=y_half, data1=y[0:T, s * Hh:(s + 1) * Hh], data2=tmp_h, op=nl.add)
+                else:
+                    nisa.tensor_copy(dst=y_half, src=y)
             nisa.dma_copy(dst=tmp_h, src=down_scale.ap(pattern=[[0, T], [1, Hh]], offset=s * Hh,
                                                        scalar_offset=cur, indirect_dim=0))
             nisa.tensor_tensor(dst=y_half, data1=y_half, data2=tmp_h, op=nl.multiply)

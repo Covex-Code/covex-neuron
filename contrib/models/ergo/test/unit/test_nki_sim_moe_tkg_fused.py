@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the fused LNC2 SBUF epilogue in ``moe_tkg.py`` and ``moe_tkg_rows.py``.
 
-Verifies both ``ergo_moe_tkg_ctl_kernel`` (T <= 32) and ``ergo_moe_tkg_rows_kernel`` (T <= 256)
+Verifies both ``ergo_moe_tkg_ctl_kernel`` (T <= 128) and ``ergo_moe_tkg_rows_kernel`` (T <= 256)
 against the exact FP32 torch reference (sum over busy experts of ``comb * expert_ffn``):
   - ``nki.simulate`` across decode/verify row counts, empty/partial/full busy sets,
     both ``e5m2`` and ``e4m3`` weights, poisoned idle experts (NaN bytes), and unrouted
@@ -89,7 +89,10 @@ def _ref(p, busy):
 
 
 @pytest.mark.parametrize("fmt", ["e5m2", "e4m3"])
-@pytest.mark.parametrize("T,busy", [(1, [2]), (8, [0, 3]), (14, [1, 2, 3]), (16, [0, 1, 2, 3]), (32, [2, 0]), (33, [1, 3]), (48, [0, 2]), (64, [2, 0, 1])])
+@pytest.mark.parametrize(
+    "T,busy",
+    [(1, [2]), (8, [0, 3]), (14, [1, 2, 3]), (16, [0, 1, 2, 3]), (32, [2, 0]), (33, [1, 3]), (48, [0, 2]), (64, [2, 0, 1]), (65, [1, 2]), (96, [0, 3]), (128, [2, 0])],
+)
 def test_ctl_fused_epilogue_matches_reference(fmt, T, busy):
     p = _make_problem(fmt, T, busy, seed=100 + T)
     got = nki.simulate(ergo_moe_tkg_ctl_kernel)(
@@ -119,6 +122,25 @@ def test_ctl_fused_epilogue_zero_busy_returns_zeros():
     got = torch.from_numpy(np.asarray(got, np.float32).copy())
     assert got.shape == (8, H)
     assert torch.equal(got, torch.zeros_like(got))
+
+
+@pytest.mark.parametrize("T,busy", [(96, [0, 2]), (128, [1, 3])])
+def test_ctl_fused_two_pass_down_production_h_matches_reference(T, busy):
+    """Exercise two_pass_dn (H=8192 -> 16 down blocks split into 2 half-H passes of 8 banks)."""
+    p = _make_problem("e5m2", T, busy, seed=400 + T, h=8192, i=4096)
+    got = nki.simulate(ergo_moe_tkg_ctl_kernel)(
+        x=_np(p["x"]), ids=p["ids"].numpy(), count=p["count"].numpy(),
+        up_weight=_np(p["up_p"]), up_scale=p["up_s"].numpy(), down_weight=_np(p["down_p"]),
+        down_scale=p["down_s"].numpy(), expert_norm=p["norm_w"].numpy(),
+        comb=p["comb"].numpy(), eps=EPS, dge="auto", nbuf=6,
+    )
+    got = torch.from_numpy(np.asarray(got, np.float32).copy())
+    ref = _ref(p, busy)
+    assert got.shape == ref.shape == (T, 8192)
+    assert torch.isfinite(got).all()
+    assert torch.equal(got[-1], torch.zeros_like(got[-1]))
+    rel = float((got - ref).abs().max() / ref.abs().max())
+    assert rel < 0.02, f"ctl two-pass fused rel err={rel:.5f}"
 
 
 @pytest.mark.parametrize("fmt", ["e5m2", "e4m3"])
@@ -173,6 +195,8 @@ def _backend_missing_libs():
     (ergo_moe_tkg_ctl_kernel, 32),
     (ergo_moe_tkg_ctl_kernel, 48),
     (ergo_moe_tkg_ctl_kernel, 64),
+    (ergo_moe_tkg_ctl_kernel, 96),
+    (ergo_moe_tkg_ctl_kernel, 128),
     (ergo_moe_tkg_rows_kernel, 64),
     (ergo_moe_tkg_rows_kernel, 96),
     (ergo_moe_tkg_rows_kernel, 128),

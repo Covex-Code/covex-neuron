@@ -33,23 +33,24 @@ from .config import ErgoConfig
 
 # Routed experts run on two NKI kernels: the block-sparse prefill kernel
 # (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
-# kernel (kernels/moe_tkg.py) for up to 64 tokens (single pass, 8 PSUM banks at
-# 33..64 rows). 65 to 128 tokens run the decode kernel on 64-token chunks. With
+# kernel (kernels/moe_tkg.py) for up to 128 tokens (32-col PE tiles for T<=32,
+# 64-col PE tiles for 33..64, full 128-col PE with 2 half-H down passes for
+# 65..128; every busy expert's weights are read once). With
 # VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1 (kernels/moe_tkg_rows.py) or
 # VLLM_NEURON_ERGO_MOE_COMPACT=1 (kernels/moe_compact.py +
-# kernels/moe_tkg_compact.py; wins over the rows switch) 65 to 256 tokens take
+# kernels/moe_tkg_compact.py; wins over the rows switch) 129 to 256 tokens take
 # that kernel instead; both switches are off by default. With
 # VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy) every size
 # uses the dense-masked torch path: every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
-# Single-pass decode kernel for 65..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
+# Single-pass decode kernel for 129..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
-# Row-compaction path for 65..256 rows (kernels/moe_compact.py + kernels/moe_tkg_compact.py): each local expert runs on
+# Row-compaction path for 129..256 rows (kernels/moe_compact.py + kernels/moe_tkg_compact.py): each local expert runs on
 # its own routed rows only. Off until a device run shows it faster; wins over the rows-kernel switch when both are on.
 _COMPACT = os.environ.get("VLLM_NEURON_ERGO_MOE_COMPACT", "0") == "1"
 # VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1: opt-in fp32 expert accumulation in the prefill kernel (SA-3).
 _PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "0") == "1"
-_TKG_MAX_T = 64
+_TKG_MAX_T = 128
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256

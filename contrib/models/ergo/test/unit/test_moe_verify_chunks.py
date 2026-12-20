@@ -58,11 +58,11 @@ def test_every_verify_size_of_the_launch_buckets_takes_a_kernel_path(num_seqs, k
     T = num_seqs * (k + 1)
     path = M.moe_path(T)
     assert path != "reference"
-    assert path == ("tkg" if T <= 64 else "tkg_chunks" if T < 129 else "blocksparse")
+    assert path == ("tkg" if T <= 128 else "blocksparse")
     assert M.moe_path(T, reference=True) == "reference"
 
 
-@pytest.mark.parametrize("T", [65, 96, 100, 128])
+@pytest.mark.parametrize("T", [129, 192, 256])
 def test_chunked_decode_kernel_equals_the_dense_reference(T):
     m = _fake_moe()
     g = torch.Generator().manual_seed(T)
@@ -71,11 +71,11 @@ def test_chunked_decode_kernel_equals_the_dense_reference(T):
     comb = M.dense_routing(w, ids, E)
     got = M.ErgoMoE._routed_tkg_chunks(m, x, comb)
     ref = M.ErgoMoE._routed_reference(m, x, comb)
-    assert m.kernel_calls == [min(64, T - i) for i in range(0, T, 64)]
+    assert m.kernel_calls == [min(128, T - i) for i in range(0, T, 128)]
     torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
 
-def test_forward_sends_a_64_token_verify_step_to_single_pass_tkg_and_128_to_chunks(monkeypatch):
+def test_forward_sends_up_to_128_token_verify_step_to_single_pass_tkg(monkeypatch):
     monkeypatch.setattr(M, "_REFERENCE", False)
     m = _fake_moe(1)
     x = torch.randn(
@@ -95,7 +95,7 @@ def test_forward_sends_a_64_token_verify_step_to_single_pass_tkg_and_128_to_chun
     m2 = _fake_moe(2)
     x128 = torch.randn(128, H, generator=torch.Generator().manual_seed(6), dtype=torch.bfloat16)
     routed128, _ = M.ErgoMoE.forward(m2, x128)
-    assert m2.kernel_calls == [64, 64]
+    assert m2.kernel_calls == [128]
     w2, ids2 = M.route(x128, m2.router_weight, m2.router_bias, m2.top_k, m2.scale)
     torch.testing.assert_close(
         routed128, M.ErgoMoE._routed_reference(m2, x128, M.dense_routing(w2, ids2, E)), rtol=0, atol=0
