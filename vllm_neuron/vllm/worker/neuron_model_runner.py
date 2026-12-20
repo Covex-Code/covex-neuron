@@ -806,6 +806,34 @@ def _kv_buffer_identity(kv_cache_tensor, tensor_index: int, layer_index: int) ->
     return ("tensor", tensor_index)
 
 
+def _sampling_metadata_to_cpu(sampling_metadata):
+    """Return a copy of SamplingMetadata whose tensor fields are on CPU.
+
+    Neuron moves host-sampling logits to CPU, while InputBatch keeps its
+    sampling buffers on the Neuron device. vLLM's Sampler mixes the two
+    directly (for example ``logits.div_(temperature)``), so move every tensor
+    field to the logits' CPU device before calling the host sampler.
+    """
+    from dataclasses import replace
+
+    def _cpu(t):
+        if isinstance(t, torch.Tensor) and t.device.type != "cpu":
+            return t.to("cpu")
+        return t
+
+    return replace(
+        sampling_metadata,
+        temperature=_cpu(sampling_metadata.temperature),
+        top_p=_cpu(sampling_metadata.top_p),
+        top_k=_cpu(sampling_metadata.top_k),
+        prompt_token_ids=_cpu(sampling_metadata.prompt_token_ids),
+        frequency_penalties=_cpu(sampling_metadata.frequency_penalties),
+        presence_penalties=_cpu(sampling_metadata.presence_penalties),
+        repetition_penalties=_cpu(sampling_metadata.repetition_penalties),
+        allowed_token_ids_mask=_cpu(sampling_metadata.allowed_token_ids_mask),
+    )
+
+
 class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunnerMixin):
     """
     Model runner that executes the NeuronModel with proper state management.
@@ -2875,7 +2903,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 sampling_params
                 and sampling_params.sampling_type == SamplingType.RANDOM_SEED
             ):
-                generator = torch.Generator(device=self.device)
+                generator_device = (
+                    "cpu" if not self.on_device_sampling else self.device
+                )
+                generator = torch.Generator(device=generator_device)
                 generator.manual_seed(sampling_params.seed)
             else:
                 generator = None
@@ -10590,9 +10621,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             if not self.on_device_sampling:
                 logger.info("Using vLLM Sampler")
+                # Decode batches are padded to a num_seqs bucket; the model
+                # returns logits for every padded row, while sampling_metadata
+                # has one row per real request. Trim padding before the host
+                # sampler (sampler output is trimmed again downstream).
+                sampler_logits = model_output_tensor
+                real_num_reqs = self.input_batch.num_reqs
+                if (
+                    isinstance(sampler_logits, torch.Tensor)
+                    and sampler_logits.ndim >= 1
+                    and sampler_logits.shape[0] > real_num_reqs
+                ):
+                    sampler_logits = sampler_logits[:real_num_reqs]
                 sampler_output = self.sampler(
-                    logits=model_output_tensor,
-                    sampling_metadata=sampling_metadata,
+                    logits=sampler_logits,
+                    sampling_metadata=_sampling_metadata_to_cpu(sampling_metadata),
                 )
                 if jf_tokens_active:
                     # If we sample on CPU, we must prepend the JF tokens to get
@@ -10619,9 +10662,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     and sampling_metadata.max_num_logprobs is not None
                 ):
                     logits_cpu = self._on_device_logits.to("cpu")
+                    real_num_reqs = self.input_batch.num_reqs
+                    if logits_cpu.ndim >= 1 and logits_cpu.shape[0] > real_num_reqs:
+                        logits_cpu = logits_cpu[:real_num_reqs]
                     logprobs_output = self.sampler(
                         logits=logits_cpu,
-                        sampling_metadata=sampling_metadata,
+                        sampling_metadata=_sampling_metadata_to_cpu(sampling_metadata),
                     )
                     logprobs = logprobs_output.logprobs_tensors
                 sampler_output = SamplerOutput(output_token_ids, logprobs)
@@ -10652,7 +10698,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             ]
             sampler_output = self.sampler(
                 logits=bonus_logits,
-                sampling_metadata=sampling_metadata,
+                sampling_metadata=_sampling_metadata_to_cpu(sampling_metadata),
             )
             bonus_token_ids = sampler_output.sampled_token_ids
 
