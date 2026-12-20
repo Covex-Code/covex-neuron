@@ -567,16 +567,57 @@ def test_on_demand_prefill_gets_the_table_as_it_is_now(monkeypatch, cache):
         twin.advance(rid, int(-twin.on.r.input_batch.num_computed_tokens_cpu[0]) % 256)
 
 
-def test_on_demand_does_nothing_while_the_graph_corrects_positions(monkeypatch):
-    """Async speculative decoding reads the whole table on the device: the switch must not take it away."""
+def test_on_demand_active_with_async_spec_decode_and_correction_matches(monkeypatch):
+    """Async spec decode corrects slots via trimmed block_table_tensor + swa_kv_pos_offset,
+    so VLLM_NEURON_SWA_TABLE_ON_DEMAND=1 stays active and produces bit-exact corrected slots
+    even when full_block_table_tensor is filled with -1 and all K previous drafts are rejected.
+    """
+    from vllm_neuron.functional.spec_decode_correction import (
+        correct_spec_decode_positions_and_slot_mapping,
+    )
+
     monkeypatch.setattr(nmr.NeuronModelRunner, "_model_is_async_spec_decoded", lambda self: True)
-    r = make_runner()
+    r_on = make_runner()
     monkeypatch.setenv(DEMAND, "1")
-    assert r._swa_table_on_demand() is False
-    sim = Sim(r)
-    sim.add(700)
-    r._save_block_table_to_device()
-    assert all(t.block_table.gpu is not None for t in r.input_batch.block_table.block_tables)
+    assert r_on._swa_table_on_demand() is True
+    sim_on = Sim(r_on)
+    sim_on.add(700)
+    r_on._save_block_table_to_device()
+    # SWA groups defer whole-table upload; global group still uploads.
+    for gi, t in enumerate(r_on.input_batch.block_table.block_tables):
+        if gi < N_SWA:
+            assert t.block_table.gpu is None
+        else:
+            assert t.block_table.gpu is not None
+
+    # Compare on-device position + slot_mapping correction between DEMAND=0 and DEMAND=1
+    # across every possible rejection count (0..K) at a block boundary with dropped old blocks.
+    twin = DemandTwin(monkeypatch, cache=True)
+    r0 = twin.add(703)
+    r1 = twin.add(1024)
+    twin.advance(r0, 17)
+    twin.advance(r1, 33)
+    out_off, out_on = twin.step([K, 1])
+    pos_off, meta_off = out_off[1], out_off[3]
+    pos_on, meta_on = out_on[1], out_on[3]
+    req_idx = meta_on[SWA_LAYERS[0]]["verify_row_req"].to(torch.int64)
+    prev_draft = torch.full((SLOTS,), K, dtype=torch.int32)
+
+    for num_rej in range(K + 1):
+        prev_sampled = torch.full((SLOTS, K + 1), -1, dtype=torch.int32)
+        valid_n = (K + 1) - num_rej
+        prev_sampled[:, :valid_n] = 42
+        cpos_off, cmeta_off = correct_spec_decode_positions_and_slot_mapping(
+            pos_off, meta_off, prev_sampled, prev_draft, req_idx, vocab_size=262144
+        )
+        cpos_on, cmeta_on = correct_spec_decode_positions_and_slot_mapping(
+            pos_on, meta_on, prev_sampled, prev_draft, req_idx, vocab_size=262144
+        )
+        assert torch.equal(cpos_off, cpos_on)
+        for layer in cmeta_off:
+            assert torch.equal(
+                cmeta_off[layer]["slot_mapping"], cmeta_on[layer]["slot_mapping"]
+            ), f"mismatch on {layer} with num_rej={num_rej}"
 
 
 def test_a_stale_window_fails_the_on_demand_comparison(monkeypatch):

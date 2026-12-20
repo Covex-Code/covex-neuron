@@ -3547,14 +3547,13 @@ class NeuronModelRunner(
     def _swa_table_on_demand(self) -> bool:
         """Whether a sliding-window group uploads its whole block table only for a step that reads it.
 
-        A decode graph reads the window of the table. The whole table enters it as
-        ``full_block_table_tensor``, and the one reader of that key is the position correction of
-        async speculative decoding. So the switch holds only while that correction is off.
+        A decode graph reads only the trimmed window (``block_table_tensor``) together with
+        ``swa_kv_pos_offset``. Async speculative decoding's on-device position correction
+        (``correct_spec_decode_positions_and_slot_mapping``) also indexes ``block_table_tensor``
+        via ``swa_kv_pos_offset`` whenever present, so ``full_block_table_tensor`` is unread
+        on SWA decode steps in both sync and async spec decode.
         """
-        return (
-            bool(envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND)
-            and not self._model_is_async_spec_decoded()
-        )
+        return bool(envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND)
 
     @staticmethod
     def _spec_prep_cache_on() -> bool:
@@ -5939,16 +5938,20 @@ class NeuronModelRunner(
             # Near the end of the table, the tail can go past it. Pad with the null block,
             # which the gather changes to the DMA-skip sentinel.
             rows = np.pad(rows, ((0, 0), (0, overflow)), constant_values=NULL_BLOCK_ID)
+        gathered = None
         if blk_table.block_table.gpu is None:
             # VLLM_NEURON_SWA_TABLE_ON_DEMAND: there is no upload of the whole table to go by. The
             # result depends on the window's values only, so compare and keep those.
-            rows_key = np.take_along_axis(rows, gather_index, axis=1)
+            gathered = np.take_along_axis(rows, gather_index, axis=1)
+            rows_key = gathered
         else:
             rows_key = rows
         if table_state is None and state.hits(gather_index, rows_key):
             return state.trimmed_table, state.position_offset
 
-        trimmed_bt = self._gather_swa_columns(state, rows, gather_index).to(self.device)
+        trimmed_bt = self._gather_swa_columns(
+            state, rows, gather_index, gathered=gathered
+        ).to(self.device)
         swa_kv_pos_offset = torch.from_numpy(start_blocks * block_size).to(
             dtype=torch.int32, device=self.device
         )
@@ -5968,7 +5971,10 @@ class NeuronModelRunner(
 
     @staticmethod
     def _gather_swa_columns(
-        state: _SwaGroupState, rows: np.ndarray, gather_index: np.ndarray
+        state: _SwaGroupState,
+        rows: np.ndarray,
+        gather_index: np.ndarray,
+        gathered: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Gather the window columns of a block table on the host, then remap the null block.
 
@@ -5981,6 +5987,7 @@ class NeuronModelRunner(
             state: Per-group state that owns the staging ring.
             rows: Host block-table rows for the active requests.
             gather_index: Column index for each row.
+            gathered: Optional pre-gathered window array matching ``gather_index.shape``.
 
         Returns:
             A host tensor that views one ring slot. The caller must copy it to the device.
@@ -5993,7 +6000,10 @@ class NeuronModelRunner(
         stage, null_mask = state.stage[slot], state.null_mask[slot]
         # take_along_axis has no `out` parameter, so it allocates. Copy into the ring
         # slot, so the tensor that goes to the device is a stable buffer.
-        np.copyto(stage, np.take_along_axis(rows, gather_index, axis=1))
+        np.copyto(
+            stage,
+            gathered if gathered is not None else np.take_along_axis(rows, gather_index, axis=1),
+        )
         # Reuse the mask and pass `out` to keep the hot path free of allocations.
         np.equal(stage, NULL_BLOCK_ID, out=null_mask)
         np.copyto(stage, PAD_SLOT_ID, where=null_mask)
@@ -8737,17 +8747,24 @@ class NeuronModelRunner(
         # completes and is reaped via host readback; during a multi-request
         # prefill burst, keeping unwaited device views in the transition draft
         # cache pins one prefill hidden-state buffer per live request and
-        # exhausts HBM. Materializing the tiny [bs, K+1] draft output to CPU on
-        # prefill steps immediately reaps the draft NEFF and frees
-        # aux_hidden_states without affecting steady-state decode async overlap.
+        # exhausts HBM.
+        #
+        # Use depth-2 deferred drain: reap the PREVIOUS prefill step's draft
+        # future to CPU (which has already overlapped with this step's host prep
+        # and target dispatch) before registering the current prefill step's
+        # draft future as pending. At most one prefill aux_hidden_states buffer
+        # (<= 160 MiB) is ever pinned in HBM at once, while the current prefill
+        # step returns immediately without blocking EngineCore scheduling.
+        self._flush_pending_prefill_draft_to_cpu()
+        self._prefill_draft_tokens_cpu = None
         if (
             self.use_async_scheduling
             and isinstance(self._draft_token_ids, torch.Tensor)
             and not self._is_decode_shaped(attn_metadata)
         ):
-            self._prefill_draft_tokens_cpu = self._draft_token_ids.cpu()
+            self._defer_prefill_draft_reap = True
         else:
-            self._prefill_draft_tokens_cpu = None
+            self._defer_prefill_draft_reap = False
 
         # Release the large [T, aux_layers * H] device tensor (e.g. 80-160 MiB
         # on prefill chunks) as soon as drafting is done or skipped.
@@ -9487,6 +9504,8 @@ class NeuronModelRunner(
 
         prefill_draft_cpu = getattr(self, "_prefill_draft_tokens_cpu", None)
         self._prefill_draft_tokens_cpu = None
+        defer_reap = getattr(self, "_defer_prefill_draft_reap", False)
+        self._defer_prefill_draft_reap = False
         full_draft_tokens = (
             prefill_draft_cpu
             if prefill_draft_cpu is not None
@@ -9501,11 +9520,16 @@ class NeuronModelRunner(
 
         n_rows = min(len(req_ids_output_copy), full_draft_tokens.shape[0])
 
+        deferred_rows: list[tuple[str, torch.Tensor]] = []
         for i in range(n_rows):
             req_id = req_ids_output_copy[i]
-            self._async_spec_transition_full_draft_cache[req_id] = full_draft_tokens[
-                i
-            ].detach()
+            row_view = full_draft_tokens[i].detach()
+            self._async_spec_transition_full_draft_cache[req_id] = row_view
+            if defer_reap:
+                deferred_rows.append((req_id, row_view))
+
+        if defer_reap:
+            self._pending_prefill_draft_reap = (full_draft_tokens, deferred_rows)
 
         self._prune_async_spec_transition_cache(req_ids_output_copy)
 
@@ -9514,6 +9538,21 @@ class NeuronModelRunner(
             req_ids_output_copy[:n_rows],
             tuple(full_draft_tokens.shape),
         )
+
+    def _flush_pending_prefill_draft_to_cpu(self) -> None:
+        """Reap the prior prefill step's deferred draft future to CPU to free its HBM inputs."""
+        pending = getattr(self, "_pending_prefill_draft_reap", None)
+        if pending is None:
+            return
+        self._pending_prefill_draft_reap = None
+        full_draft_device, deferred_rows = pending
+        full_draft_cpu = _reinterpret_uint32_as_int32(
+            full_draft_device.cpu(), torch.int32
+        )
+        cache = self._async_spec_transition_full_draft_cache
+        for i, (req_id, old_row_view) in enumerate(deferred_rows):
+            if i < full_draft_cpu.shape[0] and cache.get(req_id) is old_row_view:
+                cache[req_id] = full_draft_cpu[i].detach()
 
     def _prune_async_spec_transition_cache(
         self, extra_live_req_ids: list[str] | None = None
@@ -9546,6 +9585,7 @@ class NeuronModelRunner(
         req_ids: list[str],
         num_draft_tokens: list[int],
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        self._flush_pending_prefill_draft_to_cpu()
         if self._missing_async_spec_transition_cache_req_ids(req_ids, num_draft_tokens):
             return None
 
