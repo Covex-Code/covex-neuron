@@ -16,7 +16,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
