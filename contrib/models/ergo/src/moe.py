@@ -41,6 +41,9 @@ from .config import ErgoConfig
 # dense-masked torch path: every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
+# VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1: opt-in 1D block-diagonal Post-Matmul Block
+# Scaling decode kernels (kernels/moe_tkg_mx_opt.py) when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
+_MXFP4_POST_SCALE = os.environ.get("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "0") == "1"
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1: opt-in fp32 expert accumulation in the prefill kernel (SA-3).
 _PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "0") == "1"
@@ -202,6 +205,7 @@ class ErgoMoE(nn.Module):
         self.eps = config.rms_norm_eps
         self.dtype = config.torch_dtype
         self.experts_mxfp4 = _EXPERTS_MXFP4
+        self.mxfp4_post_scale = _MXFP4_POST_SCALE
         self.load_stats: dict = {}
         fp8 = torch.float8_e4m3fn
 
@@ -305,6 +309,55 @@ class ErgoMoE(nn.Module):
     def _routed_tkg_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        T = x.shape[0]
+        if self.mxfp4_post_scale:
+            from .kernels.moe_tkg_mx_opt import (
+                build_decode_chunks_torch,
+                ergo_moe_tkg_mx_pm_fused_kernel,
+                ergo_moe_tkg_mx_pm_kernel,
+            )
+
+            if T in (1, 2, 4):
+                active = (comb != 0).any(dim=0)                                   # [El]
+                El = active.shape[0]
+                key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
+                ids = torch.argsort(key).to(torch.int32).view(1, El, 1)          # busy experts first
+                out = wrap_nki(ergo_moe_tkg_mx_pm_kernel)[2](
+                    x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
+                    up_codes=self.up_codes, up_sc=self.up_sc,
+                    dn_codes=self.dn_codes, dn_sc=self.dn_sc,
+                    dge="auto", nbuf=4, nconv=2, scalar_scale=True, tile_mode="1d",
+                )
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                y = out.sum(0).transpose(1, 2)                                    # [El, H, T]
+                y = torch.where(active.view(-1, 1, 1), y, 0.0)
+                r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
+                w = comb.t() * r                                                  # [El, T]
+                return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
+
+            chunk_t = 2 if T <= 16 else 4
+            chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
+            out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
+                x=x,
+                chunk_exp=chunk_exp,
+                chunk_tok=chunk_tok,
+                chunk_aff=chunk_aff,
+                num_chunks=num_chunks,
+                up_codes=self.up_codes,
+                up_sc=self.up_sc,
+                dn_codes=self.dn_codes,
+                dn_sc=self.dn_sc,
+                expert_norm=self.expert_norm,
+                eps=self.eps,
+                dge="auto",
+                nbuf=4,
+                nconv=2,
+                scalar_scale=True,
+                tile_mode="1d",
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
 
         from .kernels.moe_tkg_mx import ergo_moe_tkg_mx_kernel
 
