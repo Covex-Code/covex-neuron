@@ -169,12 +169,12 @@ def test_loop_bound_is_the_same_on_both_ranks_and_covers_every_row(per_thread_gr
         torch.testing.assert_close(results[rank][0].float(), narrow[rank][0].float(), atol=2e-2, rtol=2e-2)
 
 
-def test_large_batch_with_the_bound_runs_in_calls_of_few_rows(per_thread_groups, monkeypatch):
-    """A call with too many query rows gives NaN with the loop bound (kernel finding, see the constant in attention.py), so the
-    model splits the batch. The limits are lowered here (4 rows x 2 heads gathered at 2 ranks = 8 query rows, limit 6, calls of
-    2 rows). The output, and the K / V the step writes, must equal the unsplit old path."""
+def test_large_batch_drops_bound_to_keep_one_batch_sharded_call(per_thread_groups, monkeypatch):
+    """Once a call hits _BOUND_Q_ROWS_LIMIT query rows (128 -> 16 rows at DCP 8), passing max_context_len
+    gives NaN in nkilib 2.34, while splitting into 14-row calls breaks LNC2 batch-sharding and multiplies
+    DCP collectives 3-5x. The model therefore omits max_context_len and keeps one batch-sharded call.
+    Here the limit is lowered to 6 (4 rows x 2 gathered heads = 8 >= 6)."""
     monkeypatch.setattr(attention_mod, "_BOUND_Q_ROWS_LIMIT", 6)
-    monkeypatch.setattr(attention_mod, "_BOUND_CALL_ROWS", 2)
     priors = [30, 61, 100, 7]
     case = _case(priors, 1)
     old = _run(case)
@@ -184,14 +184,14 @@ def test_large_batch_with_the_bound_runs_in_calls_of_few_rows(per_thread_groups,
     flat = _run(case, wide_table=wide)
     for rank in range(W):
         calls = flat[rank][1]
-        assert len(calls) == 2 and all(c["max_context_len"] is not None for c in calls)
+        assert len(calls) == 1 and calls[0]["max_context_len"] is None
         torch.testing.assert_close(flat[rank][0].float(), old[rank][0].float(), atol=2e-2, rtol=2e-2)
         assert torch.equal(flat[rank][2].k_cache, old[rank][2].k_cache)
         assert torch.equal(flat[rank][2].v_cache, old[rank][2].v_cache)
-    # at the real limits the same batch is one call
+    # at the real limit (8 < 128) the same batch keeps one call WITH the bound
     monkeypatch.setattr(attention_mod, "_BOUND_Q_ROWS_LIMIT", 128)
-    monkeypatch.setattr(attention_mod, "_BOUND_CALL_ROWS", 8)
-    assert len(_run(case, wide_table=wide)[0][1]) == 1
+    calls = _run(case, wide_table=wide)[0][1]
+    assert len(calls) == 1 and calls[0]["max_context_len"] is not None
 
 
 def test_table_that_is_not_a_whole_number_of_tiles_gets_no_bound(per_thread_groups, monkeypatch):

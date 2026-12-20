@@ -50,9 +50,10 @@ _DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (
 _FLASH_ROUND_SLOTS = 2 * 8192
 # nkilib 2.34 attention_block_tkg with CP and the loop bound (max_context_len): a call with 128 or more query rows (rows x the 8 heads
 # gathered over the DCP group, so 16 rows at DCP 8) returns NaN, while up to 14 rows (112 query rows, verified in W=8 multi-rank sim
-# and trn2 BIRSim) and the same call without the bound are right. Larger batches run in even chunks capped at _BOUND_CALL_ROWS.
+# and trn2 BIRSim) and the same call without the bound are right. For >= 128 query rows (e.g. DSpark 32/64 verify rows), splitting
+# into 14-row calls breaks LNC2 batch-sharding and multiplies DCP collectives 3-5x (slower on Trn2 even at 256K ctx); keep one
+# batch-sharded call without max_context_len instead.
 _BOUND_Q_ROWS_LIMIT = 128
-_BOUND_CALL_ROWS = 14
 # Global-layer prefill with a packed FP8 KV cache. On trn2 the KV-parallel segmented
 # kernel's packed-FP8 read gave a degenerate first token for every prompt past the
 # first 256 tokens (2026-12-13), while the same kernel on a BF16 cache is correct.
@@ -990,13 +991,13 @@ class ErgoAttention(nn.Module):
         # chunks are independent and their outputs ([rows, hidden] each) concatenate in row order. A block of
         # S tokens per request is chunked by requests with the same rule (s_active = S).
         chunks = [B]
-        if rows or block:
+        if rows or block or self.dcp_size > 1:
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         masks = None
         owner_k = ctx_bound = None
         # VLLM_NEURON_ERGO_DECODE_FLAT: a one-token row (plain decode, or a verify block run as rows) reads the full-width
         # table with the prior mask built on the chip from its own filled-slot count, and the flash loop stops after the
-        # tiles the longest row fills. The graph no longer depends on the context bucket.
+        # tiles the longest row fills (for calls below _BOUND_Q_ROWS_LIMIT). The graph no longer depends on the context bucket.
         flat = self.dcp_size > 1 and S == 1 and not block and decode_flat()
         if self.dcp_size > 1:
             assert S == 1 or block, "DCP decode takes one token per row"
@@ -1005,15 +1006,9 @@ class ErgoAttention(nn.Module):
             elif flat:
                 pos_k, owner_k, bound = self._dcp_flat_state(positions, attn_metadata, B, S, block_size)
                 if s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
-                    ctx_bound = bound
                     heads = self.num_heads_per_rank * self.dcp_size
-                    if max(chunks) * heads >= _BOUND_Q_ROWS_LIMIT:
-                        # The kernel's loop bound gives NaN once a call holds 128 query rows (see the note at the constant):
-                        # split into the largest even chunks <= _BOUND_CALL_ROWS that stay below _BOUND_Q_ROWS_LIMIT.
-                        step = min(_BOUND_CALL_ROWS, max(1, (_BOUND_Q_ROWS_LIMIT - 1) // heads))
-                        if step >= 2 and step % 2 == 1:
-                            step -= 1
-                        chunks = [step] * (B // step) + ([B % step] if B % step else [])
+                    if max(chunks) * heads < _BOUND_Q_ROWS_LIMIT:
+                        ctx_bound = bound
             else:
                 mask = self._dcp_decode_mask(positions, attn_metadata, B, S, block_size, s_prior)
             if not flat:
