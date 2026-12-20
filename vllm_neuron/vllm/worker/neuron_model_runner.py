@@ -11271,8 +11271,31 @@ class NeuronModelRunner(
 
         partial_prefill_req_ids = set()
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        scheduled_spec_tokens = (
+            getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+        )
+        # Prefer the scheduler's snapshot of num_output_tokens for cached/resumed
+        # requests (and 0 for newly admitted requests). Under async scheduling,
+        # the async-output thread may concurrently extend req_state.output_token_ids
+        # while the current step is executing; reading the live req_state.num_tokens
+        # can inflate num_tokens past num_computed + num_scheduled when draft counts
+        # vary across steps (d_t < accepted_{t-1}), falsely discarding a decode step's
+        # output and permanently leaking AsyncScheduler.num_output_placeholders.
+        cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        cached_num_outputs: dict[str, int] | None = None
+        if cached_reqs is not None and getattr(cached_reqs, "req_ids", None):
+            cached_num_outputs = dict(
+                zip(cached_reqs.req_ids, cached_reqs.num_output_tokens)
+            )
+        scheduled_new = getattr(scheduler_output, "scheduled_new_reqs", None)
+        new_req_ids = {r.req_id for r in scheduled_new} if scheduled_new else None
+
         for req_id in req_ids:
             if req_id not in self.requests:
+                continue
+            # A request with scheduled speculative draft tokens is decoding/verifying,
+            # never an intermediate chunked-prefill step.
+            if scheduled_spec_tokens.get(req_id):
                 continue
             req_index = self.input_batch.req_id_to_index.get(req_id)
             if req_index is None:
@@ -11280,7 +11303,16 @@ class NeuronModelRunner(
             req_state = self.requests[req_id]
             num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
             num_scheduled = num_scheduled_tokens.get(req_id, 0)
-            num_tokens = getattr(req_state, "num_tokens", req_state.num_prompt_tokens)
+            if cached_num_outputs is not None and req_id in cached_num_outputs:
+                num_tokens = (
+                    req_state.num_prompt_tokens + cached_num_outputs[req_id]
+                )
+            elif new_req_ids is not None and req_id in new_req_ids:
+                num_tokens = req_state.num_prompt_tokens
+            else:
+                num_tokens = getattr(
+                    req_state, "num_tokens", req_state.num_prompt_tokens
+                )
             if num_computed + num_scheduled < num_tokens:
                 partial_prefill_req_ids.add(req_id)
 
@@ -11663,9 +11695,16 @@ class NeuronModelRunner(
                 # Update counters in numpy arrays
                 self.input_batch.num_tokens_no_spec[req_idx] = end_idx
 
-            # Update request state
+            # Update request state. Under async spec decode, _update_states()
+            # optimistically appends [-1] * prev_num_draft_len placeholders before
+            # the previous step's async output materializes on the output thread;
+            # strip those trailing placeholders first so output_token_ids neither
+            # traps -1s in the middle nor inflates req_state.num_tokens.
             if req_id in self.requests:
-                self.requests[req_id].output_token_ids.extend(tokens)
+                out_ids = self.requests[req_id].output_token_ids
+                while out_ids and out_ids[-1] == -1:
+                    out_ids.pop()
+                out_ids.extend(tokens)
 
         logger.debug(
             "Updated batch state with %s total tokens",
