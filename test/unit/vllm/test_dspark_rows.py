@@ -504,3 +504,78 @@ def test_switch_off_keeps_the_jobs_as_they_were():
         {"num_tokens": 64, "num_reqs": 8, "attn_metadata": {"tokens": 64, "reqs": 8, "ctx": 8192, "layout_rows": None}},
         {"num_tokens": 8, "num_reqs": 1, "attn_metadata": {"tokens": 8, "reqs": 1, "ctx": 4096, "layout_rows": None}},
     ]
+
+
+# --- adaptive proportional-fair row sharing ------------------------------------------------------------------
+
+
+def test_share_rows_adaptive_equal_probs_water_fills():
+    """Equal p_accept reduces to exact round-robin water-filling (no greedy dump onto top slots)."""
+    assert dr.share_rows_adaptive([7] * 4, 10, [0.7] * 4) == [3, 3, 2, 2]
+    # 24 requests, 40 free rows: 16 requests get 2 drafts and 8 get 1 (not [7, 7, 5, 1*21]).
+    got = dr.share_rows_adaptive([7] * 24, 40, [0.7] * 24)
+    assert got == [2] * 16 + [1] * 8
+
+
+def test_share_rows_adaptive_matches_brute_force_proportional_fairness():
+    """For free >= eligible, share_rows_adaptive exactly maximizes sum_i log(E_i(d_i)) subject to d_i >= 1."""
+    import math
+
+    caps = [7, 7, 7, 7]
+    probs = [0.95, 0.80, 0.50, 0.15]
+
+    def objective(drafts):
+        total = 0.0
+        for d, p in zip(drafts, probs):
+            e = 1.0 + sum(p**j for j in range(1, d + 1))
+            total += math.log(e)
+        return total
+
+    for free in (4, 8, 12, 16, 20):
+        got = dr.share_rows_adaptive(caps, free, probs)
+        assert all(d >= 1 for d in got)
+        assert sum(got) == free
+        best = max(
+            (
+                objective(cand)
+                for cand in itertools.product(range(1, 8), repeat=4)
+                if sum(cand) == free
+            )
+        )
+        assert objective(got) == pytest.approx(best, abs=1e-12)
+        # Hot request gets strictly more drafts than cold request once budget exceeds floor.
+        if free >= 8:
+            assert got[0] > got[3]
+
+
+def test_share_rows_adaptive_properties():
+    """Invariants across caps, free budgets, and heterogeneous probabilities."""
+    probs = [0.92, 0.70, 0.45, 0.10]
+    for caps in itertools.product([0, 1, 3, 7], repeat=4):
+        elig = sum(1 for c in caps if c > 0)
+        for free in range(0, 30):
+            got = dr.share_rows_adaptive(list(caps), free, probs)
+            assert all(0 <= g <= c for g, c in zip(got, caps))
+            assert sum(got) == min(free, sum(caps))
+            if free >= elig:
+                assert all(g >= 1 for g, c in zip(got, caps) if c > 0)
+            else:
+                assert all(g <= 1 for g in got)
+            # For equal caps, higher p_accept never receives fewer drafts.
+            for (g1, c1, p1), (g2, c2, p2) in itertools.combinations(
+                list(zip(got, caps, probs)), 2
+            ):
+                if c1 == c2 and p1 >= p2:
+                    assert g1 >= g2
+
+
+def test_plan_step_with_p_accept_respects_budget_and_favors_hot():
+    p_accept = [0.10, 0.95, 0.20, 0.90]
+    rank = [1, 3, 2, 0]
+    # 4 reqs, bucket 4, graph 16 -> free = 12 draft rows.
+    plan = dr.plan_step([7] * 4, K, (16,), (4,), rank=rank, p_accept=p_accept)
+    assert plan is not None
+    assert plan.graph_rows == 16 and plan.padded_reqs == 4
+    assert sum(plan.drafts) == 12
+    assert all(d >= 1 for d in plan.drafts)
+    assert plan.drafts[1] >= plan.drafts[3] > plan.drafts[2] >= plan.drafts[0]

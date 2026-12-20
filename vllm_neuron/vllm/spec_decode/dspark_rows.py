@@ -124,6 +124,81 @@ def share_rows(caps: Sequence[int], free: int) -> list[int]:
     return out
 
 
+def share_rows_adaptive(
+    caps: Sequence[int],
+    free: int,
+    p_accept: Sequence[float],
+) -> list[int]:
+    """Share free draft rows across requests via proportional-fair marginal utility.
+
+    Each request i has an estimated per-token geometric acceptance probability
+    p_accept[i] in (0, 1), so giving it d drafts yields expected committed tokens
+    E_i(d) = 1 + sum_{j=1..d} p_i^j.
+
+    1. When free covers at least one draft per eligible request (caps[i] > 0), every
+       eligible request starts with a 1-draft floor. That prevents bandit starvation, preserves
+       tail per-user latency (P90 tok/s/user), and keeps acceptance estimates fresh every step.
+    2. Remaining rows are assigned greedily to maximize the concave proportional-fairness
+       objective sum_i log(E_i(d_i)): each marginal step picks the uncapped request with the
+       largest relative gain log(1 + p_i^(d_i + 1) / E_i(d_i)) (equivalently largest
+       p_i^(d_i + 1) / E_i(d_i)), breaking ties by input order (rank order).
+
+    When all p_accept[i] are equal, this reduces to exact round-robin water-filling.
+
+    Example:
+        >>> share_rows_adaptive([7, 7, 7, 7], 10, [0.7, 0.7, 0.7, 0.7])
+        [3, 3, 2, 2]
+        >>> share_rows_adaptive([7, 7, 7, 7], 10, [0.95, 0.90, 0.20, 0.20])
+        [4, 4, 1, 1]
+    """
+    caps = [max(0, int(c)) for c in caps]
+    free = max(0, int(free))
+    n = len(caps)
+    out = [0] * n
+    if n == 0 or free == 0:
+        return out
+    if sum(caps) <= free:
+        return list(caps)
+
+    probs = [min(0.99, max(0.01, float(p))) for p in p_accept]
+    exp_tok = [1.0] * n
+    next_pow = list(probs)
+    left = free
+
+    # Pass 1: 1-draft exploration / P90-fairness floor when budget allows.
+    eligible = [i for i, c in enumerate(caps) if c > 0]
+    if len(eligible) <= left:
+        for i in eligible:
+            out[i] = 1
+            exp_tok[i] += next_pow[i]
+            next_pow[i] *= probs[i]
+        left -= len(eligible)
+    else:
+        for i in eligible[:left]:
+            out[i] = 1
+        return out
+
+    # Pass 2: exact concave maximization of sum_i log(E_i(d_i)).
+    while left > 0:
+        best_i = -1
+        best_gain = -1.0
+        for i in range(n):
+            if out[i] >= caps[i]:
+                continue
+            gain = next_pow[i] / exp_tok[i]
+            if gain > best_gain:
+                best_gain = gain
+                best_i = i
+        if best_i < 0:
+            break
+        out[best_i] += 1
+        exp_tok[best_i] += next_pow[best_i]
+        next_pow[best_i] *= probs[best_i]
+        left -= 1
+
+    return out
+
+
 @dataclass(frozen=True)
 class RowPlan:
     """What one verify step does: the graph's row count, the request bucket, and each request's drafts."""
@@ -143,6 +218,7 @@ def plan_step(
     graphs: Sequence[int],
     buckets: Sequence[int],
     rank: Sequence[int] | None = None,
+    p_accept: Sequence[float] | None = None,
 ) -> RowPlan | None:
     """Plan a verify step: how many drafts each request takes, and which graph runs it. None = plain decode step.
 
@@ -182,7 +258,12 @@ def plan_step(
     if free < 1:
         return None
     order = list(rank) if rank is not None else list(range(n))
-    given = share_rows([caps[i] for i in order], free)
+    if p_accept is not None:
+        given = share_rows_adaptive(
+            [caps[i] for i in order], free, [p_accept[i] for i in order]
+        )
+    else:
+        given = share_rows([caps[i] for i in order], free)
     drafts = [0] * n
     for i, d in zip(order, given):
         drafts[i] = d

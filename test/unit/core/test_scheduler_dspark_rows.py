@@ -347,3 +347,142 @@ def test_drafts_cut_for_a_request_the_step_leaves_out_come_back(model_dirs, rows
         assert len(s.requests[r].spec_token_ids) == K, (r, s.requests[r].spec_token_ids)
     for r in out.num_scheduled_tokens:  # the ones that ran gave their drafts to the step
         assert not s.requests[r].spec_token_ids
+
+
+def test_adaptive_rows_shifts_budget_to_hot_requests_with_floor_and_async_updates(
+    model_dirs, monkeypatch
+):
+    """8 requests share 24 free draft rows (graph 32, bucket 8): 4 hot (good=7) and 4 cold (good=0).
+
+    Verifies that:
+    1. _update_rows_acceptance tracks acceptance accurately and concentrates extra drafts on hot requests.
+    2. Cold requests still keep the 1-draft floor every step (zero starvation).
+    3. Even under async pipelining (schedule step t before update_from_output(t-1)), p_accept converges
+       cleanly and every request finishes with exact plain-decode output.
+    """
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "32")  # bucket 8 -> 24 free draft rows
+    s = make_scheduler(model_dirs)
+    hot = [f"h{i}" for i in range(4)]
+    cold = [f"c{i}" for i in range(4)]
+    ids = cold + hot  # put cold first to ensure ranking isn't accidental FCFS order
+    good = {r: (K if r in hot else 0) for r in ids}
+    toy = Toy(s, good)
+    for i, rid in enumerate(ids):
+        toy.add(rid, 40 + i, 120)
+    toy.run(lambda: len([b for b in toy.by_req if len(b) == 8]) >= 8)
+    assert toy.fault == []
+    full = [b for b in toy.by_req if len(b) == 8]
+    # After 4 steps of feedback, hot requests should receive >= 4 drafts while cold stay at 1.
+    for b in full[4:]:
+        assert sum(b.values()) == 24
+        for r in hot:
+            assert b[r] >= 4, (r, b)
+        for r in cold:
+            assert b[r] == 1, (r, b)
+    toy.run(toy.done(*ids))
+    assert toy.fault == []
+    for i, rid in enumerate(ids):
+        toy.expect_plain(rid, 40 + i, 120)
+
+
+def test_share_verify_rows_excludes_async_max_tokens_lookahead_requests(
+    model_dirs, monkeypatch
+):
+    """A request skipped by base Scheduler's async max_tokens lookahead must not steal verify rows."""
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "32")  # bucket 8 -> 24 free draft rows
+    s = make_scheduler(model_dirs)
+    toy = Toy(s)
+    ids = [f"m{i}" for i in range(8)]
+    for i, rid in enumerate(ids):
+        toy.add(rid, 40 + i, 120)
+    toy.run(lambda: len([b for b in toy.by_req if len(b) == 8]) >= 2)
+
+    # Simulate 2 requests sitting at base Scheduler.schedule()'s async max_tokens lookahead:
+    # placeholders > 0 and num_computed + 2 - placeholders >= prompt + max_tokens.
+    for rid in ("m0", "m1"):
+        req = s.requests[rid]
+        req.num_output_placeholders = 4
+        req.num_computed_tokens = req.num_prompt_tokens + req.max_tokens + 2
+        req.spec_token_ids = [-1] * K
+
+    out = s.schedule()
+    scheduled_ids = set(out.num_scheduled_tokens)
+    assert "m0" not in scheduled_ids and "m1" not in scheduled_ids
+    assert len(scheduled_ids) == 6
+    # All 6 active requests share the full 24 free draft rows (bucket 8, graph 32) — 0 rows wasted.
+    total_drafts = sum(len(out.scheduled_spec_decode_tokens.get(r, ())) for r in scheduled_ids)
+    assert total_drafts == 24, out.scheduled_spec_decode_tokens
+    # The skipped requests kept their spec_token_ids untouched.
+    assert len(s.requests["m0"].spec_token_ids) == K
+    assert len(s.requests["m1"].spec_token_ids) == K
+
+
+def test_adaptive_rows_pipelined_async_tracks_acceptance_accurately(
+    model_dirs, monkeypatch
+):
+    """Depth-2 async pipelining on NeuronAsyncScheduler: schedule(t) runs before update_from_output(t-1).
+
+    The previous 1-bit whole-block heuristic misranked under async scheduling because
+    num_output_tokens had not yet been updated for step t-1. _update_rows_acceptance reads
+    (scheduled_spec_decode_tokens, sampled_token_ids) directly when step t-1 completes, so
+    hot requests still get >= 4 drafts while cold requests hold the 1-draft floor.
+    """
+    from vllm_neuron.vllm.core.scheduler import NeuronAsyncScheduler
+
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "32")  # bucket 8 -> 24 free draft rows
+    base_s = make_scheduler(model_dirs)
+    base_s.vllm_config.scheduler_config.async_scheduling = True
+    s = NeuronAsyncScheduler(
+        vllm_config=base_s.vllm_config,
+        kv_cache_config=base_s.kv_cache_config,
+        structured_output_manager=base_s.structured_output_manager,
+        block_size=base_s.block_size,
+    )
+    hot = [f"ah{i}" for i in range(4)]
+    cold = [f"ac{i}" for i in range(4)]
+    ids = cold + hot
+    good = {r: (K if r in hot else 0) for r in ids}
+
+    for i, rid in enumerate(ids):
+        s.add_request(make_request(rid, prompt(100 + i, 40 + i), 200))
+
+    def _fake_mro(out):
+        req_ids = list(out.num_scheduled_tokens)
+        drafts = out.scheduled_spec_decode_tokens or {}
+        sampled = []
+        for rid in req_ids:
+            d = len(drafts.get(rid, ()))
+            a = min(d, good[rid])
+            sampled.append([10 + j for j in range(a + 1)])
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={r: i for i, r in enumerate(req_ids)},
+            sampled_token_ids=sampled,
+        )
+
+    # Admit all 8 requests synchronously first so all 8 are decoding together.
+    while not (
+        len(s.running) == 8 and all(not s._is_prefill_request(r) for r in s.running)
+    ):
+        out = s.schedule()
+        s.update_from_output(out, _fake_mro(out))
+
+    # Run 10 depth-2 pipelined async steps: schedule(t+1) BEFORE update_from_output(t).
+    prev_out = s.schedule()
+    history = []
+    for _ in range(10):
+        cur_out = s.schedule()
+        s.update_from_output(prev_out, _fake_mro(prev_out))
+        history.append(
+            {r: len((cur_out.scheduled_spec_decode_tokens or {}).get(r, ())) for r in ids}
+        )
+        prev_out = cur_out
+    s.update_from_output(prev_out, _fake_mro(prev_out))
+
+    # By step 4+ of pipelined async decode, hot requests receive >= 4 drafts and cold stay at 1.
+    for snap in history[4:]:
+        assert sum(snap.values()) == 24, snap
+        for r in hot:
+            assert snap[r] >= 4, (r, snap)
+        for r in cold:
+            assert snap[r] == 1, (r, snap)

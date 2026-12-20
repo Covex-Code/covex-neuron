@@ -424,7 +424,7 @@ class NeuronScheduler(Scheduler):
         # (self._rows_graphs is set above, before the decode holdback flag that depends on it.)
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
-        self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
+        self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_drafted_at before)
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -1815,6 +1815,8 @@ class NeuronScheduler(Scheduler):
                     grammar.rollback(len(jf_tokens))
 
         result = super().update_from_output(scheduler_output, model_runner_output)
+        if self._rows_graphs and scheduler_output.scheduled_spec_decode_tokens:
+            self._update_rows_acceptance(scheduler_output, model_runner_output)
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -3894,53 +3896,125 @@ class NeuronScheduler(Scheduler):
             )
         return scheduler_output
 
+    # Decayed geometric-MLE acceptance estimator for adaptive verify-row sharing.
+    # Prior mean 2.1 / (2.1 + 0.9) = 0.70; decay 0.80 gives a ~3-step half-life so
+    # per-request allocation tracks hot/cold stretches without 1-step jitter.
+    _ROWS_ACC_DECAY = 0.80
+    _ROWS_PRIOR_ALPHA = 2.1
+    _ROWS_PRIOR_BETA = 0.9
+    _ROWS_P_MIN = 0.05
+    _ROWS_P_MAX = 0.98
+    _ROWS_IDLE_DRIFT = 0.02
+
+    def _update_rows_acceptance(self, scheduler_output, model_runner_output) -> None:
+        """Update per-request geometric acceptance estimates from a completed verify step.
+
+        Reads the step's scheduled draft counts and the worker's materialized sampled
+        tokens directly, so the estimate is exact under both sync and async scheduling.
+        """
+        sampled = getattr(model_runner_output, "sampled_token_ids", None)
+        id_to_idx = getattr(model_runner_output, "req_id_to_index", None)
+        if not sampled or not id_to_idx:
+            return
+        decay = self._ROWS_ACC_DECAY
+        prior_a = self._ROWS_PRIOR_ALPHA
+        prior_b = self._ROWS_PRIOR_BETA
+        for req_id, spec_toks in scheduler_output.scheduled_spec_decode_tokens.items():
+            d = len(spec_toks)
+            if d <= 0:
+                continue
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            req_idx = id_to_idx.get(req_id)
+            if req_idx is None or req_idx >= len(sampled):
+                continue
+            gen = sampled[req_idx]
+            if not gen:
+                continue
+            # Geometric likelihood with right-censoring at d:
+            # acc successes followed by 1 failure if acc < d, else acc successes.
+            acc = max(0, min(d, len(gen) - 1))
+            rej = 1.0 if acc < d else 0.0
+            a = getattr(request, "_rows_acc_a", prior_a)
+            b = getattr(request, "_rows_acc_b", prior_b)
+            request._rows_acc_a = a * decay + acc
+            request._rows_acc_b = b * decay + rej
+
+    def _rows_p_accept(self, request: Request) -> float:
+        """Estimated per-token draft acceptance probability for ``request``."""
+        a = getattr(request, "_rows_acc_a", self._ROWS_PRIOR_ALPHA)
+        b = getattr(request, "_rows_acc_b", self._ROWS_PRIOR_BETA)
+        total = a + b
+        p = a / total if total > 0.0 else 0.70
+        return min(self._ROWS_P_MAX, max(self._ROWS_P_MIN, p))
+
+    @staticmethod
+    def _at_async_max_tokens_lookahead(request: Request) -> bool:
+        """True when base Scheduler.schedule() will skip ``request`` at its max_tokens lookahead."""
+        return (
+            request.num_output_placeholders > 0
+            and request.num_computed_tokens + 2 - request.num_output_placeholders
+            >= request.num_prompt_tokens + request.max_tokens
+        )
+
     def _share_verify_rows(self) -> None:
         """Cut each decoding request's drafts to its share of the verify rows (VLLM_NEURON_DSPARK_ROWS).
 
         Runs before the base scheduler on a step whose running requests all decode. The drafts are the ones the
         drafter proposed after the last step (``spec_token_ids``); the base scheduler then schedules a request's
         anchor and the drafts left, so the step's rows are the plan's. Drafts cut here are dropped (the drafter
-        proposes anew after the step). A request whose last block accepted every draft ranks first. When the plan
-        gives no request a draft, every request's drafts go and the step is a plain decode step.
+        proposes anew after the step). Requests are allocated via proportional-fair marginal utility using each
+        request's decayed geometric acceptance estimate (``_update_rows_acceptance``), with ties broken by longest
+        time since last drafted so no request starves. Requests that base ``Scheduler.schedule()`` will skip on
+        this step due to the async ``max_tokens`` lookahead are excluded so they never steal draft rows from
+        active decoding requests.
         """
         self._rows_cut = []
         running = list(self.running)
         if not running or any(self._is_prefill_request(r) for r in running):
             return
-        avail = [len(r.spec_token_ids or ()) for r in running]
+        eligible = [r for r in running if not self._at_async_max_tokens_lookahead(r)]
+        if not eligible:
+            return
+        avail = [len(r.spec_token_ids or ()) for r in eligible]
         if not any(avail):
             return
-        # Rank: the requests whose last block was accepted whole first, then the requests that had no block yet,
-        # then the rest, the one drafted longest ago first (so no request starves behind others that keep missing).
         self._rows_clock += 1
-        keys = []
-        for i, r in enumerate(running):
-            last = getattr(r, "_rows_last", None)  # (drafts sent, outputs before the step, step of the last draft)
-            if last is None:
-                keys.append((1, -1, i))
-                continue
-            sent, outputs, drafted_at = last
-            whole = sent > 0 and r.num_output_tokens - outputs - 1 == sent
-            keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
-        rank = sorted(range(len(running)), key=keys.__getitem__)
+        p_accept = [self._rows_p_accept(r) for r in eligible]
+        keys = [
+            (-p_accept[i], getattr(r, "_rows_drafted_at", -1), i)
+            for i, r in enumerate(eligible)
+        ]
+        rank = sorted(range(len(eligible)), key=keys.__getitem__)
         plan = dspark_rows.plan_step(
-            avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
+            avail,
+            self.num_spec_tokens,
+            self._rows_graphs,
+            self.num_seqs_buckets,
+            rank,
+            p_accept=p_accept,
         )
-        drafts = plan.drafts if plan is not None else (0,) * len(running)
+        drafts = plan.drafts if plan is not None else (0,) * len(eligible)
         self._rows_cut = []
-        for r, d in zip(running, drafts):
-            before = getattr(r, "_rows_last", None)
+        drift = self._ROWS_IDLE_DRIFT
+        prior_a = self._ROWS_PRIOR_ALPHA
+        prior_b = self._ROWS_PRIOR_BETA
+        for r, d in zip(eligible, drafts):
+            before = getattr(r, "_rows_drafted_at", -1)
             if d < len(r.spec_token_ids or ()):
                 self._rows_cut.append((r, list(r.spec_token_ids), before))
             r.spec_token_ids = list(r.spec_token_ids)[:d]
-            r._rows_last = (
-                d,
-                r.num_output_tokens,
-                self._rows_clock if d > 0 else (before[2] if before else -1),
-            )
+            if d > 0:
+                r._rows_drafted_at = self._rows_clock
+            elif hasattr(r, "_rows_acc_a"):
+                # Gently drift an undrafted request back toward the prior so it
+                # gets re-probed if it later enters a high-acceptance stretch.
+                r._rows_acc_a = (1.0 - drift) * r._rows_acc_a + drift * prior_a
+                r._rows_acc_b = (1.0 - drift) * r._rows_acc_b + drift * prior_b
         if plan is None:
             self.rows_stats["plain_steps"] += 1
-            self.rows_stats["plain_rows"] += len(running)
+            self.rows_stats["plain_rows"] += len(eligible)
         else:
             self.rows_stats["spec_steps"] += 1
 
@@ -3953,11 +4027,11 @@ class NeuronScheduler(Scheduler):
         not move, so the whole proposal is still valid; its rank record goes back too, since no block was sent.
         """
         scheduled = scheduler_output.num_scheduled_tokens
-        for r, drafts, last in self._rows_cut:
+        for r, drafts, drafted_at in self._rows_cut:
             if r.request_id in scheduled or r.request_id not in self.requests or r.status != RequestStatus.RUNNING:
                 continue
             r.spec_token_ids = drafts
-            r._rows_last = last
+            r._rows_drafted_at = drafted_at
         self._rows_cut = []
 
     def _drafting_slots(self) -> int:
