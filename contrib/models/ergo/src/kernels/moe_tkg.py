@@ -37,7 +37,8 @@ from . import expert_fp8_dtype
 P = 128         # partitions / PE rows
 
 
-CT = 32          # PE column tile width (T <= 32 tokens per tile)
+CT = 32          # PE column tile width for T <= 32 (4 quarters per PSUM bank)
+CT_MAX = 64      # PE column tile width for 33..64 (2 halves per PSUM bank, 8 banks for H=8192)
 CT_N = 512       # moving columns per matmul = one 2 KB fp32 PSUM bank
 UP_G = 4         # H tiles per up-weight DMA
 
@@ -80,7 +81,8 @@ def ergo_moe_tkg_ctl_kernel(
     ``[2, E, T, H]`` in HBM.
 
     Args:
-        x: bf16 ``[T, H]`` tokens, T <= 32.
+        x: bf16 ``[T, H]`` tokens, T <= 64 (uses 32-col PE tiles for T <= 32 and
+            64-col PE tiles with all 8 PSUM banks for 33 <= T <= 64).
         up_weight: FP8 bits ``[E, H, I]``; up_scale: fp32 ``[E, I]``.
         down_weight: FP8 bits ``[E, I, H]``.
         dge: how the weight DMAs inside the loop get their descriptors: "auto"
@@ -104,12 +106,14 @@ def ergo_moe_tkg_ctl_kernel(
     HT, IT = H // P, Ih // P
     NQ = Ih // CT_N
     HQ = H // CT_N
-    QB = P // CT
+    ct = CT if T <= CT else CT_MAX
+    QB = P // ct
+    up_banks = (NQ + QB - 1) // QB
+    dn_banks = (HQ + QB - 1) // QB
     fused = down_scale is not None
-    assert T <= CT and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0, (
-        f"moe_tkg shape limits: (1) T={T} <= CT={CT}; (2) NQ={NQ} (= I/n_shards/{CT_N}, I={I}, n_shards={n_shards}) "
-        f"<= QB={QB}; (3) HQ={HQ} (= H/{CT_N}, H={H}) divisible by QB={QB} (the tiny test model's hidden size 512 "
-        f"fails this term; Ergo's 8192 and the 2048 tiny model hold); (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
+    assert T <= CT_MAX and up_banks <= 8 and dn_banks <= 8 and HT % UP_G == 0, (
+        f"moe_tkg shape limits: (1) T={T} <= CT_MAX={CT_MAX}; (2) up_banks={up_banks} (NQ={NQ}, QB={QB}) <= 8; "
+        f"(3) dn_banks={dn_banks} (HQ={HQ}, QB={QB}) <= 8; (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
     )
     if fused:
         assert expert_norm is not None and comb is not None and H % n_shards == 0
@@ -165,7 +169,7 @@ def ergo_moe_tkg_ctl_kernel(
         nisa.tensor_copy(dst=cur, src=ids_sb.select(1, i))
         nisa.dma_copy(dst=usb, src=up_scale.ap(pattern=[[0, T], [1, Ih]], offset=s * Ih,
                                                scalar_offset=cur, indirect_dim=0))
-        ps_up = nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum)
+        ps_up = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(up_banks)]
         for g in range(HT // UP_G):
             buf = wu[g % nbuf]
             nisa.dma_copy(
@@ -177,31 +181,33 @@ def ergo_moe_tkg_ctl_kernel(
             for jj in range(UP_G):
                 j = g * UP_G + jj
                 for q in range(NQ):
-                    nisa.nc_matmul(dst=ps_up[q * CT:q * CT + T, 0:CT_N], stationary=xT[0:P, j, 0:T],
+                    b, p0 = q // QB, (q % QB) * ct
+                    nisa.nc_matmul(dst=ps_up[b][p0:p0 + T, 0:CT_N], stationary=xT[0:P, j, 0:T],
                                    moving=buf[0:P, jj, q * CT_N:(q + 1) * CT_N],
-                                   tile_position=(0, q * CT), tile_size=(P, CT))
+                                   tile_position=(0, p0), tile_size=(P, ct))
         for q in range(NQ):
+            b, p0 = q // QB, (q % QB) * ct
             cols = slice(q * CT_N, (q + 1) * CT_N)
-            nisa.tensor_tensor(dst=hpre[0:T, cols], data1=ps_up[q * CT:q * CT + T, 0:CT_N],
+            nisa.tensor_tensor(dst=hpre[0:T, cols], data1=ps_up[b][p0:p0 + T, 0:CT_N],
                                data2=usb[0:T, cols], op=nl.multiply)
         nisa.activation(dst=hpre, op=nl.relu, data=hpre)
         nisa.activation(dst=h, op=nl.square, data=hpre)
         _transpose_tiles(hT, h, ident, IT, T)
 
-        ps_dn = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(HQ // QB)]
+        ps_dn = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(dn_banks)]
         for it in range(IT):
             buf = wd[it % nbuf]
             nisa.dma_copy(dst=buf, src=dn_w.ap(pattern=[[H, P], [1, H]], offset=(s * Ih + it * P) * H,
                                                scalar_offset=cur, indirect_dim=0),
                           dge_mode=mode, engine=engines[it % 2])
             for k in range(HQ):
-                q = k % QB
-                nisa.nc_matmul(dst=ps_dn[k // QB][q * CT:q * CT + T, 0:CT_N], stationary=hT[0:P, it, 0:T],
+                b, p0 = k // QB, (k % QB) * ct
+                nisa.nc_matmul(dst=ps_dn[b][p0:p0 + T, 0:CT_N], stationary=hT[0:P, it, 0:T],
                                moving=buf[0:P, k * CT_N:(k + 1) * CT_N],
-                               tile_position=(0, q * CT), tile_size=(P, CT))
+                               tile_position=(0, p0), tile_size=(P, ct))
         for k in range(HQ):
-            q = k % QB
-            nisa.tensor_copy(dst=y[0:T, k * CT_N:(k + 1) * CT_N], src=ps_dn[k // QB][q * CT:q * CT + T, 0:CT_N])
+            b, p0 = k // QB, (k % QB) * ct
+            nisa.tensor_copy(dst=y[0:T, k * CT_N:(k + 1) * CT_N], src=ps_dn[b][p0:p0 + T, 0:CT_N])
 
         if fused:
             # Half-H LNC2 reduce-scatter + down_scale + RMSNorm + expert_norm + routing weight + accumulate.

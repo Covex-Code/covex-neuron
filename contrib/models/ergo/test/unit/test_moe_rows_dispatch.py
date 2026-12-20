@@ -36,15 +36,15 @@ def _path(T, rows_kernel, monkeypatch):
     return calls[0]
 
 
-@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (33, "tkg_chunks"), (128, "tkg_chunks"),
+@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (64, "tkg"), (65, "tkg_chunks"), (128, "tkg_chunks"),
                                       (129, "blocksparse"), (256, "blocksparse"), (257, "blocksparse"), (2048, "blocksparse")])
 def test_switch_off_keeps_todays_dispatch(T, expect, monkeypatch):
     assert _path(T, False, monkeypatch) == expect
 
 
-@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (33, "tkg_rows"), (96, "tkg_rows"), (128, "tkg_rows"),
+@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (64, "tkg"), (65, "tkg_rows"), (96, "tkg_rows"), (128, "tkg_rows"),
                                       (129, "tkg_rows"), (256, "tkg_rows"), (257, "blocksparse"), (2048, "blocksparse")])
-def test_switch_on_sends_33_to_256_rows_to_the_rows_kernel(T, expect, monkeypatch):
+def test_switch_on_sends_65_to_256_rows_to_the_rows_kernel(T, expect, monkeypatch):
     assert _path(T, True, monkeypatch) == expect
 
 

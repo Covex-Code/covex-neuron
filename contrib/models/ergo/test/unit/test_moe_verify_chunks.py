@@ -58,11 +58,11 @@ def test_every_verify_size_of_the_launch_buckets_takes_a_kernel_path(num_seqs, k
     T = num_seqs * (k + 1)
     path = M.moe_path(T)
     assert path != "reference"
-    assert path == ("tkg" if T <= 32 else "tkg_chunks" if T < 129 else "blocksparse")
+    assert path == ("tkg" if T <= 64 else "tkg_chunks" if T < 129 else "blocksparse")
     assert M.moe_path(T, reference=True) == "reference"
 
 
-@pytest.mark.parametrize("T", [33, 36, 64, 100, 128])
+@pytest.mark.parametrize("T", [65, 96, 100, 128])
 def test_chunked_decode_kernel_equals_the_dense_reference(T):
     m = _fake_moe()
     g = torch.Generator().manual_seed(T)
@@ -71,11 +71,11 @@ def test_chunked_decode_kernel_equals_the_dense_reference(T):
     comb = M.dense_routing(w, ids, E)
     got = M.ErgoMoE._routed_tkg_chunks(m, x, comb)
     ref = M.ErgoMoE._routed_reference(m, x, comb)
-    assert m.kernel_calls == [min(32, T - i) for i in range(0, T, 32)]
+    assert m.kernel_calls == [min(64, T - i) for i in range(0, T, 64)]
     torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
 
-def test_forward_sends_a_64_token_verify_step_to_the_chunked_kernel(monkeypatch):
+def test_forward_sends_a_64_token_verify_step_to_single_pass_tkg_and_128_to_chunks(monkeypatch):
     monkeypatch.setattr(M, "_REFERENCE", False)
     m = _fake_moe(1)
     x = torch.randn(
@@ -84,10 +84,19 @@ def test_forward_sends_a_64_token_verify_step_to_the_chunked_kernel(monkeypatch)
     mask = torch.ones(64, dtype=torch.bool)
     mask[60:] = False  # bucket padding routes nowhere
     routed, _ = M.ErgoMoE.forward(m, x, mask)
-    assert m.kernel_calls == [32, 32]
+    assert m.kernel_calls == [64]
     w, ids = M.route(x, m.router_weight, m.router_bias, m.top_k, m.scale)
     comb = M.dense_routing(w * mask.unsqueeze(1).to(w.dtype), ids, E)
     torch.testing.assert_close(
         routed, M.ErgoMoE._routed_reference(m, x, comb), rtol=0, atol=0
     )
     assert routed[60:].abs().max() == 0
+
+    m2 = _fake_moe(2)
+    x128 = torch.randn(128, H, generator=torch.Generator().manual_seed(6), dtype=torch.bfloat16)
+    routed128, _ = M.ErgoMoE.forward(m2, x128)
+    assert m2.kernel_calls == [64, 64]
+    w2, ids2 = M.route(x128, m2.router_weight, m2.router_bias, m2.top_k, m2.scale)
+    torch.testing.assert_close(
+        routed128, M.ErgoMoE._routed_reference(m2, x128, M.dense_routing(w2, ids2, E)), rtol=0, atol=0
+    )

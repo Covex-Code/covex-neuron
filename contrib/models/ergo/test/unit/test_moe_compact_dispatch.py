@@ -38,21 +38,21 @@ def test_switch_defaults_off():
     assert M._COMPACT is False or os.environ.get("VLLM_NEURON_ERGO_MOE_COMPACT") == "1"
 
 
-@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (33, "tkg_chunks"), (128, "tkg_chunks"),
+@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (64, "tkg"), (65, "tkg_chunks"), (128, "tkg_chunks"),
                                       (129, "blocksparse"), (256, "blocksparse"), (257, "blocksparse")])
 def test_switch_off_keeps_todays_dispatch(T, expect, monkeypatch):
     assert _path(T, monkeypatch, compact=False) == expect
 
 
-@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (33, "compacted"), (96, "compacted"), (129, "compacted"),
+@pytest.mark.parametrize("T,expect", [(1, "tkg"), (32, "tkg"), (64, "tkg"), (65, "compacted"), (96, "compacted"), (129, "compacted"),
                                       (256, "compacted"), (257, "blocksparse"), (2048, "blocksparse")])
-def test_switch_on_sends_33_to_256_rows_to_compaction(T, expect, monkeypatch):
+def test_switch_on_sends_65_to_256_rows_to_compaction(T, expect, monkeypatch):
     assert _path(T, monkeypatch, compact=True) == expect
 
 
 def test_compaction_wins_over_the_rows_switch(monkeypatch):
-    assert _path(64, monkeypatch, compact=True, rows=True) == "compacted"
-    assert _path(64, monkeypatch, compact=False, rows=True) == "tkg_rows"
+    assert _path(96, monkeypatch, compact=True, rows=True) == "compacted"
+    assert _path(96, monkeypatch, compact=False, rows=True) == "tkg_rows"
 
 
 def test_reference_flag_wins(monkeypatch):

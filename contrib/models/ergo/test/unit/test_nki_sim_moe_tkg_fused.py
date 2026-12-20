@@ -89,7 +89,7 @@ def _ref(p, busy):
 
 
 @pytest.mark.parametrize("fmt", ["e5m2", "e4m3"])
-@pytest.mark.parametrize("T,busy", [(1, [2]), (8, [0, 3]), (14, [1, 2, 3]), (16, [0, 1, 2, 3]), (32, [2, 0])])
+@pytest.mark.parametrize("T,busy", [(1, [2]), (8, [0, 3]), (14, [1, 2, 3]), (16, [0, 1, 2, 3]), (32, [2, 0]), (33, [1, 3]), (48, [0, 2]), (64, [2, 0, 1])])
 def test_ctl_fused_epilogue_matches_reference(fmt, T, busy):
     p = _make_problem(fmt, T, busy, seed=100 + T)
     got = nki.simulate(ergo_moe_tkg_ctl_kernel)(
@@ -171,6 +171,8 @@ def _backend_missing_libs():
 @pytest.mark.parametrize("kernel,T", [
     (ergo_moe_tkg_ctl_kernel, 16),
     (ergo_moe_tkg_ctl_kernel, 32),
+    (ergo_moe_tkg_ctl_kernel, 48),
+    (ergo_moe_tkg_ctl_kernel, 64),
     (ergo_moe_tkg_rows_kernel, 64),
     (ergo_moe_tkg_rows_kernel, 96),
     (ergo_moe_tkg_rows_kernel, 128),
