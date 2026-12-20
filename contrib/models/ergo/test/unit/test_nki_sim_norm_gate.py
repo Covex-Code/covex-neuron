@@ -91,7 +91,7 @@ def test_ergo_post_norm_gate_pre_norm_kernel_parity(T):
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("ERGO_RUN_BIRSIM") != "1", reason="opt-in: set ERGO_RUN_BIRSIM=1")
-@pytest.mark.parametrize("T", [16, 2048])
+@pytest.mark.parametrize("T", [16, 64, 2048])
 def test_norm_gate_birsim_production_shape(T):
     from nki.framework.compiled import StandaloneKernel
 
@@ -115,4 +115,21 @@ def test_norm_gate_birsim_production_shape(T):
     torch.testing.assert_close(
         torch.from_numpy(np.asarray(got_n, np.float32).copy()).to(torch.bfloat16), ref_n, rtol=1e-2, atol=2e-2
     )
+    if T == 64:
+        got_rms = StandaloneKernel(
+            func=ergo_rmsnorm_kernel.func, target="trn2", _enable_simulation=True, lnc=2
+        )(x=branch, weight=pre_w, eps=EPS, out_bf16=True)
+        ref_rms = rms_norm_fp32(torch.from_numpy(branch), torch.from_numpy(pre_w).squeeze(0), EPS).to(torch.bfloat16)
+        torch.testing.assert_close(
+            torch.from_numpy(np.asarray(got_rms, np.float32).copy()).to(torch.bfloat16),
+            ref_rms,
+            rtol=1e-2,
+            atol=2e-2,
+        )
+        got_pg = StandaloneKernel(
+            func=ergo_post_norm_gate_kernel.func, target="trn2", _enable_simulation=True, lnc=2
+        )(branch=branch, residual=residual, post_w=post_w, gate_a=gate_a, gate_b=gate_b, eps=EPS)
+        torch.testing.assert_close(
+            torch.from_numpy(np.asarray(got_pg, np.float32).copy()), ref_h, rtol=1e-4, atol=1e-4
+        )
 

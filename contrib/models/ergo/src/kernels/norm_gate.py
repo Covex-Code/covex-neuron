@@ -46,29 +46,50 @@ def _load_fp32_tile(src_hbm, s: int, t: int, h: int):
     return dst
 
 
-def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps: float):
-    """Compute ``x * rsqrt(mean(x^2, -1) + eps) * w`` completely in FP32 SBUF."""
+def _broadcast_hbm_row(src_1_h, t: int, h: int):
+    """Broadcast a (1, H) HBM row into a (t, H) SBUF tile via zero-stride DMA (offloads VectorE)."""
+    dst = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=dst, src=src_1_h.ap(pattern=[[0, t], [1, h]], offset=0))
+    return dst
+
+
+def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps_sb, out_dtype=nl.float32, pre_scale_cb=None):
+    """Compute ``x * rsqrt(mean(x^2, -1) + eps) * w`` in FP32 SBUF using ScalarE+VectorE fusion.
+
+    ``activation_reduce(square, add)`` + ``activation(rsqrt, scale=1/H, bias=eps)`` run on the
+    Scalar Engine so an optional ``pre_scale_cb`` (e.g. ``res_scaled = r_sb * gb_bcast``) can
+    overlap on the Vector Engine before ``scalar_tensor_tensor`` fuses ``x * inv_rms * w`` (and
+    optional FP32->BF16 cast) in a single Vector Engine pass.
+    """
     t, h = x_fp32.shape
     sq = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=sq, data1=x_fp32, data2=x_fp32, op=nl.multiply)
     sum_sq = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_reduce(dst=sum_sq, op=nl.add, data=sq, axis=1, keepdims=True)
-    mean_eps = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(
-        dst=mean_eps,
-        data=sum_sq,
-        op0=nl.multiply,
-        operand0=1.0 / float(h),
-        op1=nl.add,
-        operand1=float(eps),
+    nisa.activation_reduce(
+        dst=sq,
+        op=nl.square,
+        data=x_fp32,
+        reduce_op=nl.add,
+        reduce_res=sum_sq,
     )
     inv_rms = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=inv_rms, op=nl.rsqrt, data=mean_eps)
-    normed = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=normed, data=x_fp32, op0=nl.multiply, operand0=inv_rms)
-    out = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=out, data1=normed, data2=w_bcast, op=nl.multiply)
-    return out
+    nisa.activation(
+        dst=inv_rms,
+        op=nl.rsqrt,
+        data=sum_sq,
+        scale=1.0 / float(h),
+        bias=eps_sb,
+    )
+    extra = pre_scale_cb() if pre_scale_cb is not None else None
+    out = nl.ndarray((t, h), dtype=out_dtype, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(
+        dst=out,
+        data=x_fp32,
+        op0=nl.multiply,
+        operand0=inv_rms,
+        op1=nl.multiply,
+        operand1=w_bcast,
+    )
+    return (out, extra) if pre_scale_cb is not None else out
 
 
 def _shard_rows(T: int):
@@ -87,20 +108,15 @@ def ergo_rmsnorm_kernel(x, weight, eps: float, out_bf16: bool = False):
     lo, hi = _shard_rows(T)
     if lo == hi:
         return out
-    w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_row, src=weight[0:1, 0:H])
+    t_max = min(P_TILE, hi - lo)
+    w_bcast = _broadcast_hbm_row(weight, t_max, H)
+    eps_sb = nl.ndarray((t_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=eps_sb, value=float(eps))
     for s in range(lo, hi, P_TILE):
         t = min(P_TILE, hi - s)
         x_sb = _load_fp32_tile(x, s, t, H)
-        w_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        _broadcast_row(w_row, w_bcast)
-        y_fp32 = _rmsnorm_in_sbuf(x_sb, w_bcast, eps)
-        if out_bf16:
-            y_out = nl.ndarray((t, H), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=y_out, src=y_fp32)
-            nisa.dma_copy(dst=out[nl.ds(s, t), 0:H], src=y_out)
-        else:
-            nisa.dma_copy(dst=out[nl.ds(s, t), 0:H], src=y_fp32)
+        y_out = _rmsnorm_in_sbuf(x_sb, w_bcast[0:t, 0:H], eps_sb[0:t, 0:1], out_dtype=out_dtype)
+        nisa.dma_copy(dst=out[nl.ds(s, t), 0:H], src=y_out)
     return out
 
 
@@ -115,25 +131,31 @@ def ergo_post_norm_gate_kernel(branch, residual, post_w, gate_a, gate_b, eps: fl
     lo, hi = _shard_rows(T)
     if lo == hi:
         return out
+    t_max = min(P_TILE, hi - lo)
     pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
     nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
-    nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
     eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
+    ew_bcast = nl.ndarray((t_max, H), dtype=nl.float32, buffer=nl.sbuf)
+    _broadcast_row(eff_w_row, ew_bcast)
+    gb_bcast = _broadcast_hbm_row(gate_b, t_max, H)
+    eps_sb = nl.ndarray((t_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=eps_sb, value=float(eps))
     for s in range(lo, hi, P_TILE):
         t = min(P_TILE, hi - s)
         b_sb = _load_fp32_tile(branch, s, t, H)
         r_sb = _load_fp32_tile(residual, s, t, H)
-        ew_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        _broadcast_row(eff_w_row, ew_bcast)
-        _broadcast_row(gb_row, gb_bcast)
-        norm_scaled = _rmsnorm_in_sbuf(b_sb, ew_bcast, eps)
-        res_scaled = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=res_scaled, data1=r_sb, data2=gb_bcast, op=nl.multiply)
+
+        def _scale_res():
+            rs = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=rs, data1=r_sb, data2=gb_bcast[0:t, 0:H], op=nl.multiply)
+            return rs
+
+        norm_scaled, res_scaled = _rmsnorm_in_sbuf(
+            b_sb, ew_bcast[0:t, 0:H], eps_sb[0:t, 0:1], pre_scale_cb=_scale_res
+        )
         y = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=y, data1=norm_scaled, data2=res_scaled, op=nl.add)
         nisa.dma_copy(dst=out[nl.ds(s, t), 0:H], src=y)
@@ -155,34 +177,35 @@ def ergo_post_norm_gate_pre_norm_kernel(branch, residual, post_w, gate_a, gate_b
     lo, hi = _shard_rows(T)
     if lo == hi:
         return hidden_out, normed_out
+    t_max = min(P_TILE, hi - lo)
     pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    pre_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
     nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
-    nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
-    nisa.dma_copy(dst=pre_row, src=pre_w[0:1, 0:H])
     eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
+    ew_bcast = nl.ndarray((t_max, H), dtype=nl.float32, buffer=nl.sbuf)
+    _broadcast_row(eff_w_row, ew_bcast)
+    gb_bcast = _broadcast_hbm_row(gate_b, t_max, H)
+    pre_bcast = _broadcast_hbm_row(pre_w, t_max, H)
+    eps_sb = nl.ndarray((t_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=eps_sb, value=float(eps))
     for s in range(lo, hi, P_TILE):
         t = min(P_TILE, hi - s)
         b_sb = _load_fp32_tile(branch, s, t, H)
         r_sb = _load_fp32_tile(residual, s, t, H)
-        ew_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        pre_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        _broadcast_row(eff_w_row, ew_bcast)
-        _broadcast_row(gb_row, gb_bcast)
-        _broadcast_row(pre_row, pre_bcast)
-        norm_scaled = _rmsnorm_in_sbuf(b_sb, ew_bcast, eps)
-        res_scaled = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=res_scaled, data1=r_sb, data2=gb_bcast, op=nl.multiply)
+
+        def _scale_res():
+            rs = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=rs, data1=r_sb, data2=gb_bcast[0:t, 0:H], op=nl.multiply)
+            return rs
+
+        norm_scaled, res_scaled = _rmsnorm_in_sbuf(
+            b_sb, ew_bcast[0:t, 0:H], eps_sb[0:t, 0:1], pre_scale_cb=_scale_res
+        )
         h_fp32 = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=h_fp32, data1=norm_scaled, data2=res_scaled, op=nl.add)
         nisa.dma_copy(dst=hidden_out[nl.ds(s, t), 0:H], src=h_fp32)
-        n_fp32 = _rmsnorm_in_sbuf(h_fp32, pre_bcast, eps)
-        n_bf16 = nl.ndarray((t, H), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=n_bf16, src=n_fp32)
+        n_bf16 = _rmsnorm_in_sbuf(h_fp32, pre_bcast[0:t, 0:H], eps_sb[0:t, 0:1], out_dtype=nl.bfloat16)
         nisa.dma_copy(dst=normed_out[nl.ds(s, t), 0:H], src=n_bf16)
     return hidden_out, normed_out
