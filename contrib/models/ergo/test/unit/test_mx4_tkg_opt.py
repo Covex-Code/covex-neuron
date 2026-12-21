@@ -270,6 +270,18 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref8 = _full_moe_ref(x8, comb8, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on8.numpy() - ref8).max() / np.abs(ref8).max()) < 1e-5
 
+    # Flag on, T=16 -> fused Tm=4 (silicon probe: Tm=4 beats Tm=2 and Tm=8 on real & skewed routing)
+    x16 = _exact_tokens(16, H, seed=84)
+    comb16 = torch.zeros(16, E, dtype=torch.float32)
+    for t in (0, 3, 7, 11, 15):
+        comb16[t, 0] = 0.5
+    comb16[2, 2], comb16[11, 2] = 0.5, 0.5
+    y_on16 = layer._routed_tkg_mx(x16, comb16).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_fused_kernel"
+    assert called[-1][1]["chunk_tok"].shape[1] == 4
+    ref16 = _full_moe_ref(x16, comb16, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_on16.numpy() - ref16).max() / np.abs(ref16).max()) < 1e-5
+
     # Flag on, T=32 -> fused Tm=4
     x32 = _exact_tokens(32, H, seed=83)
     comb32 = torch.zeros(32, E, dtype=torch.float32)
@@ -326,8 +338,8 @@ def test_tkg_pm_keeps_far_blocks_bit_exact():
             su[1, i, :] = 120
             su[1, i, ks[t] // 32] = 100 + t
             sd[1, :, i // 32] -= 25
-    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1])[2] == 8
-    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1])[2] == 8 * H
+    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1], fmt="e4m3")[2] == 8
+    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1], fmt="e4m3")[2] == 8 * H
     args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
     ids = np.array([1, 0], dtype=np.int32).reshape(1, E, 1)
     cnt = np.array([[1]], dtype=np.int32)

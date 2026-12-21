@@ -8,7 +8,14 @@ import torch
 
 import vllm_neuron.envs as envs
 import vllm_neuron.functional as NF
+from ergo_neuron import reduce as _reduce
 from ergo_neuron.model import ErgoAttention, ErgoDecoderLayer
+
+
+@pytest.fixture(autouse=True)
+def _disable_default_fp32_reduce(monkeypatch):
+    """Isolate VLLM_NEURON_ERGO_FP32_COLLECTIVES from VLLM_NEURON_ERGO_FP32_REDUCE."""
+    monkeypatch.setattr(_reduce, "_MODE", "off")
 
 
 class _RingTpGroup:
@@ -64,11 +71,13 @@ def test_module_init_captures_flag_as_bool(monkeypatch):
     import types
 
     import vllm.distributed.parallel_state as vllm_ps
+    from ergo_neuron import attention as ergo_attention
     from ergo_neuron import model as ergo_model
     from ergo_neuron.config import ErgoConfig, ErgoHFConfig
 
     dummy_group = types.SimpleNamespace(world_size=1, rank_in_group=0)
     monkeypatch.setattr(ergo_model, "get_tp_group", lambda: dummy_group)
+    monkeypatch.setattr(ergo_attention, "get_tp_group", lambda: dummy_group)
     monkeypatch.setattr(vllm_ps, "get_dcp_group", lambda: dummy_group)
 
     cfg = ErgoConfig.from_configs(
@@ -216,7 +225,7 @@ def test_attention_prefill_and_decode_collectives_use_fp32(monkeypatch):
     )
 
     def _make_attn(tp):
-        return types.SimpleNamespace(
+        ns = types.SimpleNamespace(
             layer_name="layers.0.self_attn",
             dtype=torch.bfloat16,
             hidden_size=H,
@@ -243,9 +252,14 @@ def test_attention_prefill_and_decode_collectives_use_fp32(monkeypatch):
             v_scale=None,
             k_scale_float=1.0,
             v_scale_float=1.0,
+            fp8_packed=False,
             _rope=lambda pe: (torch.ones(pe[0].shape[0], D), torch.zeros(pe[0].shape[0], D)),
             _write_kv=lambda *a, **kw: None,
+            _decode_write=lambda *a, **kw: None,
         )
+        ns._prefill_o_proj = types.MethodType(ErgoAttention._prefill_o_proj, ns)
+        ns._attention_decode_call = types.MethodType(ErgoAttention._attention_decode_call, ns)
+        return ns
 
     md = {
         "layers.0.self_attn": {

@@ -23,7 +23,13 @@ import torch
 
 pytest.importorskip("vllm")
 
-from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -75,6 +81,7 @@ def make_scheduler(
     async_scheduling=False,
     decodes=None,
     target_ms=None,
+    spec_tokens=0,
 ):
     model_config = ModelConfig(
         model=model_dir,
@@ -110,11 +117,20 @@ def make_scheduler(
         neuron_config["decode_steps_per_prefill"] = decodes
     if target_ms is not None:
         neuron_config["decode_target_ms"] = target_ms
+    extra = {}
+    if spec_tokens:  # the scheduler needs no draft model: an n-gram GPU config (async scheduling accepts it)
+        extra["speculative_config"] = SpeculativeConfig(
+            method="ngram_gpu",
+            num_speculative_tokens=spec_tokens,
+            prompt_lookup_max=3,
+            prompt_lookup_min=1,
+        )
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
         model_config=model_config,
         cache_config=cache_config,
         additional_config={"neuron_config": neuron_config},
+        **extra,
     )
     spec = FullAttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32

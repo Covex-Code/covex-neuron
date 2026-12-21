@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging
 import math
+import os
 import nki
 import torch
 
@@ -721,13 +722,24 @@ def _get_cp_seg_size(seq_len: int) -> int:
     evenly divides ``seq_len`` is valid. We return the largest such size to
     minimize the number of chunks (fewer collective/merge iterations).
 
+    ``VLLM_NEURON_CP_SEG_MAX`` (tokens, 0: no limit) asks for the largest size up to
+    that limit instead. The DMA descriptors of the kernel grow with the segment, and
+    their rings take device memory, so a smaller segment trades one more pass over
+    the prior context for memory. A limit that no size meets takes the smallest size
+    that divides ``seq_len``.
+
     Returns 0 if no supported segment size divides ``seq_len``, in which case the
     kernel is ineligible and the caller falls back to the torch impl.
     """
+    limit = int(os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0") or 0)
+    # Plain loop: the model is traced by torch.compile, which does not take max(..., default=...).
+    best = 0
     for size in sorted(SUPPORTED_KV_SEGMENT_SIZES, reverse=True):
         if seq_len >= size and seq_len % size == 0:
-            return size
-    return 0
+            best = size
+            if limit <= 0 or size <= limit:
+                break
+    return best
 
 
 def _needs_packed_fp8_kvp_kernel(
@@ -897,6 +909,22 @@ def segmented_attention_cp(
     )
 
 
+def _cp_kernel_block_tables(block_tables: Tensor, heads_per_nc: int) -> Tensor:
+    """Block table in the layout the KV-parallel segmented kernel reads.
+
+    The kernel splits the all-gathered heads (Nh_local * group_size) across the
+    LNC cores and passes each core's heads to the inner segmented kernel as batch
+    rows (num_q_heads is not passed, so it is 1): head h reads block-table row h.
+    A single-sequence table has one row, so every head after the first would read
+    past it (wrong values, NaN once prior > 0 in the CPU simulator). Give each
+    head its own copy of the row. With one head per core this is the identity.
+    """
+    block_tables = block_tables.to(torch.int32)
+    if heads_per_nc > 1 and block_tables.shape[0] == 1:
+        block_tables = block_tables.repeat(heads_per_nc, 1)
+    return block_tables
+
+
 def _nki_segmented_attention_cp_impl(
     q: Tensor,
     k_cache: Tensor,
@@ -944,7 +972,9 @@ def _nki_segmented_attention_cp_impl(
 
     # Pass the full block_tables — the kernel iterates all blocks and uses
     # kvp_q_offset for causal masking to exclude unfilled positions.
-    block_tables_local = block_tables.to(torch.int32)
+    block_tables_local = _cp_kernel_block_tables(
+        block_tables, Nh_local * cp_world_size // lnc_degree
+    )
 
     # kvp_q_offset: runtime tensor for actual global Q position (causal mask).
     if prior_tokens is not None:
