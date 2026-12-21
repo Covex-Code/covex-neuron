@@ -50,6 +50,9 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
+from . import decode_opt as _decode_opt
+from . import moe as _moe
+from . import reduce as _reduce
 from .config import (
     ErgoConfig,
     decode_flat,
@@ -59,8 +62,6 @@ from .config import (
     prefill_global_flat,
     route_local,
 )
-from . import decode_opt as _decode_opt
-from . import reduce as _reduce
 from .attention import ErgoAttention, verify_attn_mode
 # Names that moved out of this file and that tests, tools or other modules still import from it. The switch
 # constants of attention.py are not here on purpose: a test that sets one patches ``ergo_neuron.attention``,
@@ -869,6 +870,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             f"{'_embbf16' if self.model.embed_tokens.weight.dtype == torch.bfloat16 else ''}"
             f"_{_checkpoint_fingerprint(checkpoint_path)}"
         )
+        if _moe._EXPERTS_MXFP4:
+            tag += "_mx4"
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 
     def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:
@@ -887,7 +890,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             flushed = sum(
                 getattr(layer.mlp, "load_stats", {}).get("clamped", 0) for layer in self.model.layers
             )
-            if flushed:
+            if _moe._EXPERTS_MXFP4:
+                logger.info(
+                    "[ergo] rank %d: loaded native MXFP4 routed experts (0 blocks set to zero; see mx4.py)",
+                    self.rank,
+                )
+            elif flushed:
                 logger.info(
                     "[ergo] rank %d: set %d MXFP4 blocks to zero (e4m3 experts: scale more than 13 binades "
                     "below their row's largest; see mxfp4.py)", self.rank, flushed,

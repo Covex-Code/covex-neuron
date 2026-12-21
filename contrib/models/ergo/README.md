@@ -16,9 +16,9 @@ This folder serves Ergo with vLLM on one `trn2.48xlarge` (16 Trainium2 chips, 64
 
 | Part | On Trn2 |
 |---|---|
-| Routed experts | MXFP4 converted at load to FP8 (e5m2) with one power-of-two scale per output row: every MXFP4 value is kept (a block more than 28 binades below its row's largest is refused, none is zeroed; the released checkpoint's widest row spans 18). `VLLM_NEURON_ERGO_EXPERT_FP8=e4m3` selects the earlier e4m3 format, which sets 13,571 of 33.8 billion blocks in three experts to zero ([src/mxfp4.py](src/mxfp4.py)). Expert parallel: 4 experts per core. |
-| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py)) |
-| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py)); it takes up to 32 tokens, so speculative verify steps of 33 to 128 tokens run it on 32-token chunks |
+| Routed experts | MXFP4 converted at load to FP8 (e5m2) with one power-of-two scale per output row: every MXFP4 value is kept (a block more than 28 binades below its row's largest is refused, none is zeroed; the released checkpoint's widest row spans 18). `VLLM_NEURON_ERGO_EXPERT_FP8=e4m3` selects the earlier e4m3 format, which sets 13,571 of 33.8 billion blocks in three experts to zero ([src/mxfp4.py](src/mxfp4.py)). With `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1` (SemiAnalysis SA-2), kept in native 4-bit MXFP4 + per-32-block E8M0 scales in HBM with 0 zeroed blocks ([src/mx4.py](src/mx4.py)). Expert parallel: 4 experts per core. |
+| Prefill MoE | NKI block-sparse kernel: each expert runs only on the tokens routed to it ([src/kernels/moe_cte.py](src/kernels/moe_cte.py), or [src/kernels/moe_cte_mx.py](src/kernels/moe_cte_mx.py) with `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1`) |
+| Decode MoE | NKI kernel that loops over the busy experts only, so idle experts cost no HBM traffic ([src/kernels/moe_tkg.py](src/kernels/moe_tkg.py), or [src/kernels/moe_tkg_mx.py](src/kernels/moe_tkg_mx.py) with `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1`); it takes up to 32 tokens, so speculative verify steps of 33 to 128 tokens run it on 32-token chunks |
 | Attention | TP=64; the 16 global layers shard their KV over 8 ranks with decode context parallel (DCP=8); the sliding layers keep theirs replicated |
 | KV cache | BF16 |
 | Speculative decoding (optional) | DSpark drafter [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) in BF16; see [Speculative decoding with DSpark](#speculative-decoding-with-dspark-not-yet-run-on-trainium). CPU-tested only |
@@ -273,6 +273,8 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `0` | `1` sums a token's experts on each core in an FP32 output during prefill (SemiAnalysis SA-3; +5.6–6.0% prefill latency, GSM8K 93.93% → 94.24%). `0` sums in BF16 (bit-identical to stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
 | `VLLM_NEURON_ERGO_FP32_COLLECTIVES` | `0` | `1` keeps cross-chip TP/EP collectives (attention, layer-0 dense MLP, MoE `routed`+`shared`) in FP32 across 64 ranks (SemiAnalysis SA-4; batch-1 decode +0.87%, batch-24 decode +2.36%, prefill +6.4–8.0%, GSM8K 94.31% → 93.86%). `0` reduces in BF16 (stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
+| `VLLM_NEURON_ERGO_EXPERTS_MXFP4` | `0` | `1` keeps routed experts in native 4-bit MXFP4 + per-32-block E8M0 scales in HBM (SemiAnalysis SA-2: 0 zeroed blocks, separate `_mx4` shard cache, FP32 prefill sum via `moe_cte_mx.py`, weights drop to 9.59 GiB/core; GSM8K 94.09%, AgentX `c24` 8.73M KV / P90 ITL 3.033 / E2E-norm 2.556 / TTFT p90 9.89 s, batch-1 decode +21.6 ms / +70%). On `vllm-neuron` 0.32, raise `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (e.g. `0.60`, default `0.30`) to unlock the freed ~7.4 GiB/core for KV cache. In the compile-cache fingerprint (`model_switches`) while on |
+| `VLLM_NEURON_ERGO_MXFP4_POST_SCALE` | `0` | `1` enables 1D block-diagonal Post-Matmul Block Scaling decode kernels ([src/kernels/moe_tkg_mx_opt.py](src/kernels/moe_tkg_mx_opt.py)) when `VLLM_NEURON_ERGO_EXPERTS_MXFP4=1` (drop-in `pm1d` for `T in {1, 2, 4}`, token-selective fused `pmf1d` with `chunk_t=2` for `T=8` and `chunk_t=4` for `T in {16, 32}`; 0 zeroed blocks, exact FP32 accumulation; full-server `c1` ITL 52.21 → 34.33 ms / `1.52×`, `c24` 924.9 → 999.3 tok/s/chip / `+8.0%`, GSM8K 93.78%). In the compile-cache fingerprint (`model_switches`) while on |
 | `VLLM_NEURON_KV_SPLIT_POOL` | `0` | `1` splits the KV pool into an FP8 global pool and a BF16 sliding pool (see Split KV pool) |
 | `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` | `4600` | S, the block ids of the sliding pool, with the split |
 | `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
@@ -578,6 +580,7 @@ free, or when the free KV blocks would not hold both the request and the rest of
 
 CPU tests: `test/unit/core/test_scheduler_prefill_pass.py` (real scheduler and KV cache manager) and, through the engine,
 `test/unit/test_tiny_e2e_prefill_pass.py`. Not shown by them: the effect on TTFT on a device.
+>>>>>>> 727f041
 
 ## Compatibility Matrix
 
