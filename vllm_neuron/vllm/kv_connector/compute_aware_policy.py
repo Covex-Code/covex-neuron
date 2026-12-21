@@ -54,6 +54,7 @@ class ComputeAwareCachePolicy(CachePolicy):
         *,
         max_bonus_fraction: float = 0.25,
         depth_weight: float = 1.0,
+        max_idle_turnovers: float = 4.0,
     ) -> None:
         super().__init__(cache_capacity)
         if not (0.0 <= max_bonus_fraction <= 1.0):
@@ -62,17 +63,32 @@ class ComputeAwareCachePolicy(CachePolicy):
             )
         if depth_weight < 0.0:
             raise ValueError(f"depth_weight must be >= 0, got {depth_weight}")
+        if max_idle_turnovers <= 0.0:
+            raise ValueError(
+                f"max_idle_turnovers must be > 0, got {max_idle_turnovers}"
+            )
         self._max_bonus = max(1, int(cache_capacity * max_bonus_fraction)) if (
             cache_capacity > 0 and max_bonus_fraction > 0.0
         ) else 0
         self._depth_weight = depth_weight
+        # Global cross-tier expiration bound measured strictly in new-chunk insertions
+        # (_insert_clock): an untouched tier-1 chunk that sees more than
+        # max_idle_turnovers * cache_capacity new insertions without being reused
+        # expires back to tier 0 so abandoned sessions never lock up Host DRAM.
+        self._max_idle_inserts = max(1, int(cache_capacity * max_idle_turnovers)) if (
+            cache_capacity > 0
+        ) else 1
 
         self.chunks: dict[OffloadKey, ChunkStatus] = {}
         # key -> (tier, effective_rank, tail_order)
         self._priorities: dict[OffloadKey, tuple[int, int, int]] = {}
+        # key -> _insert_clock when last accessed/promoted (for cross-tier expiration)
+        self._last_insert_seen: dict[OffloadKey, int] = {}
         self._evictable: set[OffloadKey] = set()
         self._heap: list[tuple[int, int, int, OffloadKey]] = []
+        self._tier1_heap: list[tuple[int, int, OffloadKey]] = []
         self._clock = 0
+        self._insert_clock = 0
 
     def _compute_bonus(self, num_prefix_chunks: int) -> int:
         if self._max_bonus <= 0 or self._depth_weight <= 0.0 or num_prefix_chunks <= 1:
@@ -85,6 +101,9 @@ class ComputeAwareCachePolicy(CachePolicy):
     def _push_evictable(self, key: OffloadKey) -> None:
         tier, eff_rank, tail_order = self._priorities[key]
         heapq.heappush(self._heap, (tier, eff_rank, tail_order, key))
+        if tier == 1:
+            seen = self._last_insert_seen.get(key, self._insert_clock)
+            heapq.heappush(self._tier1_heap, (seen, tail_order, key))
 
     def _is_current(self, entry: tuple[int, int, int, OffloadKey]) -> bool:
         tier, eff_rank, tail_order, key = entry
@@ -93,14 +112,49 @@ class ComputeAwareCachePolicy(CachePolicy):
             and self._priorities.get(key) == (tier, eff_rank, tail_order)
         )
 
+    def _is_current_tier1(self, entry: tuple[int, int, OffloadKey]) -> bool:
+        seen, tail_order, key = entry
+        p = self._priorities.get(key)
+        return (
+            key in self._evictable
+            and p is not None
+            and p[0] == 1
+            and p[2] == tail_order
+            and self._last_insert_seen.get(key) == seen
+        )
+
+    def _demote_expired_tier1(self, max_demotions: int) -> None:
+        """Demote untouched tier-1 chunks older than _max_idle_inserts back to tier 0."""
+        cutoff = self._insert_clock - self._max_idle_inserts
+        demoted = 0
+        while self._tier1_heap and demoted < max_demotions:
+            seen, tail_order, key = self._tier1_heap[0]
+            if not self._is_current_tier1((seen, tail_order, key)):
+                heapq.heappop(self._tier1_heap)
+                continue
+            if seen >= cutoff:
+                break
+            heapq.heappop(self._tier1_heap)
+            _, eff_rank, t_ord = self._priorities[key]
+            self._priorities[key] = (0, eff_rank, t_ord)
+            heapq.heappush(self._heap, (0, eff_rank, t_ord, key))
+            demoted += 1
+
     def _rebuild_heap(self) -> None:
         self._heap = [
             (*self._priorities[key], key) for key in self._evictable
         ]
         heapq.heapify(self._heap)
+        self._tier1_heap = [
+            (self._last_insert_seen.get(key, 0), p[2], key)
+            for key in self._evictable
+            if (p := self._priorities[key])[0] == 1
+        ]
+        heapq.heapify(self._tier1_heap)
 
     def _maybe_compact_heap(self) -> None:
-        if len(self._heap) < max(64, 2 * len(self._evictable)):
+        limit = max(64, 2 * len(self._evictable))
+        if len(self._heap) < limit and len(self._tier1_heap) < limit:
             return
         self._rebuild_heap()
 
@@ -130,6 +184,11 @@ class ComputeAwareCachePolicy(CachePolicy):
             # (e.g. a system prompt shared with an even deeper or hotter session).
             if prev is None or candidate > prev:
                 self._priorities[key] = candidate
+                self._last_insert_seen[key] = self._insert_clock
+                if key in self._evictable:
+                    updated_evictable.append(key)
+            elif tier == 1:
+                self._last_insert_seen[key] = self._insert_clock
                 if key in self._evictable:
                     updated_evictable.append(key)
 
@@ -150,8 +209,10 @@ class ComputeAwareCachePolicy(CachePolicy):
     def insert(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self.chunks[key] = chunk
         self._clock += 1
+        self._insert_clock += 1
         # Newly inserted chunks enter probationary tier 0 until reused.
         self._priorities[key] = (0, self._clock, 0)
+        self._last_insert_seen[key] = self._insert_clock
         if chunk.ref_cnt == 0:
             self._evictable.add(key)
             self._push_evictable(key)
@@ -160,6 +221,7 @@ class ComputeAwareCachePolicy(CachePolicy):
     def remove(self, key: OffloadKey) -> None:
         del self.chunks[key]
         self._priorities.pop(key, None)
+        self._last_insert_seen.pop(key, None)
         self._evictable.discard(key)
 
     @override
@@ -201,9 +263,12 @@ class ComputeAwareCachePolicy(CachePolicy):
     def clear(self) -> None:
         self.chunks.clear()
         self._priorities.clear()
+        self._last_insert_seen.clear()
         self._evictable.clear()
         self._heap.clear()
+        self._tier1_heap.clear()
         self._clock = 0
+        self._insert_clock = 0
 
     @override
     def evict(
@@ -211,6 +276,8 @@ class ComputeAwareCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
         if n == 0:
             return []
+
+        self._demote_expired_tier1(max_demotions=n + len(protected))
 
         selected: list[tuple[tuple[int, int, int, OffloadKey], ChunkStatus]] = []
         selected_keys: set[OffloadKey] = set()
@@ -246,6 +313,7 @@ class ComputeAwareCachePolicy(CachePolicy):
             self._evictable.remove(key)
             del self.chunks[key]
             del self._priorities[key]
+            self._last_insert_seen.pop(key, None)
             candidates.append((key, chunk))
         self._maybe_compact_heap()
         return candidates

@@ -148,6 +148,30 @@ def test_abandoned_deep_session_ages_out_cleanly():
         assert policy.get(_key("N9", i)) is not None
 
 
+def test_abandoned_tier1_expires_under_continuous_tier0_one_hit_stream():
+    """Cross-tier aging guarantee: even in a capacity-2 cache holding 1 abandoned tier-1
+    key under an infinite stream of distinct tier-0 one-hit keys, the abandoned tier-1
+    key expires and is evicted after max_idle_turnovers * capacity insertions."""
+    policy = ComputeAwareCachePolicy(cache_capacity=2, max_idle_turnovers=2.0)
+    k_old = _key("OLD", 0)
+    _insert_ready(policy, [k_old], base_id=0)
+    policy.touch([k_old], _DummyCtx({k_old: 0}))
+    assert policy._priorities[k_old][0] == 1  # promoted to tier 1
+
+    evicted_old = False
+    for step in range(10):
+        k_new = _key("ONEHIT", step)
+        if len(policy.chunks) >= 2:
+            ev = policy.evict(1, protected=set())
+            assert ev is not None
+            if ev[0][0] == k_old:
+                evicted_old = True
+                break
+        _insert_ready(policy, [k_new], base_id=10 + step)
+
+    assert evicted_old, "Abandoned tier-1 key failed to age out under tier-0 stream"
+
+
 def test_evict_respects_protected_keys_and_rolls_back_when_insufficient():
     policy = ComputeAwareCachePolicy(cache_capacity=10)
     keys = [_key("P", i) for i in range(4)]

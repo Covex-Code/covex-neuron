@@ -2564,10 +2564,15 @@ class NeuronScheduler(Scheduler):
         if self._ec_transfer_pending(request, block_aligned_local + host_hit):
             return False
 
-        # Ensure running decodes in this step cannot evict any unpinned HBM block
-        # in ``local_blocks`` before ``super().schedule()`` re-queries the hit.
+        # Ensure running decodes + in-flight async-load reservations in this step
+        # cannot evict any unpinned HBM block in ``local_blocks`` before
+        # ``super().schedule()`` re-queries the hit.
         decode_step_blocks = max(
             1, running_count * (2 if self.num_spec_tokens > 0 else 1)
+        )
+        inflight_reserved = (
+            self._inflight_prefill_reserved_blocks()
+            + getattr(self, "_spec_decode_step_blocks", 0)
         )
         manager = self.kv_cache_manager
         coordinator = getattr(manager, "coordinator", None)
@@ -2591,7 +2596,8 @@ class NeuronScheduler(Scheduler):
                 and getattr(block, "pool", None) in (None, pool)
             )
             if unpinned > 0:
-                if pool.get_num_free_blocks() <= unpinned + decode_step_blocks:
+                available = pool.get_num_free_blocks() - inflight_reserved
+                if available <= unpinned + decode_step_blocks:
                     return False
                 pools_to_protect.append(pool)
         for pool in pools_to_protect:
