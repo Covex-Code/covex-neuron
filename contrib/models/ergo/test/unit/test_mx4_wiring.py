@@ -47,13 +47,14 @@ def _ensure_ergo_import_stubs():
                     setattr(sys.modules[".".join(parts[: i - 1])], parts[i - 1], mod)
         return sys.modules[name]
 
-    if _missing("vllm"):
+    if _missing("vllm.distributed.parallel_state"):
         ps = _pkg("vllm.distributed.parallel_state")
         ps.get_tp_group = lambda: None
         ps.get_dcp_group = lambda: None
+    if _missing("vllm.model_executor.models.interfaces"):
         _pkg("vllm.model_executor.models.interfaces").SupportsEagle3 = type("SupportsEagle3", (), {})
 
-    if _missing("vllm_neuron"):
+    if _missing("vllm_neuron.envs"):
         wl = _pkg("vllm_neuron.utils.weight_loader")
 
         @dataclass
