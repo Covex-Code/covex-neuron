@@ -365,11 +365,16 @@ class DSparkQwen3Model(DFlashQwen3Model):
             self.ring_pos = host.to(self.ring_pos.device)
 
     def _ring_write(self, layer: int, slots, positions, k, v) -> None:
-        """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer."""
+        """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer.
+
+        ``self.ring_pos`` is shared across all draft layers and every layer writes the same
+        ``(slots, positions)``, so only layer 0 updates ``ring_pos`` (avoids 4x redundant scatters).
+        """
         idx = (slots.long(), (positions % self.ring_len).long())
         self.k_ring[layer].index_put_(idx, k.to(self.k_ring[layer].dtype))
         self.v_ring[layer].index_put_(idx, v.to(self.v_ring[layer].dtype))
-        self.ring_pos.index_put_(idx, positions.to(torch.int32))
+        if layer == 0:
+            self.ring_pos.index_put_(idx, positions.to(torch.int32))
 
     @torch.no_grad()
     def write_context_kv_to_ring(
