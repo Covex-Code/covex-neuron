@@ -194,6 +194,11 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm_neuron.vllm.kv_connector.compute_aware_policy import (
+    register_compute_aware_policy,
+)
+
+register_compute_aware_policy()
 
 
 logger = init_logger(__name__)
