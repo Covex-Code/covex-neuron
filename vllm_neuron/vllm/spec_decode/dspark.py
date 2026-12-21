@@ -325,7 +325,18 @@ class DSparkProposer(DFlashProposer):
         req_ids = list(req_ids or [])[:batch_size]
         slots = [self._slot_for(r) for r in req_ids]
         slots += [self.scratch_slot] * (batch_size - len(slots))
-        return torch.tensor(slots, dtype=torch.int32, device=device)
+        if not envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            return torch.tensor(slots, dtype=torch.int32, device=device)
+        store = getattr(self, "_ring_slots_cache", None)
+        if store is None:
+            store = self._ring_slots_cache = {}
+        key = (str(device), tuple(slots))
+        tensor = store.get(key)
+        if tensor is None:
+            if len(store) >= 64:
+                store.clear()
+            tensor = store[key] = torch.tensor(slots, dtype=torch.int32, device=device)
+        return tensor
 
     def _model_attn_metadata(self, attn_metadata: Any) -> dict:
         """Strip paged-KV attn_metadata so torch.compile shares one drafter graph across ctx buckets."""

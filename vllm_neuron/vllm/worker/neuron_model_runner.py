@@ -379,6 +379,7 @@ class _SwaGroupState:
     null_mask: list[np.ndarray] = field(default_factory=list)
     next_slot: int = 0
     gather_index: np.ndarray | None = None
+    start_blocks: np.ndarray | None = None
     rows: np.ndarray | None = None
     trimmed_table: torch.Tensor | None = None
     position_offset: torch.Tensor | None = None
@@ -402,6 +403,7 @@ class _SwaGroupState:
         ]
         self.next_slot = 0
         self.gather_index = None
+        self.start_blocks = None
         self.rows = None
         self.trimmed_table = None
         self.position_offset = None
@@ -977,6 +979,15 @@ class NeuronModelRunner(
     # Row-to-request device tensors of recent row layouts (VLLM_NEURON_SPEC_PREP_CACHE), by
     # (group, graph rows, rows).
     _row_req_cache: "dict[tuple, torch.Tensor] | None" = None
+    # Monotonic counter bumped whenever _update_states changes batch membership; invalidates
+    # cached sampling_params device tensors under VLLM_NEURON_SPEC_PREP_CACHE.
+    _batch_sampling_version: int = 0
+    _sampling_params_cache: "tuple[tuple, dict[tuple, torch.Tensor]] | None" = None
+    _prev_num_draft_cache: "dict[tuple, torch.Tensor] | None" = None
+    _cur_num_draft_cache: "dict[tuple, torch.Tensor] | None" = None
+    _async_req_indices_cache: "dict[tuple, torch.Tensor] | None" = None
+    _last_step_positions_dev: "tuple[torch.Tensor, torch.Tensor] | None" = None
+    _last_step_async_spec_base: "tuple[Any, dict[str, torch.Tensor]] | None" = None
     # A proven result can be None, so a second flag records whether the proof ran.
     _dp_identity_resolved: bool = False
     _dp_identity_constant: int | None = None
@@ -2747,6 +2758,24 @@ class NeuronModelRunner(
             and prev_future.shape[0] > 0
         )
 
+        spec_cache = self._spec_prep_cache_on()
+
+        def _cached_prev_drafts(values: tuple[int, ...]) -> torch.Tensor:
+            if not spec_cache:
+                return torch.tensor(values, dtype=torch.int32, device=device)
+            store = getattr(self, "_prev_num_draft_cache", None)
+            if store is None:
+                store = self._prev_num_draft_cache = {}
+            key = (str(device), values)
+            tensor = store.get(key)
+            if tensor is None:
+                if len(store) >= 256:
+                    store.clear()
+                tensor = store[key] = torch.tensor(
+                    values, dtype=torch.int32, device=device
+                )
+            return tensor
+
         if use_real_prev:
             prev_sampled = self._remap_prev_sampled_by_req_id(
                 prev_future, num_reqs_padded
@@ -2781,13 +2810,17 @@ class NeuronModelRunner(
                         remapped_drafts.append(int(prev_drafts_list[pad_idx]))
                     else:
                         remapped_drafts.append(num_spec)
-                prev_num_draft_tokens_tensor = torch.tensor(
-                    remapped_drafts, dtype=torch.int32, device=device
+                prev_num_draft_tokens_tensor = _cached_prev_drafts(
+                    tuple(remapped_drafts)
                 )
             else:
                 # Uniform-K spec step: every request had num_spec scheduled drafts.
-                prev_num_draft_tokens_tensor = torch.full(
-                    (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+                prev_num_draft_tokens_tensor = (
+                    _cached_prev_drafts((num_spec,) * num_reqs_padded)
+                    if spec_cache
+                    else torch.full(
+                        (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+                    )
                 )
         else:
             # First decode step after prefill, or shape mismatch. Pass an
@@ -2795,15 +2828,29 @@ class NeuronModelRunner(
             # Pair with num_draft == num_spec so:
             #   num_rejected = 1 + num_spec - (num_spec + 1) = 0
             # → correction is a no-op.
-            prev_sampled = torch.zeros(
-                num_reqs_padded,
-                num_spec + 1,
-                dtype=torch.int32,
-                device=device,
-            )
-            prev_num_draft_tokens_tensor = torch.full(
-                (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
-            )
+            if spec_cache:
+                prev_sampled = self._cached_constant_tensor(
+                    ("prev_sampled_zeros", str(device), num_reqs_padded, num_spec + 1),
+                    lambda: torch.zeros(
+                        num_reqs_padded,
+                        num_spec + 1,
+                        dtype=torch.int32,
+                        device=device,
+                    ),
+                )
+                prev_num_draft_tokens_tensor = _cached_prev_drafts(
+                    (num_spec,) * num_reqs_padded
+                )
+            else:
+                prev_sampled = torch.zeros(
+                    num_reqs_padded,
+                    num_spec + 1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                prev_num_draft_tokens_tensor = torch.full(
+                    (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+                )
 
         return prev_sampled, prev_num_draft_tokens_tensor
 
@@ -2858,17 +2905,44 @@ class NeuronModelRunner(
             if spec_decode_metadata is not None
             else None
         )
+        spec_cache = self._spec_prep_cache_on()
         if rows_layout is not None:
-            req_indices_per_token = torch.from_numpy(
-                rows_layout.row_req.astype(np.int64)
-            ).to(device)
+            if spec_cache:
+                store = getattr(self, "_async_req_indices_cache", None)
+                if store is None:
+                    store = self._async_req_indices_cache = {}
+                key = (
+                    str(device),
+                    "rows",
+                    rows_layout.graph_rows,
+                    rows_layout.row_req.tobytes(),
+                )
+                req_indices_per_token = store.get(key)
+                if req_indices_per_token is None:
+                    if len(store) >= 256:
+                        store.clear()
+                    req_indices_per_token = store[key] = torch.from_numpy(
+                        rows_layout.row_req.astype(np.int64)
+                    ).to(device)
+            else:
+                req_indices_per_token = torch.from_numpy(
+                    rows_layout.row_req.astype(np.int64)
+                ).to(device)
         else:
             tokens_per_req = max(num_total_tokens // bs, 1)
-            req_indices_per_token = (
-                torch.arange(bs, dtype=torch.int64)
-                .repeat_interleave(tokens_per_req)
-                .to(device)
-            )
+            if spec_cache:
+                req_indices_per_token = self._cached_constant_tensor(
+                    ("async_req_indices_uniform", str(device), bs, tokens_per_req),
+                    lambda: torch.arange(bs, dtype=torch.int64)
+                    .repeat_interleave(tokens_per_req)
+                    .to(device),
+                )
+            else:
+                req_indices_per_token = (
+                    torch.arange(bs, dtype=torch.int64)
+                    .repeat_interleave(tokens_per_req)
+                    .to(device)
+                )
         out: dict[str, torch.Tensor] = {
             "prev_sampled_token_ids": prev_sampled,
             "prev_num_draft_tokens": prev_num_draft,
@@ -2887,15 +2961,28 @@ class NeuronModelRunner(
                 async_draft_source = _reinterpret_uint32_as_int32(
                     draft_future, torch.int32
                 )
+            elif spec_cache:
+                async_draft_source = self._cached_constant_tensor(
+                    ("async_draft_source_zeros", str(device), bs, 1 + num_spec),
+                    lambda: torch.zeros(
+                        bs, 1 + num_spec, dtype=torch.int32, device=device
+                    ),
+                )
             else:
                 async_draft_source = torch.zeros(
                     bs, 1 + num_spec, dtype=torch.int32, device=device
                 )
             out["async_draft_source"] = async_draft_source
-            out["row_draft_src"] = self._rows_draft_src_tensor(rows_layout, device)
-            out["use_async_draft_source"] = torch.tensor(
-                use_async, dtype=torch.bool, device=device
-            )
+            out["row_draft_src"] = self._rows_draft_src_for(rows_layout, device)
+            if spec_cache:
+                out["use_async_draft_source"] = self._cached_constant_tensor(
+                    ("use_async_draft_source", str(device), bool(use_async)),
+                    lambda: torch.tensor(use_async, dtype=torch.bool, device=device),
+                )
+            else:
+                out["use_async_draft_source"] = torch.tensor(
+                    use_async, dtype=torch.bool, device=device
+                )
         return out
 
     def _model_is_async_spec_decoded(self) -> bool:
@@ -3310,6 +3397,15 @@ class NeuronModelRunner(
         self._may_reorder_batch(scheduler_output)
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
+        if (
+            scheduler_output.finished_req_ids
+            or unscheduled_req_ids
+            or reqs_to_add
+            or resumed_req_ids
+        ):
+            self._batch_sampling_version = (
+                getattr(self, "_batch_sampling_version", 0) + 1
+            )
 
         logger.debug(
             "Completed state update. Current batch size: %s",
@@ -3547,14 +3643,13 @@ class NeuronModelRunner(
     def _swa_table_on_demand(self) -> bool:
         """Whether a sliding-window group uploads its whole block table only for a step that reads it.
 
-        A decode graph reads the window of the table. The whole table enters it as
-        ``full_block_table_tensor``, and the one reader of that key is the position correction of
-        async speculative decoding. So the switch holds only while that correction is off.
+        A decode graph reads the trimmed window of the table. Under async speculative decoding,
+        ``correct_spec_decode_positions_and_slot_mapping`` also computes SWA slots from the trimmed
+        ``block_table_tensor`` and ``swa_kv_pos_offset``, so on-demand uploads are safe whenever
+        the trimmed window covers ``2 * active_tail`` tokens of rollback/lookahead (checked per
+        group in ``_build_attention_metadata``; any narrower window falls back to a full upload).
         """
-        return (
-            bool(envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND)
-            and not self._model_is_async_spec_decoded()
-        )
+        return bool(envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND)
 
     @staticmethod
     def _spec_prep_cache_on() -> bool:
@@ -5934,29 +6029,62 @@ class NeuronModelRunner(
             return state.trimmed_table, state.position_offset
 
         rows = self._raw_block_table(blk_table.block_table)[:padded_num_reqs]
-        overflow = int(gather_index.max(initial=0)) + 1 - rows.shape[1]
-        if overflow > 0:
-            # Near the end of the table, the tail can go past it. Pad with the null block,
-            # which the gather changes to the DMA-skip sentinel.
-            rows = np.pad(rows, ((0, 0), (0, overflow)), constant_values=NULL_BLOCK_ID)
-        if blk_table.block_table.gpu is None:
+        width = rows.shape[1]
+        overflow = int(gather_index.max(initial=0)) + 1 - width
+        if overflow > 0 and width > 0:
+            # Near the end of the table, the tail can go past it. Clamp the gather index and
+            # fill out-of-range entries with the null block on the small gathered window instead
+            # of copying and padding the full [padded_reqs, table_width] host table.
+            safe_index = np.minimum(gather_index, width - 1)
+            oob_mask = gather_index >= width
+        else:
+            safe_index = gather_index
+            oob_mask = None
+
+        on_demand_window = blk_table.block_table.gpu is None
+        gathered: np.ndarray | None = None
+        if on_demand_window:
             # VLLM_NEURON_SWA_TABLE_ON_DEMAND: there is no upload of the whole table to go by. The
-            # result depends on the window's values only, so compare and keep those.
-            rows_key = np.take_along_axis(rows, gather_index, axis=1)
+            # result depends on the window's values only, so gather once, compare, and reuse below.
+            gathered = np.take_along_axis(rows, safe_index, axis=1)
+            if oob_mask is not None:
+                gathered[oob_mask] = NULL_BLOCK_ID
+            rows_key = gathered
         else:
             rows_key = rows
         if table_state is None and state.hits(gather_index, rows_key):
             return state.trimmed_table, state.position_offset
 
-        trimmed_bt = self._gather_swa_columns(state, rows, gather_index).to(self.device)
-        swa_kv_pos_offset = torch.from_numpy(start_blocks * block_size).to(
-            dtype=torch.int32, device=self.device
-        )
+        if gathered is None:
+            gathered = np.take_along_axis(rows, safe_index, axis=1)
+            if oob_mask is not None:
+                gathered[oob_mask] = NULL_BLOCK_ID
+
+        trimmed_bt = self._gather_swa_columns(
+            state,
+            rows,
+            gather_index,
+            gathered=gathered,
+            two_pass_remap=self._spec_prep_cache_on(),
+        ).to(self.device)
+        if (
+            self._spec_prep_cache_on()
+            and state.position_offset is not None
+            and state.start_blocks is not None
+            and np.array_equal(state.start_blocks, start_blocks)
+        ):
+            swa_kv_pos_offset = state.position_offset
+        else:
+            swa_kv_pos_offset = torch.from_numpy(start_blocks * block_size).to(
+                dtype=torch.int32, device=self.device
+            )
+            state.start_blocks = start_blocks.copy()
         # Copy both inputs. The scheduler changes the host block table in place, so a
         # view would compare the next step against itself and report a false cache hit.
         state.gather_index = gather_index.copy()
         if table_state is None:
-            state.rows = rows_key.copy()
+            # ``gathered`` was freshly allocated by np.take_along_axis and does not alias rows.
+            state.rows = gathered if on_demand_window else rows_key.copy()
             state.table_version = 0
         else:
             # The version names the table, so the rows need no copy.
@@ -5968,7 +6096,11 @@ class NeuronModelRunner(
 
     @staticmethod
     def _gather_swa_columns(
-        state: _SwaGroupState, rows: np.ndarray, gather_index: np.ndarray
+        state: _SwaGroupState,
+        rows: np.ndarray,
+        gather_index: np.ndarray,
+        gathered: np.ndarray | None = None,
+        two_pass_remap: bool = False,
     ) -> torch.Tensor:
         """Gather the window columns of a block table on the host, then remap the null block.
 
@@ -5981,6 +6113,8 @@ class NeuronModelRunner(
             state: Per-group state that owns the staging ring.
             rows: Host block-table rows for the active requests.
             gather_index: Column index for each row.
+            gathered: Optional pre-gathered window array ``[padded_reqs, num_swa_blocks]``.
+            two_pass_remap: Use two-pass ``equal`` + ``subtract`` remap into ``stage``.
 
         Returns:
             A host tensor that views one ring slot. The caller must copy it to the device.
@@ -5991,12 +6125,16 @@ class NeuronModelRunner(
         slot = state.next_slot
         state.next_slot = (slot + 1) % _BLOCK_TABLE_STAGE_DEPTH
         stage, null_mask = state.stage[slot], state.null_mask[slot]
-        # take_along_axis has no `out` parameter, so it allocates. Copy into the ring
-        # slot, so the tensor that goes to the device is a stable buffer.
-        np.copyto(stage, np.take_along_axis(rows, gather_index, axis=1))
-        # Reuse the mask and pass `out` to keep the hot path free of allocations.
-        np.equal(stage, NULL_BLOCK_ID, out=null_mask)
-        np.copyto(stage, PAD_SLOT_ID, where=null_mask)
+        if gathered is None:
+            gathered = np.take_along_axis(rows, gather_index, axis=1)
+        if two_pass_remap:
+            np.equal(gathered, NULL_BLOCK_ID, out=null_mask)
+            np.subtract(gathered, null_mask, out=stage)
+        else:
+            np.copyto(stage, gathered)
+            # Reuse the mask and pass ``out`` to keep the hot path free of allocations.
+            np.equal(stage, NULL_BLOCK_ID, out=null_mask)
+            np.copyto(stage, PAD_SLOT_ID, where=null_mask)
         return torch.from_numpy(stage)
 
     def _decode_ctx_bucket_from_max_decode_ctx_len(
@@ -6128,11 +6266,20 @@ class NeuronModelRunner(
             if envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND and blk_table.block_table.gpu is None:
                 buffer = blk_table.block_table
                 table_width = self._raw_block_table(buffer).shape[1]
-                window_only = is_decode and (
-                    self._compute_swa_num_blocks(
-                        spec.sliding_window, block_size, padded_num_reqs
-                    )
-                    < table_width
+                num_swa_blocks = self._compute_swa_num_blocks(
+                    spec.sliding_window, block_size, padded_num_reqs
+                )
+                active_tail = max(self._decode_token_threshold() - 1, 0)
+                # Under async spec decode, true_pos can roll back by up to active_tail (K)
+                # from optimistic ctx_len while start_block rounds from ctx_len + active_tail.
+                # Every corrected token stays in [start_block * block_size, (start_block + num_swa_blocks) * block_size)
+                # whenever (num_swa_blocks - 1) * block_size >= 2 * active_tail.
+                async_safe = (
+                    not self._model_is_async_spec_decoded()
+                    or (num_swa_blocks - 1) * block_size >= 2 * active_tail
+                )
+                window_only = (
+                    is_decode and num_swa_blocks < table_width and async_safe
                 )
                 if not window_only:
                     buffer.gpu = self._block_table_device_tensor(
@@ -8752,6 +8899,8 @@ class NeuronModelRunner(
         # Release the large [T, aux_layers * H] device tensor (e.g. 80-160 MiB
         # on prefill chunks) as soon as drafting is done or skipped.
         aux_hidden_states = None
+        self._last_step_positions_dev = None
+        self._last_step_async_spec_base = None
 
         # Trim sampler output back to real num_reqs before output generation.
         # With spec decode batch padding, the sampler runs at padded_num_reqs;
@@ -9862,64 +10011,150 @@ class NeuronModelRunner(
                 positions,
             )
 
-        # Move inputs to Neuron device
-        input_ids = input_ids.to(self.device)
+        spec_cache = self._spec_prep_cache_on()
+        rows_layout = (
+            getattr(spec_decode_metadata, "rows_layout", None)
+            if spec_decode_metadata is not None
+            else None
+        )
+        is_decode_step = (
+            attn_metadata
+            and next(iter(attn_metadata.values()))["max_query_len"]
+            <= next(iter(attn_metadata.values()))["decode_token_threshold"]
+        )
+        async_spec_kwargs: dict[str, torch.Tensor] | None = None
+        use_async_rows_gather = False
+        if self._model_is_async_spec_decoded() and is_decode_step:
+            num_reqs_padded = (
+                spec_decode_metadata.bonus_logits_indices.shape[0]
+                if spec_decode_metadata is not None
+                else input_ids.shape[0]
+            )
+            async_spec_kwargs = self._build_async_spec_kwargs(
+                spec_decode_metadata,
+                num_total_tokens=input_ids.shape[0],
+                num_reqs_padded=num_reqs_padded,
+                include_row_draft_gather=True,
+            )
+            if rows_layout is not None:
+                num_spec = self.speculative_config.num_speculative_tokens
+                draft_future = self.async_execution_buffer.get(
+                    "futures_draft_token_ids"
+                )
+                use_async_rows_gather = (
+                    self.on_device_sampling
+                    and bool(getattr(self, "_rows_use_async_draft_source", False))
+                    and isinstance(draft_future, torch.Tensor)
+                    and draft_future.ndim == 2
+                    and draft_future.shape == (num_reqs_padded, 1 + num_spec)
+                    and getattr(self, "_tensor_replacer", None) is None
+                    and getattr(self, "_target_tensor_capture", None) is None
+                    and getattr(self, "_debug_logits_dir", None) is None
+                )
+
+        # Move inputs to Neuron device. Under VLLM_NEURON_SPEC_PREP_CACHE, reuse cached
+        # device tensors for pure layout constants and for masked-out async placeholders
+        # (keeping every graph input a distinct tensor object).
+        cpu_positions = positions
+        if spec_cache and use_async_rows_gather:
+            input_ids = self._cached_constant_tensor(
+                (
+                    "rows_async_input_ids_zeros",
+                    str(self.device),
+                    input_ids.shape[0],
+                    input_ids.dtype,
+                ),
+                lambda: torch.zeros(
+                    input_ids.shape[0], dtype=input_ids.dtype, device=self.device
+                ),
+            )
+        else:
+            input_ids = input_ids.to(self.device)
         positions = positions.to(self.device)
-        logits_indices = logits_indices.to(self.device)
+        if spec_cache:
+            self._last_step_positions_dev = (cpu_positions, positions)
+        else:
+            self._last_step_positions_dev = None
+
+        if spec_cache and rows_layout is not None:
+            logits_indices = self._cached_constant_tensor(
+                ("rows_sampling_positions", str(self.device), rows_layout.graph_rows),
+                lambda: torch.arange(
+                    rows_layout.graph_rows, dtype=torch.int64, device=self.device
+                ),
+            )
+        else:
+            logits_indices = logits_indices.to(self.device)
+
         if spec_decode_metadata is not None:
-            spec_decode_metadata.cu_num_draft_tokens = (
-                spec_decode_metadata.cu_num_draft_tokens.to(self.device)
-            )
-            spec_decode_metadata.cu_num_sampled_tokens = (
-                spec_decode_metadata.cu_num_sampled_tokens.to(self.device)
-            )
-            # logits_indices / target_logits_indices / bonus_logits_indices
-            # are consumed on-device by the target NEFF (rejection sampler,
-            # bonus extraction, draft_token_ids gather).
-            spec_decode_metadata.logits_indices = (
-                spec_decode_metadata.logits_indices.to(self.device)
-            )
-            spec_decode_metadata.target_logits_indices = (
-                spec_decode_metadata.target_logits_indices.to(self.device)
-            )
-            spec_decode_metadata.bonus_logits_indices = (
-                spec_decode_metadata.bonus_logits_indices.to(self.device)
-            )
-            # draft_token_ids may be a CPU placeholder (async mode) that was
-            # overwritten earlier by a device future from the draft NEFF, or
-            # the sync-mode CPU gather result; move to device either way.
-            spec_decode_metadata.draft_token_ids = (
-                spec_decode_metadata.draft_token_ids.to(self.device)
-            )
+            if spec_cache and rows_layout is not None:
+                (
+                    spec_decode_metadata.cu_num_draft_tokens,
+                    spec_decode_metadata.cu_num_sampled_tokens,
+                    spec_decode_metadata.target_logits_indices,
+                    spec_decode_metadata.bonus_logits_indices,
+                    spec_decode_metadata.logits_indices,
+                ) = self._rows_spec_device_tensors(rows_layout, self.device)
+                if use_async_rows_gather:
+                    spec_decode_metadata.draft_token_ids = self._cached_constant_tensor(
+                        (
+                            "rows_async_draft_ids_zeros",
+                            str(self.device),
+                            spec_decode_metadata.draft_token_ids.shape[0],
+                            spec_decode_metadata.draft_token_ids.dtype,
+                        ),
+                        lambda: torch.zeros(
+                            spec_decode_metadata.draft_token_ids.shape[0],
+                            dtype=spec_decode_metadata.draft_token_ids.dtype,
+                            device=self.device,
+                        ),
+                    )
+                else:
+                    spec_decode_metadata.draft_token_ids = (
+                        spec_decode_metadata.draft_token_ids.to(self.device)
+                    )
+            else:
+                spec_decode_metadata.cu_num_draft_tokens = (
+                    spec_decode_metadata.cu_num_draft_tokens.to(self.device)
+                )
+                spec_decode_metadata.cu_num_sampled_tokens = (
+                    spec_decode_metadata.cu_num_sampled_tokens.to(self.device)
+                )
+                # logits_indices / target_logits_indices / bonus_logits_indices
+                # are consumed on-device by the target NEFF (rejection sampler,
+                # bonus extraction, draft_token_ids gather).
+                spec_decode_metadata.logits_indices = (
+                    spec_decode_metadata.logits_indices.to(self.device)
+                )
+                spec_decode_metadata.target_logits_indices = (
+                    spec_decode_metadata.target_logits_indices.to(self.device)
+                )
+                spec_decode_metadata.bonus_logits_indices = (
+                    spec_decode_metadata.bonus_logits_indices.to(self.device)
+                )
+                # draft_token_ids may be a CPU placeholder (async mode) that was
+                # overwritten earlier by a device future from the draft NEFF, or
+                # the sync-mode CPU gather result; move to device either way.
+                spec_decode_metadata.draft_token_ids = (
+                    spec_decode_metadata.draft_token_ids.to(self.device)
+                )
         # Prepare sampling params tensor for on-device sampling
         sampling_params_tensor = None
         if self.on_device_sampling:
             sampling_metadata = self.input_batch.sampling_metadata
             num_reqs = self.input_batch.num_reqs
-
-            sampling_params_tensor = build_sampling_params_tensor(
-                sampling_metadata, num_reqs, self.device
+            bt_rows = (
+                next(iter(attn_metadata.values()))["block_table_tensor"].shape[0]
+                if attn_metadata
+                else num_reqs
             )
-
-            # Pad sampling_params to match the decode batch bucket size.
-            # block_table rows == padded_num_reqs (1 token per request),
-            # but num_reqs may be smaller before padding.
-            if attn_metadata:
-                first_meta = next(iter(attn_metadata.values()))
-                bt_rows = first_meta["block_table_tensor"].shape[0]
-                if sampling_params_tensor.shape[0] < bt_rows:
-                    pad_rows = bt_rows - sampling_params_tensor.shape[0]
-                    sampling_params_tensor = torch.nn.functional.pad(
-                        sampling_params_tensor, (0, 0, 0, pad_rows), value=0
-                    )
-
-            # Replicate sampling params for spec-decode verify step
-            # (no-op when speculative decoding is not active).
-            sampling_params_tensor = self._maybe_replicate_for_spec_decode(
-                sampling_params_tensor, spec_decode_metadata
+            sampling_params_tensor = self._get_sampling_params_tensor(
+                sampling_metadata,
+                num_reqs,
+                bt_rows,
+                spec_decode_metadata,
+                use_cache=spec_cache,
             )
-
-            sampling_params_tensor = sampling_params_tensor.to(self.device)
 
         # Execute model on Neuron device (compiled with vllm_neuron backend)
         model_kwargs = {
@@ -9945,24 +10180,27 @@ class NeuronModelRunner(
         #
         # Only inject for decode steps. Prefill takes the no-correction
         # branch in the decorator. Warmup precompiles both graph variants.
-        is_decode_step = (
-            attn_metadata
-            and next(iter(attn_metadata.values()))["max_query_len"]
-            <= next(iter(attn_metadata.values()))["decode_token_threshold"]
-        )
-        if self._model_is_async_spec_decoded() and is_decode_step:
-            num_reqs_padded = (
-                spec_decode_metadata.bonus_logits_indices.shape[0]
-                if spec_decode_metadata is not None
-                else input_ids.shape[0]
-            )
-            async_spec_kwargs = self._build_async_spec_kwargs(
-                spec_decode_metadata,
-                num_total_tokens=input_ids.shape[0],
-                num_reqs_padded=num_reqs_padded,
-                include_row_draft_gather=True,
-            )
+        if async_spec_kwargs is not None:
             model_kwargs.update(async_spec_kwargs)
+            if spec_cache and spec_decode_metadata is not None:
+                self._last_step_async_spec_base = (
+                    spec_decode_metadata,
+                    {
+                        "prev_sampled_token_ids": async_spec_kwargs[
+                            "prev_sampled_token_ids"
+                        ],
+                        "prev_num_draft_tokens": async_spec_kwargs[
+                            "prev_num_draft_tokens"
+                        ],
+                        "req_indices_per_token": async_spec_kwargs[
+                            "req_indices_per_token"
+                        ],
+                    },
+                )
+            else:
+                self._last_step_async_spec_base = None
+        else:
+            self._last_step_async_spec_base = None
 
         # Multimodal kwargs (encoder_embedding_buffer + encoder_slot_mapping)
         if mm_kwargs:
@@ -10139,6 +10377,116 @@ class NeuronModelRunner(
             model_output_tensor = model_output_tensor.to("cpu")
 
         return model_output_tensor, aux_hidden_states, last_accepted_token
+
+    def _get_sampling_params_tensor(
+        self,
+        sampling_metadata: Any,
+        num_reqs: int,
+        bt_rows: int,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+        use_cache: bool,
+    ) -> torch.Tensor:
+        """Build (or reuse when ``use_cache`` is True) the replicated ``[rows, 3]`` device sampling params.
+
+        Invalidates whenever ``_batch_sampling_version`` changes (any batch membership change in
+        ``_update_states``) or when ``sampling_metadata`` / any of its component tensor objects
+        differs from the cached batch key (strong references prevent Python ``id()`` reuse).
+        """
+        rows_layout = (
+            getattr(spec_decode_metadata, "rows_layout", None)
+            if spec_decode_metadata is not None
+            else None
+        )
+        all_default = (
+            sampling_metadata.top_k is None
+            and sampling_metadata.top_p is None
+            and sampling_metadata.temperature is None
+        )
+        if use_cache:
+            batch_key = (
+                getattr(self, "_batch_sampling_version", 0),
+                sampling_metadata,
+                sampling_metadata.top_k,
+                sampling_metadata.top_p,
+                sampling_metadata.temperature,
+                num_reqs,
+                bt_rows,
+                str(self.device),
+            )
+            if rows_layout is not None:
+                layout_key: tuple = (
+                    "rows",
+                    rows_layout.graph_rows,
+                    rows_layout.row_req.tobytes(),
+                )
+            elif spec_decode_metadata is not None and self.speculative_config is not None:
+                layout_key = (
+                    "spec",
+                    self.speculative_config.num_speculative_tokens + 1,
+                )
+            else:
+                layout_key = ("plain",)
+            cached = getattr(self, "_sampling_params_cache", None)
+            if cached is not None:
+                prev = cached[0]
+                same_batch = (
+                    prev[0] == batch_key[0]
+                    and prev[1] is batch_key[1]
+                    and prev[2] is batch_key[2]
+                    and prev[3] is batch_key[3]
+                    and prev[4] is batch_key[4]
+                    and prev[5] == batch_key[5]
+                    and prev[6] == batch_key[6]
+                    and prev[7] == batch_key[7]
+                )
+            else:
+                same_batch = False
+            if same_batch:
+                hit = cached[1].get(layout_key)
+                if hit is not None:
+                    return hit
+                by_layout = cached[1]
+                if len(by_layout) >= 32:
+                    by_layout.clear()
+            else:
+                by_layout = {}
+                self._sampling_params_cache = (batch_key, by_layout)
+
+            if all_default:
+                # Pure CPU construction avoids three eager device ops (stack, pad, index_select).
+                base_rows = max(num_reqs, bt_rows)
+                base = np.zeros((base_rows, 3), dtype=np.float32)
+                base[:num_reqs, 0] = -1.0
+                base[:num_reqs, 1] = 1.0
+                if rows_layout is not None:
+                    table = base[rows_layout.row_req]
+                elif (
+                    spec_decode_metadata is not None
+                    and self.speculative_config is not None
+                ):
+                    rep = self.speculative_config.num_speculative_tokens + 1
+                    table = np.repeat(base, rep, axis=0)
+                else:
+                    table = base
+                tensor = torch.from_numpy(np.ascontiguousarray(table)).to(self.device)
+                by_layout[layout_key] = tensor
+                return tensor
+
+        sampling_params_tensor = build_sampling_params_tensor(
+            sampling_metadata, num_reqs, self.device
+        )
+        if sampling_params_tensor.shape[0] < bt_rows:
+            pad_rows = bt_rows - sampling_params_tensor.shape[0]
+            sampling_params_tensor = torch.nn.functional.pad(
+                sampling_params_tensor, (0, 0, 0, pad_rows), value=0
+            )
+        sampling_params_tensor = self._maybe_replicate_for_spec_decode(
+            sampling_params_tensor, spec_decode_metadata
+        )
+        sampling_params_tensor = sampling_params_tensor.to(self.device)
+        if use_cache:
+            by_layout[layout_key] = sampling_params_tensor
+        return sampling_params_tensor
 
     def _has_component_dp(self) -> bool:
         """Return True if any component DP size > 1 (attention, embedding, mlp, lm_head)."""
@@ -11736,12 +12084,22 @@ class NeuronModelRunner(
         # NEFF and the draft NEFF.
         assert aux_hidden_states is not None
 
+        spec_cache = self._spec_prep_cache_on()
         async_spec_kwargs = {}
+        saved_async = getattr(self, "_last_step_async_spec_base", None)
+        self._last_step_async_spec_base = None
         if self._model_is_async_spec_decoded() and spec_decode_metadata is not None:
-            async_spec_kwargs = self._build_async_spec_kwargs(
-                spec_decode_metadata,
-                num_total_tokens=input_ids.shape[0],
-            )
+            if (
+                spec_cache
+                and saved_async is not None
+                and saved_async[0] is spec_decode_metadata
+            ):
+                async_spec_kwargs = dict(saved_async[1])
+            else:
+                async_spec_kwargs = self._build_async_spec_kwargs(
+                    spec_decode_metadata,
+                    num_total_tokens=input_ids.shape[0],
+                )
 
         # Per-request count of drafts proposed in the current step, as a
         # [num_reqs] device tensor. DFlash needs this to derive current rejected
@@ -11749,11 +12107,26 @@ class NeuronModelRunner(
         # prev_num_draft_tokens kwarg belongs to the previous step's correction,
         # so keep the current count separate.
         if spec_decode_metadata is not None:
-            cur_num_draft_tokens = torch.tensor(
-                spec_decode_metadata.num_draft_tokens,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            if spec_cache:
+                store = getattr(self, "_cur_num_draft_cache", None)
+                if store is None:
+                    store = self._cur_num_draft_cache = {}
+                key = (str(self.device), tuple(spec_decode_metadata.num_draft_tokens))
+                cur_num_draft_tokens = store.get(key)
+                if cur_num_draft_tokens is None:
+                    if len(store) >= 256:
+                        store.clear()
+                    cur_num_draft_tokens = store[key] = torch.tensor(
+                        spec_decode_metadata.num_draft_tokens,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+            else:
+                cur_num_draft_tokens = torch.tensor(
+                    spec_decode_metadata.num_draft_tokens,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             if self.is_dflash_spec:
                 async_spec_kwargs["cur_num_draft_tokens"] = cur_num_draft_tokens
             elif "prev_num_draft_tokens" not in async_spec_kwargs:
@@ -11766,9 +12139,17 @@ class NeuronModelRunner(
             # The DSpark ring is keyed by request; rows follow input_batch order.
             async_spec_kwargs["req_ids"] = list(self.input_batch.req_ids)
 
+        saved_pos = getattr(self, "_last_step_positions_dev", None)
+        self._last_step_positions_dev = None
+        draft_target_positions = (
+            saved_pos[1]
+            if (spec_cache and saved_pos is not None and saved_pos[0] is positions)
+            else positions
+        )
+
         draft_token_ids, drafts_only = self.drafter.propose(
             target_token_ids=input_ids,
-            target_positions=positions,
+            target_positions=draft_target_positions,
             target_hidden_states=aux_hidden_states,
             last_token_indices=last_token_indices,
             attn_metadata=attn_metadata,
@@ -12141,6 +12522,9 @@ class NeuronModelRunner(
             self._block_table_groups.clear()
         if self._swa_groups:
             self._swa_groups.clear()
+        self._sampling_params_cache = None
+        self._last_step_positions_dev = None
+        self._last_step_async_spec_base = None
 
         # >>> GK: contiguous group_size-deep stacked KV cache <<<
         # The GPT-OSS decode giga-kernel indexes its cache axis by buffer
