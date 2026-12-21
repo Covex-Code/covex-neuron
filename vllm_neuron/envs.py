@@ -514,6 +514,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_PREFILL_PASS_TOKENS": lambda: os.getenv(
         "VLLM_NEURON_PREFILL_PASS_TOKENS"
     ),
+    # host_prefetch_max_inflight: max concurrent async host-tier KV loads overlapped
+    # with running decode steps (default: 2 when an async host offloading connector
+    # is attached, 0 otherwise; set 0 to disable overlapped host prefetch).
+    "VLLM_NEURON_HOST_PREFETCH_MAX_INFLIGHT": lambda: os.getenv(
+        "VLLM_NEURON_HOST_PREFETCH_MAX_INFLIGHT"
+    ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),

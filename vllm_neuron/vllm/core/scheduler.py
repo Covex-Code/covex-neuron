@@ -594,6 +594,13 @@ class NeuronScheduler(Scheduler):
             "waiting_order_boost": _scheduler_option(
                 neuron_config, "waiting_order_boost", 1000.0
             ),
+            # host_prefetch_max_inflight: max concurrent async host-tier KV loads
+            # started alongside running decode steps (without hiding decodes for a
+            # 0-token step). None defaults to 2 when an async host offloading
+            # connector is attached, 0 otherwise.
+            "host_prefetch_max_inflight": _scheduler_option(
+                neuron_config, "host_prefetch_max_inflight", None
+            ),
         }
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
@@ -623,6 +630,8 @@ class NeuronScheduler(Scheduler):
         self._protected_at = 0.0
         self.hit_first_blocks_protected = 0
         self.hit_first_lookups = 0
+        self.host_kv_pulls_overlapped = 0
+        self.host_kv_pulls_proactive = 0
         self._optional_failed: set[str] = set()
         self.prefix_refresh_blocks_moved = 0
         self._refresh_calls = 0
@@ -736,6 +745,20 @@ class NeuronScheduler(Scheduler):
         pass_tokens = int(options.get("prefill_pass_tokens", 0))
         if pass_tokens < 0:
             raise ValueError(f"prefill_pass_tokens must be >= 0, got {pass_tokens}")
+        raw_host_prefetch = options.get("host_prefetch_max_inflight", None)
+        if raw_host_prefetch is None or str(raw_host_prefetch).strip() == "":
+            host_prefetch_max = (
+                self._DEFAULT_HOST_PREFETCH_MAX_INFLIGHT
+                if self._has_async_host_offload_connector()
+                else 0
+            )
+        else:
+            host_prefetch_max = int(raw_host_prefetch)
+        if host_prefetch_max < 0:
+            raise ValueError(
+                "host_prefetch_max_inflight must be >= 0, "
+                f"got {host_prefetch_max}"
+            )
         order_boost = float(options.get("waiting_order_boost", 1000.0))
         if not (order_boost > 0 and math.isfinite(order_boost)):
             raise ValueError(
@@ -764,6 +787,7 @@ class NeuronScheduler(Scheduler):
         self.waiting_order_boost = order_boost
         self.waiting_skip_s = skip_s
         self.prefill_pass_tokens = pass_tokens
+        self.host_prefetch_max_inflight = host_prefetch_max
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -787,6 +811,12 @@ class NeuronScheduler(Scheduler):
                 "Waiting requests with at most %d uncached prompt tokens may pass a "
                 "longer prefill (prefill_pass_tokens).",
                 self.prefill_pass_tokens,
+            )
+        if self.host_prefetch_max_inflight:
+            logger.info(
+                "Overlapped async host-KV prefetch enabled: up to %d in-flight "
+                "host loads alongside decode steps (host_prefetch_max_inflight).",
+                self.host_prefetch_max_inflight,
             )
         if self.prefix_refresh_s:
             logger.info(
@@ -2452,6 +2482,135 @@ class NeuronScheduler(Scheduler):
             return False
         return len(prompt_token_ids) - request.num_computed_tokens > 1
 
+    _DEFAULT_HOST_PREFETCH_MAX_INFLIGHT = 2
+    _HOST_PREFETCH_SCAN_LIMIT = 8
+
+    def _has_host_offload_connector(self) -> bool:
+        """Whether any attached KV connector exposes ``peek_host_hit``."""
+        if self.connector is None:
+            return False
+        children = getattr(self.connector, "_connectors", None) or [self.connector]
+        return any(callable(getattr(c, "peek_host_hit", None)) for c in children)
+
+    def _has_async_host_offload_connector(self) -> bool:
+        """Whether an async-transfer host offloading connector is attached."""
+        if not self._has_host_offload_connector():
+            return False
+        kv_cfg = getattr(self.vllm_config, "kv_transfer_config", None)
+        extra = getattr(kv_cfg, "kv_connector_extra_config", None) or {}
+        if extra.get("xfer_mode") == "async":
+            return True
+        children = getattr(self.connector, "_connectors", None) or [self.connector]
+        return any(getattr(c, "xfer_mode", None) == "async" for c in children)
+
+    def _inflight_host_kv_loads(self) -> int:
+        """Number of requests currently pulling KV blocks from host/remote memory."""
+        return sum(
+            1
+            for req in self.kv_holding_waiting
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and req.request_id not in self.finished_recving_kv_req_ids
+        )
+
+    def _prepare_overlap_host_kv_pull(
+        self, request: Request, running_count: int
+    ) -> bool:
+        """Verify ``request`` will admit as a 0-token async host-KV pull alongside decodes.
+
+        Conservative by design: returns True only when ``super().schedule()`` is
+        guaranteed to take ``load_kv_async=True`` (setting ``num_new_tokens=0`` and
+        parking ``request`` in ``WAITING_FOR_REMOTE_KVS`` without adding it to
+        ``self.running`` or touching DSpark verify rows). Protects any unpinned local
+        HBM hit blocks at the MRU end of each free queue so running decodes in the
+        same step cannot evict them before the waiting scan runs.
+        """
+        if not self._has_host_offload_connector():
+            return False
+        if (
+            request.status != RequestStatus.WAITING
+            or request.num_computed_tokens != 0
+            or request.skip_reading_prefix_cache
+            or getattr(request, "num_preemptions", 0)
+            or (request.num_stale_output_tokens and not request.drop_stale_output)
+            or self._is_structured_output_grammar_waiter(request)
+        ):
+            return False
+        if any(
+            deferred(request.request_id)
+            for deferred in self._connector_lookup_deferred()
+        ):
+            return False
+        (
+            local_blocks,
+            local_tokens,
+            _,
+            _,
+        ) = self._get_local_prefix_cache_hit(request)
+        partial_tail = local_tokens % self.block_size
+        block_aligned_local = local_tokens - partial_tail
+        host_hit = self._host_hit_tokens(request, block_aligned_local)
+        if host_hit <= partial_tail:
+            return False
+        replay = getattr(self, "prefix_replay_tokens", 0)
+        if replay:
+            window_loaded = self._load_restores_replay_window(request)
+            effective_ext = (
+                host_hit if window_loaded else host_hit - (host_hit % self.block_size)
+            )
+            if effective_ext <= 0:
+                return False
+            if not window_loaded and block_aligned_local + effective_ext <= replay:
+                return False
+        if self._ec_transfer_pending(request, block_aligned_local + host_hit):
+            return False
+
+        # Ensure running decodes in this step cannot evict any unpinned HBM block
+        # in ``local_blocks`` before ``super().schedule()`` re-queries the hit.
+        decode_step_blocks = max(
+            1, running_count * (2 if self.num_spec_tokens > 0 else 1)
+        )
+        manager = self.kv_cache_manager
+        coordinator = getattr(manager, "coordinator", None)
+        pools = []
+        seen_pools: set[int] = set()
+        for p in (
+            getattr(manager, "block_pool", None),
+            getattr(coordinator, "sliding_pool", None),
+        ):
+            if p is not None and id(p) not in seen_pools:
+                seen_pools.add(id(p))
+                pools.append(p)
+        pools_to_protect = []
+        for pool in pools:
+            unpinned = sum(
+                1
+                for grp in local_blocks.blocks
+                for block in grp
+                if block.ref_cnt == 0
+                and not block.is_null
+                and getattr(block, "pool", None) in (None, pool)
+            )
+            if unpinned > 0:
+                if pool.get_num_free_blocks() <= unpinned + decode_step_blocks:
+                    return False
+                pools_to_protect.append(pool)
+        for pool in pools_to_protect:
+            move_hit_blocks_to_mru(pool, [local_blocks.blocks])
+        return True
+
+    def _select_proactive_host_kv_pull(
+        self, running_count: int
+    ) -> Request | None:
+        """Pick one waiting request eligible for overlapped async host-KV prefetch."""
+        scanned = 0
+        for req in itertools.chain(self.waiting, self.holdback_queue):
+            if scanned >= self._HOST_PREFETCH_SCAN_LIMIT:
+                break
+            scanned += 1
+            if self._prepare_overlap_host_kv_pull(req, running_count=running_count):
+                return req
+        return None
+
     def _is_prefill_request(self, request: Request) -> bool:
         """Check if a request is in prefill phase.
 
@@ -3611,6 +3770,7 @@ class NeuronScheduler(Scheduler):
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
         interleave_decode_step = False
+        host_pull_saved: tuple[Request, list[Request]] | None = None
         # True when the base scheduler sees prefill requests only (3.1 and 3.2): the
         # decodes are hidden, so no step row needs a drafting slot.
         prefill_only_step = False
@@ -3618,6 +3778,17 @@ class NeuronScheduler(Scheduler):
             [req for req in self.running if not self._is_prefill_request(req)]
             if self.prefill_chunks_per_decode_step
             else []
+        )
+        can_overlap_host_pull = (
+            self.host_prefetch_max_inflight > 0
+            and admits_waiting
+            and self._pass_only is None
+            and aside is None
+            and not has_structured_output_waiting
+            and not admissible_deferred
+            and not deferred_passthrough
+            and self._kv_in_use() < self._max_kv_concurrent
+            and self._inflight_host_kv_loads() < self.host_prefetch_max_inflight
         )
         if (
             running_decodes
@@ -3636,12 +3807,30 @@ class NeuronScheduler(Scheduler):
             ]
             self.running = running_decodes
             max_num_running_reqs_override = len(self.running)
+            # Proactive host-KV prefetch: start one async Host->HBM load alongside
+            # this decode turn (0 compute tokens, no impact on decode batch or DSpark rows).
+            if (
+                can_overlap_host_pull
+                and len(self.running) + len(running_holdback) < self.max_num_active_reqs
+            ):
+                pull_req = self._select_proactive_host_kv_pull(len(self.running))
+                if pull_req is not None:
+                    original_order = list(self.waiting) + list(self.holdback_queue)
+                    self.waiting.clear()
+                    self.holdback_queue.clear()
+                    self.waiting.append(pull_req)
+                    host_pull_saved = (pull_req, original_order)
+                    max_num_running_reqs_override = len(self.running) + 1
+                    self.host_kv_pulls_proactive += 1
             logger.debug(
                 "Scheduling interleaved decode step: %d decode(s) after %d prefill "
-                "chunk step(s), hiding %d prefill",
+                "chunk step(s), hiding %d prefill%s",
                 len(self.running),
                 self._prefill_steps_since_decode,
                 len(running_holdback),
+                f", proactive host prefetch {host_pull_saved[0].request_id}"
+                if host_pull_saved is not None
+                else "",
             )
         elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
@@ -3679,6 +3868,32 @@ class NeuronScheduler(Scheduler):
                 "%d waiting, no holdback",
                 len(self.running),
                 len(self.waiting),
+            )
+        elif (
+            can_start_prefill
+            and can_overlap_host_pull
+            and self.running
+            and self.waiting
+            and self._prepare_overlap_host_kv_pull(
+                self.waiting[0], running_count=len(self.running)
+            )
+        ):
+            # Zero-bubble host-KV pull: the front waiter is a pure async host-tier load
+            # (num_new_tokens=0, parked in WAITING_FOR_REMOTE_KVS). Keep all running
+            # decodes (and their DSpark verify rows) active instead of stalling them for
+            # a 0-token step; expose only this pull waiter to the base scheduler.
+            pull_req = self.waiting[0]
+            original_order = list(self.waiting) + list(self.holdback_queue)
+            self.waiting.clear()
+            self.holdback_queue.clear()
+            self.waiting.append(pull_req)
+            host_pull_saved = (pull_req, original_order)
+            self.host_kv_pulls_overlapped += 1
+            logger.debug(
+                "Scheduling decode step overlapped with async host-KV pull %s: "
+                "%d decode request(s), no holdback",
+                pull_req.request_id,
+                len(self.running),
             )
         elif can_start_prefill:
             # 3.2 New requests waiting for prefill - hide decode requests
@@ -3813,6 +4028,15 @@ class NeuronScheduler(Scheduler):
             self._note_pass(aside, scheduler_output.num_scheduled_tokens)
         elif self._pass_only is not None:
             self._pass_debt += 1  # no prefill step came of it: the long prompt is next
+        if host_pull_saved is not None:
+            pull_req, original_order = host_pull_saved
+            preempted_in_waiting = [r for r in self.waiting if r is not pull_req]
+            pull_still_waiting = pull_req in self.waiting
+            self.waiting.clear()
+            self.waiting.extend(preempted_in_waiting)
+            self.waiting.extend(
+                r for r in original_order if (r is not pull_req) or pull_still_waiting
+            )
         while self.holdback_queue:
             self.waiting.append(self.holdback_queue.popleft())
         # Put the grammar waiters back at the front, in their queue order. A
