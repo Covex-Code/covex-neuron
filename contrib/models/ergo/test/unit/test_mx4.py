@@ -312,8 +312,8 @@ def test_tkg_mx_keeps_blocks_fp8_rows_would_zero():
             su[1, i, :] = 120
             su[1, i, ks[t] // 32] = 100 + t  # Wu = 1.5 * 2**(t - 27), 20 binades below its row
             sd[1, :, i // 32] -= 25
-    assert mxfp4_to_fp8_rows(to_blocks(cu[1]), su[1])[2] == 8  # FP8 rows would zero the Wu weights
-    assert mxfp4_to_fp8_rows(to_blocks(cd[1]), sd[1])[2] == 8 * H  # ... and these 8 blocks per Wd row
+    assert mxfp4_to_fp8_rows(to_blocks(cu[1]), su[1], fmt="e4m3")[2] == 8  # FP8 e4m3 rows would zero the Wu weights
+    assert mxfp4_to_fp8_rows(to_blocks(cd[1]), sd[1], fmt="e4m3")[2] == 8 * H  # ... and these 8 blocks per Wd row
     out = run_tkg_mx(x.bfloat16(), [1], cu, su, cd, sd)
     wd = mx4.dequant_kn(cd[1], sd[1]).double()  # [I, H]
     for t in range(T):
@@ -329,8 +329,8 @@ def test_tkg_mx_matches_fp8_kernel_when_no_block_is_zeroed():
     order of the fp32 sums): same expert math, core split and output layout."""
     T, H, I, E, busy = 4, 2048, 2048, 2, [0, 1]
     cu, su, cd, sd = mx_experts(E, H, I, outliers=False)
-    wu8, us, nu = mxfp4_to_fp8_rows(to_blocks(cu), su)  # [E, I, H], [E, I]
-    wd8, ds, nd = mxfp4_to_fp8_rows(to_blocks(cd), sd)  # [E, H, I], [E, H]
+    wu8, us, nu = mxfp4_to_fp8_rows(to_blocks(cu), su, fmt="e4m3")  # [E, I, H], [E, I]
+    wd8, ds, nd = mxfp4_to_fp8_rows(to_blocks(cd), sd, fmt="e4m3")  # [E, H, I], [E, H]
     assert nu == nd == 0
     x = tokens(T, H)
     ids, cnt = tkg_ids(E, busy)
