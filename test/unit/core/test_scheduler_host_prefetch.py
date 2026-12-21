@@ -12,6 +12,7 @@ Covers:
   HBM-hit eviction protection, tight-HBM safety fallback, and deferred-lookup guards.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -22,12 +23,38 @@ from vllm.v1.request import RequestStatus
 
 from test_scheduler_prefill_decode_interleave import step
 from test_scheduler_ttft_guard import (
+    NEW_KEYS,
     finish,
     make_request,
     make_scheduler,
-    model_dir,  # noqa: F401  (fixture)
     tokens,
 )
+
+
+@pytest.fixture
+def model_dir(tmp_path, monkeypatch):
+    for key in NEW_KEYS + (
+        "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP",
+        "VLLM_NEURON_DECODE_STEPS_PER_PREFILL",
+        "VLLM_NEURON_DECODE_TARGET_MS",
+        "VLLM_NEURON_SCHEDULER_CONTROL_FILE",
+        "VLLM_NEURON_HOST_PREFETCH_MAX_INFLIGHT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "num_hidden_layers": 1,
+        "vocab_size": 1000,
+        "max_position_embeddings": 8192,
+        "torch_dtype": "float16",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    return str(tmp_path)
 
 
 class AsyncHostConnector:
