@@ -67,6 +67,36 @@ def test_quick_demotion_evicts_one_hit_bursts_before_multiturn_session():
         assert policy.get(k) is not None
 
 
+def test_shared_system_prompt_does_not_promote_one_hit_burst_suffix():
+    """In real coding agents (Claude Code / AgentX), every one-hit burst shares the
+    system prompt. Reusing the shared prefix must NOT promote the burst's unique
+    insertion-only suffix into tier 1."""
+    policy = ComputeAwareCachePolicy(cache_capacity=30)
+    sys_keys = [_key("SYS", 0), _key("SYS", 1)]
+    m_keys = sys_keys + [_key("M", i) for i in range(6)]
+    _insert_ready(policy, m_keys, base_id=0)
+    m_ctx = _DummyCtx({k: i for i, k in enumerate(m_keys)})
+    policy.on_request_finished([m_keys], insertion_only_keys=set(), reused_keys=set(m_keys), req_context=m_ctx)
+
+    # One-hit burst shares SYS (reused_keys=set(sys_keys)) + 6 unique chunks (insertion_only).
+    b_unique = [_key("B", i) for i in range(6)]
+    _insert_ready(policy, b_unique, base_id=100)
+    b_all = sys_keys + b_unique
+    b_ctx = _DummyCtx({k: i for i, k in enumerate(b_all)})
+    policy.on_request_finished(
+        [b_all],
+        insertion_only_keys=set(b_unique),
+        reused_keys=set(sys_keys),
+        req_context=b_ctx,
+    )
+
+    evicted = policy.evict(6, protected=set())
+    assert evicted is not None
+    assert [k for k, _ in evicted] == list(reversed(b_unique))
+    for k in m_keys:
+        assert policy.get(k) is not None
+
+
 def test_strict_tail_to_head_eviction_and_recompute_cost_protection():
     policy = ComputeAwareCachePolicy(cache_capacity=200)
     # Deep multi-turn session D (40 chunks) -> high recompute bonus.

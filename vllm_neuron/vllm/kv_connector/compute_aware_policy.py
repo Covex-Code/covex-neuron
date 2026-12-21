@@ -186,17 +186,15 @@ class ComputeAwareCachePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         ordered_head_to_tail = order_request_keys(key_groups, req_context)
-        # If the request reused any cached prefix, it is a multi-turn session:
-        # promote its reused prefix AND its newly appended continuation chunks so
-        # the whole active conversation stays protected together (MORI session-level).
-        # Pure single-turn requests (reused_keys empty) keep all insertion_only_keys
-        # in probationary tier 0 for quick demotion.
-        promote_all = bool(reused_keys)
-        promoted = None if promote_all else (set(ordered_head_to_tail) - insertion_only_keys)
+        # Promote ONLY keys that were actually reused across turns into protected tier 1.
+        # Newly inserted keys (including one-hit bursts that merely share a system prompt!)
+        # stay in probationary tier 0 until reused on a subsequent turn, guaranteeing both
+        # true quick demotion under shared system prompts and zero prefix holes (a session's
+        # newly appended tail in tier 0 always evicts before its reused prefix in tier 1).
         self._apply_updates(
             list(reversed(ordered_head_to_tail)),
-            promoted_keys=promoted,
-            promote_all=promote_all,
+            promoted_keys=reused_keys,
+            promote_all=False,
         )
 
     @override
