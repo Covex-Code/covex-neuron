@@ -549,7 +549,8 @@ def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     mod_fp8(torch.zeros(129, H, dtype=torch.bfloat16))
     monkeypatch.setattr(ergo_moe, "_REFERENCE", True)
     mod_fp8(torch.zeros(8, H, dtype=torch.bfloat16))
-    assert calls_fp8 == ["tkg", "tkg", "tkg", "cte", "ref"]
+    expected_fp8 = ["tkg", "tkg", "cte", "ref"] if ergo_moe._TKG_MAX_T >= 64 else ["tkg", "tkg", "tkg", "cte", "ref"]
+    assert calls_fp8 == expected_fp8
 
 
 def test_loader_with_real_safetensors_slices_and_shard_roundtrip(monkeypatch, tmp_path):

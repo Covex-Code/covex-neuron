@@ -55,10 +55,11 @@ _COMPACT = os.environ.get("VLLM_NEURON_ERGO_MOE_COMPACT", "0") == "1"
 # VLLM_NEURON_ERGO_PREFILL_FP32_ACC=1: opt-in fp32 expert accumulation in the prefill kernel (SA-3).
 _PREFILL_FP32_ACC = os.environ.get("VLLM_NEURON_ERGO_PREFILL_FP32_ACC", "0") == "1"
 _TKG_MAX_T = 128
+_MX_TKG_MAX_T = 32
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
-from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows
+from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +238,7 @@ class ErgoMoE(nn.Module):
         super().__init__()
         self.tp_group = get_tp_group()
         tp = self.tp_group.world_size
-        H, E, I = config.hidden_size, config.num_experts, config.moe_intermediate_size
+        H, E, I = config.hidden_size, config.num_experts, config.moe_intermediate_size  # noqa: E741
         Is = config.shared_intermediate_size
         assert E % tp == 0, f"{E} experts do not split over {tp} cores"
         assert Is % tp == 0
@@ -409,12 +410,15 @@ class ErgoMoE(nn.Module):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         T = x.shape[0]
-        if self.mxfp4_post_scale:
+        if getattr(self, "mxfp4_post_scale", False):
             from .kernels.moe_tkg_mx_opt import (
                 build_decode_chunks_torch,
+                ergo_moe_tkg_mx_e5m2_rows_kernel,
                 ergo_moe_tkg_mx_pm_fused_kernel,
                 ergo_moe_tkg_mx_pm_kernel,
+                ergo_moe_tkg_mx_rows_kernel,
             )
+            from .mx4_exact import row_exact_e5m2_eligible
 
             if T in (1, 2, 4):
                 active = (comb != 0).any(dim=0)                                   # [El]
@@ -433,6 +437,58 @@ class ErgoMoE(nn.Module):
                 r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
                 w = comb.t() * r                                                  # [El, T]
                 return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
+
+            if T > _MX_TKG_MAX_T:
+                # Expert-outer single-pass 4-bit decode/verify kernel (BLOCK_T=32, skew-immune up to T=256).
+                # Uses on-chip exact E5M2 dense 128x32 matmul when every row fits within the normal-only
+                # E5M2 bound (Delta_e <= 26, true for all 33.8B blocks of Ergo), with automatic exact
+                # 1D block-diagonal fallback for wider arbitrary legal MXFP4 spreads (0 zeroed blocks).
+                chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=32)
+                use_e5m2 = (
+                    self.up_sc.device.type == "meta"
+                    or (
+                        row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
+                        and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
+                    )
+                )
+                if use_e5m2:
+                    out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
+                        x=x,
+                        chunk_exp=chunk_exp,
+                        chunk_tok=chunk_tok,
+                        chunk_aff=chunk_aff,
+                        num_chunks=num_chunks,
+                        up_codes=self.up_codes,
+                        up_sc=self.up_sc,
+                        dn_codes=self.dn_codes,
+                        dn_sc=self.dn_sc,
+                        expert_norm=self.expert_norm,
+                        eps=self.eps,
+                        dge="auto",
+                        nbuf=4,
+                        nconv=2,
+                        scale_engine="vector",
+                    )
+                else:
+                    out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
+                        x=x,
+                        chunk_exp=chunk_exp,
+                        chunk_tok=chunk_tok,
+                        chunk_aff=chunk_aff,
+                        num_chunks=num_chunks,
+                        up_codes=self.up_codes,
+                        up_sc=self.up_sc,
+                        dn_codes=self.dn_codes,
+                        dn_sc=self.dn_sc,
+                        expert_norm=self.expert_norm,
+                        eps=self.eps,
+                        dge="auto",
+                        nbuf=3,
+                        nconv=2,
+                        scalar_scale=True,
+                    )
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                return out.float()
 
             chunk_t = 2 if T <= 8 else 4
             chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
@@ -586,14 +642,16 @@ class ErgoMoE(nn.Module):
             comb = dense_routing(weights, ids, self.num_experts)                     # [T, E]
 
         path = moe_path(x.shape[0], _REFERENCE)
-        if self.experts_mxfp4:
+        if getattr(self, "experts_mxfp4", False):
+            if path == "reference":
+                return self._routed_reference_mx(x, comb)
+            if getattr(self, "mxfp4_post_scale", False) and x.shape[0] <= _ROWS_MAX_T:
+                return self._routed_tkg_mx(x, comb)
             if path == "blocksparse":
                 return self._routed_blocksparse_mx(x, comb)
-            if path == "tkg":
+            if x.shape[0] <= _MX_TKG_MAX_T:
                 return self._routed_tkg_mx(x, comb)
-            if path == "tkg_chunks":
-                return self._routed_tkg_mx_chunks(x, comb)
-            return self._routed_reference_mx(x, comb)
+            return self._routed_tkg_mx_chunks(x, comb)
         if path == "compacted":
             return self._routed_compacted(x, comb)
         if path == "tkg_rows":
@@ -618,7 +676,7 @@ class ErgoMoE(nn.Module):
         """Native MXFP4 decode kernel on 32-token chunks for 33 to 128 tokens. fp32 ``[T, H]``."""
         T = x.shape[0]
         return torch.cat(
-            [self._routed_tkg_mx(x[i : i + _TKG_MAX_T], comb[i : i + _TKG_MAX_T]) for i in range(0, T, _TKG_MAX_T)],
+            [self._routed_tkg_mx(x[i : i + _MX_TKG_MAX_T], comb[i : i + _MX_TKG_MAX_T]) for i in range(0, T, _MX_TKG_MAX_T)],
             dim=0,
         )
 

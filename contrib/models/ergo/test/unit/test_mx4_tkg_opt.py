@@ -298,6 +298,23 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref32 = _full_moe_ref(x32, comb32, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on32.numpy() - ref32).max() / np.abs(ref32).max()) < 1e-5
 
+    # Flag on, T=64 with Delta_e <= 26 -> on-chip exact E5M2 dense rows kernel
+    x64 = _exact_tokens(64, H, seed=85)
+    comb64 = torch.zeros(64, E, dtype=torch.float32)
+    comb64[0, 0], comb64[33, 0], comb64[50, 2] = 0.5, 0.5, 1.0
+    if float((layer.up_sc.to(torch.int32).amax(dim=-2) - layer.up_sc.to(torch.int32).amin(dim=-2)).max()) <= 26 and float((layer.dn_sc.to(torch.int32).amax(dim=-2) - layer.dn_sc.to(torch.int32).amin(dim=-2)).max()) <= 26:
+        y_on64 = layer._routed_tkg_mx(x64, comb64).detach()
+        assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
+        ref64 = _full_moe_ref(x64, comb64, cu, su, cd, sd, norm_d)
+        assert float(np.abs(y_on64.numpy() - ref64).max() / np.abs(ref64).max()) < 1e-4
+
+    # Wide arbitrary spread Delta_e = 30 > 26 -> automatic exact 1D block-diagonal fallback (0 zeroed blocks)
+    with torch.no_grad():
+        layer.dn_sc[0, 0, 0] = 140
+        layer.dn_sc[0, 1, 0] = 110
+    layer._routed_tkg_mx(x64, comb64)
+    assert called[-1][0] == "ergo_moe_tkg_mx_rows_kernel"
+
 
 # --------------------------------------------------------------------------- Kernel exactness
 
@@ -401,3 +418,83 @@ def test_tkg_pm_fused_zero_chunks():
         )
     )
     assert np.array_equal(out, np.zeros((T, H), dtype=np.float32))
+
+
+# --------------------------------------------------------------------------- Exact bounds & expert-outer rows kernels
+
+
+def test_mx4_exact_bounds_and_min_scale_bands():
+    from ergo_neuron.mx4_exact import exact_span_bound, min_scale_bands, row_exact_e5m2_eligible
+
+    assert (exact_span_bound("legacy_e4m3", False), exact_span_bound("legacy_e4m3", True)) == (10, 13)
+    assert (exact_span_bound("e4m3fn", False), exact_span_bound("e4m3fn", True)) == (11, 14)
+    assert (exact_span_bound("e5m2", False), exact_span_bound("e5m2", True)) == (26, 28)
+
+    # Pathological 4-block exponent vector {0, 20, 40, 60} (shifted by +60 to stay inside valid UE8M0)
+    exps = [60, 80, 100, 120]
+    b_e4 = min_scale_bands(exps, fmt="legacy_e4m3", allow_subnormals=False)
+    b_e5 = min_scale_bands(exps, fmt="e5m2", allow_subnormals=False)
+    assert len(b_e4) == 4  # fixed 2-band fallback would fail; interval-stabbing finds exact 4 bands
+    assert len(b_e5) == 2  # E5M2 spans 26 -> {60, 80} and {100, 120} fit in 2 bands!
+    assert sorted(i for _, idxs in b_e4 for i in idxs) == [0, 1, 2, 3]
+    assert sorted(i for _, idxs in b_e5 for i in idxs) == [0, 1, 2, 3]
+
+    # Row eligibility check: Delta_e = 18 (Ergo max) and 26 eligible; Delta_e = 27 ineligible normal-only
+    sc_ok = torch.tensor([[135, 135], [135 - 18, 135 - 26]], dtype=torch.uint8)
+    assert row_exact_e5m2_eligible(sc_ok, allow_subnormals=False) is True
+    sc_wide = torch.tensor([[135, 135], [135 - 27, 135]], dtype=torch.uint8)
+    assert row_exact_e5m2_eligible(sc_wide, allow_subnormals=False) is False
+    assert row_exact_e5m2_eligible(sc_wide, allow_subnormals=True) is True
+
+
+def test_tkg_mx_rows_and_e5m2_dense_match_reference_with_skew():
+    from ergo_neuron.kernels.moe_tkg_mx_opt import (
+        ergo_moe_tkg_mx_e5m2_rows_kernel,
+        ergo_moe_tkg_mx_rows_kernel,
+        rows_sbuf_bytes,
+    )
+
+    assert rows_sbuf_bytes(32, 8192, 2048) <= TKG_OPT_SBUF_BUDGET
+
+    T, H, I, E = 64, 2048, 1024, 4
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=501, outliers=False)
+    # Include Delta_e = 18 (Ergo max) and Delta_e = 26 (E5M2 normal-only bound)
+    sd[0, :64, 0] = 135
+    sd[0, :64, 1] = 135 - 26
+    su[0, :64, 0] = 135
+    su[0, :64, 1] = 135 - 18
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    x = _exact_tokens(T, H, seed=502)
+    norm = (0.5 + torch.rand(E, H, generator=torch.Generator().manual_seed(503))).float()
+    comb = torch.zeros(T, E, dtype=torch.float32)
+    # Cross-chunk skew: 36 tokens on expert 0 (> BLOCK_T=32), 16 on expert 1, 7 on expert 2, 1 on expert 3
+    for t in range(36):
+        comb[t, 0] = 0.45
+    for t in range(0, 64, 4):
+        comb[t, 1] = 0.30
+    for t in range(3, 56, 8):
+        comb[t, 2] = 0.25
+    comb[63, 3] = 0.50
+
+    ce, ct, ca, nc = build_decode_chunks_torch(comb, chunk_t=32)
+    out_1d = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_rows_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy(), eps=1e-6
+        )
+    )
+    out_e5 = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_e5m2_rows_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy(), eps=1e-6
+        )
+    )
+    ref = _full_moe_ref(x, comb, cu, su, cd, sd, norm, eps=1e-6)
+    err_1d = float(np.abs(out_1d - ref).max() / np.abs(ref).max())
+    err_e5 = float(np.abs(out_e5 - ref).max() / np.abs(ref).max())
+    err_pair = float(np.abs(out_e5 - out_1d).max() / np.abs(out_1d).max())
+    assert err_1d < 1e-4, err_1d
+    assert err_e5 < 1e-4, err_e5
+    assert err_pair < 1e-5, err_pair
+    unrouted = (comb.sum(dim=1) == 0).numpy()
+    if unrouted.any():
+        assert np.array_equal(out_1d[unrouted], np.zeros_like(out_1d[unrouted]))
+        assert np.array_equal(out_e5[unrouted], np.zeros_like(out_e5[unrouted]))
