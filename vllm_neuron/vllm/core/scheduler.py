@@ -7,11 +7,13 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import itertools
 import logging
 import math
 import os
 import time
 from collections import deque
+from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
@@ -38,6 +40,11 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.utils import prefill_pack
+from vllm_neuron.vllm.core.eviction_log import EvictionLog
+from vllm_neuron.vllm.core.hit_first import CacheVersion, move_hit_blocks_to_mru
+from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
+from vllm_neuron.vllm.spec_decode import dspark_rows
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -61,6 +68,53 @@ logger = logging.getLogger(__name__)
 # the scheduler that owns the wrapper.
 _KV_TRACKER_OWNER = "_neuron_kv_tracker_owner"
 
+# waiting_order "hit_first": how long a waiting request's prefix lookup is kept while
+# the cache contents keep changing, and how often the same hit path is moved away from
+# LRU eviction.
+HIT_LOOKUP_KEEP_S = 5.0
+HIT_PROTECT_EVERY_S = 1.0
+
+
+def _dcp_bucket_stride(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> int:
+    """Return the DCP stride of the prefill buckets: DCP size x the sharded block size.
+
+    The model runner uses DCP size x ``cache_config.block_size`` of the worker
+    (the block size of the DCP-sharded, full-attention groups). Before it builds
+    the scheduler, the engine core sets ``cache_config.block_size`` to the
+    smallest group block size. With --kv-cache-dtype-skip-layers the groups can
+    differ (Ergo: FP8 global at 32, BF16 sliding at 16), so take the block size
+    from the DCP-sharded groups, or the two bucket lists would differ.
+
+    Args:
+        vllm_config: The engine's vLLM config.
+        kv_cache_config: The KV cache config the scheduler is built with.
+
+    Returns:
+        1 without DCP; else DCP size x the largest DCP-sharded group block size
+        (``cache_config.block_size`` if no group is DCP-sharded).
+
+    Example:
+        >>> # DCP 8, groups: full attention (sharded) 32, sliding windows 16
+        >>> _dcp_bucket_stride(vllm_config, kv_cache_config)
+        256
+    """
+    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+    if dcp_size <= 1:
+        return 1
+    sharded_block_sizes = [
+        group.kv_cache_spec.block_size
+        for group in kv_cache_config.kv_cache_groups
+        if getattr(group.kv_cache_spec, "dcp_sharded", False)
+    ]
+    block_size = (
+        max(sharded_block_sizes)
+        if sharded_block_sizes
+        else vllm_config.cache_config.block_size
+    )
+    return dcp_size * block_size
+
 
 def _kv_capacity_guidance() -> str:
     """Return capacity guidance for the active KV budget policy."""
@@ -81,6 +135,22 @@ def _scheduler_option(neuron_config, key: str, default):
     if value is not None and str(value).strip() != "":
         return value
     return neuron_config.get(key, default)
+
+
+def skip_decode_holdback(kv_transfer_config, rows_graphs: tuple[int, ...]) -> bool:
+    """Whether a pure KV consumer keeps its running decodes beside a request that joins (see ``__init__``).
+
+    Never with the verify row budget (VLLM_NEURON_DSPARK_ROWS): ``_share_verify_rows`` plans the rows of the running
+    requests before the base scheduler admits anyone, and the base pads an admitted one-token recompute to 1 + K rows
+    when it runs beside decodes. Those rows are not in the plan, so the step could need more rows than the largest
+    graph. With the holdback the request runs alone (its padding is dropped) or waits for a step of its own.
+    """
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_consumer
+        and not kv_transfer_config.is_kv_producer
+        and not rows_graphs
+    )
 
 
 class SchedulerState(Enum):
@@ -233,11 +303,13 @@ class NeuronScheduler(Scheduler):
         # decides whether the actual waiters qualify. ``is_kv_consumer`` is also true for
         # kv_both, which produces as well and can hold a local prefill that does need the
         # holdback, so exclude a producer too and keep this to a pure decode pool.
-        self._skip_decode_holdback = (
-            kv_transfer_config is not None
-            and kv_transfer_config.is_kv_consumer
-            and not kv_transfer_config.is_kv_producer
+        # Never with the verify row budget (VLLM_NEURON_DSPARK_ROWS): see skip_decode_holdback.
+        self._rows_graphs: tuple[int, ...] = (
+            dspark_rows.parse_rows(envs.VLLM_NEURON_DSPARK_ROWS)
+            if getattr(vllm_config.speculative_config, "method", None) == "dspark"
+            else ()
         )
+        self._skip_decode_holdback = skip_decode_holdback(kv_transfer_config, self._rows_graphs)
         logger.info(
             "Decode holdback skip: %s. A pure KV consumer keeps the running decodes when "
             "every admissible waiter is an asynchronous KV pull.",
@@ -307,10 +379,7 @@ class NeuronScheduler(Scheduler):
             else None
         )
 
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        dcp_stride = (
-            dcp_size * vllm_config.cache_config.block_size if dcp_size > 1 else 1
-        )
+        dcp_stride = _dcp_bucket_stride(vllm_config, kv_cache_config)
         self.num_batched_tokens_buckets = resolve_num_batched_tokens_buckets(
             max_num_batched_tokens,
             configured_buckets=neuron_config.get("num_batched_tokens_buckets"),
@@ -331,8 +400,13 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit: 1, or VLLM_NEURON_PREFILL_PACK requests that share one chunk
+        # (see vllm_neuron/utils/prefill_pack.py).
+        self._pack: int = prefill_pack.pack_size()
+        self.max_prefills_per_batch: int = self._pack
+        self._dcp_stride: int = dcp_stride
+        # While the base scheduler fills a packed prefill chunk: the stride a cut piece must end on.
+        self._pack_cut_stride: int = 0
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -345,6 +419,12 @@ class NeuronScheduler(Scheduler):
                 self.max_num_seqs,
                 step=neuron_config.get("num_seqs_bucket_step"),
             )
+
+        # DSpark verify steps on a fixed row budget (VLLM_NEURON_DSPARK_ROWS): the row counts of the graphs, or ().
+        # (self._rows_graphs is set above, before the decode holdback flag that depends on it.)
+        self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
+        self._rows_clock = 0
+        self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -441,8 +521,9 @@ class NeuronScheduler(Scheduler):
         # slower prefill. 1 (default) is one decode step per turn.
         # decode_target_ms > 0: choose the decode
         # steps per turn from measured step times, so that a decoding request's
-        # time per token, (N x prefill step + M x decode step) / M, stays within
-        # the target. decode_steps_per_prefill is the floor, 16 the cap; until
+        # time per token, (N x prefill step + M x decode step) / (M x tokens per
+        # decode step), stays within the target. Tokens per decode step is 1, or
+        # measured when verify steps run. decode_steps_per_prefill is the floor, 16 the cap; until
         # both step kinds have been measured the floor is used.
         self._startup_scheduler_options = {
             "prefill_chunks_per_decode_step": _scheduler_option(
@@ -454,7 +535,97 @@ class NeuronScheduler(Scheduler):
             "decode_target_ms": _scheduler_option(
                 neuron_config, "decode_target_ms", 0.0
             ),
+            # prefix_refresh_s > 0: at most this often, move the cached blocks of
+            # the waiting requests' prompt prefixes that no request holds to the
+            # most-recently-used end of the free queue, so LRU eviction takes the
+            # prefixes of conversations with no request waiting first. Under a
+            # long queue (AgentX c24: ~24 waiting, ~1,000 s each) the pool turns
+            # over before a request reaches the front, and its prefix, cached
+            # when its previous turn ended, is gone. Eviction order only: no
+            # block is held, the free count does not change.
+            "prefix_refresh_s": _scheduler_option(
+                neuron_config, "prefix_refresh_s", 0.0
+            ),
+            # ttft_guard_s > 0: while the oldest waiting request (no token
+            # computed yet) has waited at least this long, the decode turns use
+            # ttft_guard_target_ms in place of decode_target_ms (0: the floor,
+            # decode_steps_per_prefill), so the prefill gets a larger share of
+            # the time until the queue is younger again.
+            "ttft_guard_s": _scheduler_option(neuron_config, "ttft_guard_s", 0.0),
+            "ttft_guard_target_ms": _scheduler_option(
+                neuron_config, "ttft_guard_target_ms", 0.0
+            ),
+            # waiting_order "uncached_first": when a new prefill may start, the
+            # waiting requests that have not started are ordered by the prompt
+            # tokens they still have to compute (fewest first; FCFS among
+            # equals). A request whose prefix is still cached goes before its
+            # prefix is evicted, and the prefill slot does the least work per
+            # request (SGLang shortest-prefill-first, TensorRT-LLM
+            # shortest_uncached_first). waiting_order_age_s > 0 bounds the
+            # starvation: requests waiting that long go first, oldest first.
+            # "aged_cost" orders by uncached tokens minus waiting_order_boost x
+            # seconds waited: a request is passed by free newcomers for about
+            # uncached / boost seconds, so large requests reach the front at
+            # different times (waiting_order_age_s is not used).
+            # "fcfs" (default) keeps the arrival order.
+            # "hit_first": the request with the deepest cached prefix (HBM plus
+            # host tier) first, arrival order among equals; with
+            # waiting_order_age_s > 0 the aged requests go first and keep that
+            # order among themselves. A request whose KV blocks do not fit may be
+            # passed by others for waiting_skip_s seconds (0: never passed); after
+            # that nothing passes it. The cached blocks of the request about to
+            # start, and of the ones passing it, are kept out of LRU eviction.
+            "waiting_order": _scheduler_option(neuron_config, "waiting_order", "fcfs"),
+            "waiting_skip_s": _scheduler_option(neuron_config, "waiting_skip_s", 600.0),
+            # prefill_pass_tokens > 0: while a long prompt is prefilled, a waiting
+            # request with at most this many uncached prompt tokens may run between
+            # its chunks. See _set_long_prefill_aside. 0 (default): off.
+            "prefill_pass_tokens": _scheduler_option(
+                neuron_config, "prefill_pass_tokens", 0
+            ),
+            "waiting_order_age_s": _scheduler_option(
+                neuron_config, "waiting_order_age_s", 0.0
+            ),
+            "waiting_order_boost": _scheduler_option(
+                neuron_config, "waiting_order_boost", 1000.0
+            ),
         }
+        # request id -> (uncached prompt tokens, scheduler clock when looked up).
+        self._uncached_tokens: dict[str, tuple[int, float]] = {}
+        self._prefix_refreshed_at: float | None = None
+        # waiting_order hit_first: request id -> (cached prefix tokens, cache
+        # version when looked up); the version moves when a block is cached,
+        # evicted or the cache is reset (HBM), or a host chunk is stored or
+        # evicted. Arrival number of each request. Request id -> free blocks it
+        # needed when the KV cache refused it. Last protection pass.
+        # prefill_pass_tokens: request id -> (uncached prompt tokens, clock when
+        # looked up); whether a passing prefill is under way; the chunks that the
+        # long prompt has to get before the next one may pass; requests that passed.
+        self._pass_memo: dict[str, tuple[int, float]] = {}
+        self._passing = False
+        self._pass_only: Request | None = None  # the request that may start now
+        self._pass_debt = 0
+        self.prefill_passes = 0
+        self.prefill_pass_refusals: dict[str, int] = {}
+        self._pass_logged_at: float | None = None
+        self._cache_version = CacheVersion()
+        # request id -> (cached prompt tokens, cache version, time of the lookup)
+        self._hit_memo: dict[str, tuple[int, tuple[int, int], float]] = {}
+        self._arrival_no = 0
+        self._arrival: dict[str, int] = {}
+        self._skip_needs: dict[str, tuple[int, ...]] = {}
+        self._protected: tuple | None = None
+        self._protected_at = 0.0
+        self.hit_first_blocks_protected = 0
+        self.hit_first_lookups = 0
+        self._optional_failed: set[str] = set()
+        self.prefix_refresh_blocks_moved = 0
+        self._refresh_calls = 0
+        self._refresh_seconds = 0.0
+        self._refresh_logged_at: float | None = None
+        # request id -> scheduler clock when first seen waiting (ttft_guard_s).
+        self._waiting_seen: dict[str, float] = {}
+        self._ttft_guard_on = False
         self._set_scheduler_options(self._startup_scheduler_options)
         # Prefill-chunk steps scheduled since the decodes last had their turn,
         # and interleaved decode steps run in the current turn.
@@ -463,17 +634,46 @@ class NeuronScheduler(Scheduler):
         self.max_decode_steps_per_prefill = 16
         # EMA (weight 0.2 on the new value) of measured step seconds per kind.
         self._step_time_ema: dict[str, float] = {}
+        # Tokens a request gets from one decode step (1 without drafts), averaged.
+        self._decode_tokens_ema: float | None = None
         # id(SchedulerOutput) -> (kind, time it was scheduled), until its output.
         self._pending_step_kinds: dict[int, tuple[str, float]] = {}
         self._last_output_time: float | None = None
         self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
         # Optional control file (VLLM_NEURON_SCHEDULER_CONTROL_FILE) for
-        # benchmark sweeps: the three options above are read from it again
+        # benchmark sweeps: the options above are read from it again
         # while the server runs, so one server start serves several settings.
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
         self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
+        # Optional eviction / admission log (VLLM_NEURON_EVICTION_LOG, rank 0) and
+        # per-step trace (VLLM_NEURON_STEP_TRACE). The two variables are read here and
+        # never again; they are the start-up values of the control file's
+        # eviction_log and step_trace keys, which switch each log on or off while
+        # the server runs. _diag_requested: the path last asked for (the variable at
+        # first), so that a re-read of the control file acts only on a change.
+        # Hand the runner only the output tail of a request it does not hold
+        # (VLLM_NEURON_TAIL_TOKEN_IDS); see _make_cached_request_data.
+        self._tail_token_ids = envs.VLLM_NEURON_TAIL_TOKEN_IDS
+        self._startup_diag = {
+            "eviction_log": envs.VLLM_NEURON_EVICTION_LOG or "",
+            "step_trace": envs.VLLM_NEURON_STEP_TRACE or "",
+        }
+        self._diag_requested = dict(self._startup_diag)
+        self._eviction_rank = getattr(
+            vllm_config.parallel_config, "data_parallel_rank", 0
+        )
+        self._eviction_block_size = block_size
+        self._eviction_log = EvictionLog.from_env(
+            envs.VLLM_NEURON_EVICTION_LOG,
+            self._eviction_rank,
+            lambda: self._clock(),
+            block_size,
+        )
+        self._attach_eviction_log()
+        # None when off: schedule() and update_from_output() then do one attribute test.
+        self._step_trace = self._open_step_trace(self._startup_diag["step_trace"])
         self._control_checked_at: float | None = None
         self._control_mtime: int | None = None
         self._log_scheduler_options()
@@ -518,9 +718,47 @@ class NeuronScheduler(Scheduler):
             raise ValueError(f"decode_steps_per_prefill must be >= 1, got {m}")
         if not target_ms >= 0:
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
+        refresh_s = float(options.get("prefix_refresh_s", 0.0))
+        order = str(options.get("waiting_order", "fcfs")).strip().lower()
+        if order not in ("fcfs", "uncached_first", "aged_cost", "hit_first"):
+            raise ValueError(
+                "waiting_order must be fcfs, uncached_first, aged_cost or "
+                f"hit_first, got {order!r}"
+            )
+        skip_s = float(options.get("waiting_skip_s", 600.0))
+        if not (skip_s >= 0 and math.isfinite(skip_s)):
+            raise ValueError(f"waiting_skip_s must be >= 0 and finite, got {skip_s}")
+        pass_tokens = int(options.get("prefill_pass_tokens", 0))
+        if pass_tokens < 0:
+            raise ValueError(f"prefill_pass_tokens must be >= 0, got {pass_tokens}")
+        order_boost = float(options.get("waiting_order_boost", 1000.0))
+        if not (order_boost > 0 and math.isfinite(order_boost)):
+            raise ValueError(
+                f"waiting_order_boost must be > 0 and finite, got {order_boost}"
+            )
+        order_age_s = float(options.get("waiting_order_age_s", 0.0))
+        if not order_age_s >= 0:
+            raise ValueError(f"waiting_order_age_s must be >= 0, got {order_age_s}")
+        guard_s = float(options.get("ttft_guard_s", 0.0))
+        guard_target_ms = float(options.get("ttft_guard_target_ms", 0.0))
+        for key, value in (
+            ("prefix_refresh_s", refresh_s),
+            ("ttft_guard_s", guard_s),
+            ("ttft_guard_target_ms", guard_target_ms),
+        ):
+            if not value >= 0:
+                raise ValueError(f"{key} must be >= 0, got {value}")
         self.prefill_chunks_per_decode_step = n
         self.decode_steps_per_prefill = m
         self.decode_target_s = target_ms / 1e3
+        self.prefix_refresh_s = refresh_s
+        self.ttft_guard_s = guard_s
+        self.ttft_guard_target_s = guard_target_ms / 1e3
+        self.waiting_order = order
+        self.waiting_order_age_s = order_age_s
+        self.waiting_order_boost = order_boost
+        self.waiting_skip_s = skip_s
+        self.prefill_pass_tokens = pass_tokens
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -539,15 +777,740 @@ class NeuronScheduler(Scheduler):
             )
         elif self._control_file:
             logger.info("Decode steps between prefill chunks: off.")
+        if self.prefill_pass_tokens:
+            logger.info(
+                "Waiting requests with at most %d uncached prompt tokens may pass a "
+                "longer prefill (prefill_pass_tokens).",
+                self.prefill_pass_tokens,
+            )
+        if self.prefix_refresh_s:
+            logger.info(
+                "Waiting requests' cached prefixes moved to the MRU end of the "
+                "free queue every %g s (prefix_refresh_s).",
+                self.prefix_refresh_s,
+            )
+        if self.waiting_order == "aged_cost":
+            logger.info(
+                "Waiting requests ordered aged_cost when a prefill may start: "
+                "waiting_order=aged_cost boost=%g tok/s (uncached tokens minus "
+                "boost x seconds waited).",
+                self.waiting_order_boost,
+            )
+            if self.waiting_order_age_s:
+                logger.info(
+                    "waiting_order_age_s=%g is not used with aged_cost.",
+                    self.waiting_order_age_s,
+                )
+        elif self.waiting_order == "hit_first":
+            logger.info(
+                "Waiting requests ordered hit_first when a prefill may start: deepest "
+                "cached prefix first%s; a request the KV cache refused is passed by "
+                "others for at most %g s (waiting_skip_s).",
+                f", after those waiting {self.waiting_order_age_s:g} s or more"
+                if self.waiting_order_age_s
+                else "",
+                self.waiting_skip_s,
+            )
+        elif self.waiting_order != "fcfs":
+            logger.info(
+                "Waiting requests ordered %s when a prefill may start%s.",
+                self.waiting_order,
+                f", after those waiting {self.waiting_order_age_s:g} s or more"
+                if self.waiting_order_age_s
+                else "",
+            )
+        if self.ttft_guard_s:
+            logger.info(
+                "TTFT guard: while a request has waited %g s or more, decode turns "
+                "use %s (ttft_guard_s, ttft_guard_target_ms).",
+                self.ttft_guard_s,
+                f"{self.ttft_guard_target_s * 1e3:g} ms per token"
+                if self.ttft_guard_target_s
+                else "decode_steps_per_prefill",
+            )
 
     def _measures_step_times(self) -> bool:
-        return bool(self.decode_target_s or self._control_file)
+        return bool(
+            self.decode_target_s or self.ttft_guard_target_s or self._control_file
+        )
+
+    def _track_waiting(self) -> None:
+        """Remember when each waiting request that has not started was first
+        seen; drop the ones that left. Kept under every waiting_order, so that
+        a control-file flip to aged_cost finds the waits already counted."""
+        now = self._clock()
+        seen = self._waiting_seen
+        self._waiting_seen = {
+            req.request_id: seen.get(req.request_id, now)
+            for req in self.waiting
+            if req.num_computed_tokens == 0
+        }
+
+    def _update_ttft_guard(self) -> None:
+        """ttft_guard_s: track when each waiting request was first seen and
+        switch the guard on while the oldest has waited ttft_guard_s or more."""
+        self._track_waiting()
+        now = self._clock()
+        if not self.ttft_guard_s:
+            self._ttft_guard_on = False
+            return
+        oldest = min(self._waiting_seen.values(), default=now)
+        on = now - oldest >= self.ttft_guard_s
+        if on != self._ttft_guard_on:
+            self._ttft_guard_on = on
+            logger.info(
+                "TTFT guard %s: oldest waiting request %.0f s, %d waiting.",
+                "on" if on else "off",
+                now - oldest,
+                len(self._waiting_seen),
+            )
+
+    def _attach_eviction_log(self) -> None:
+        """Wrap the block pool of the current KV cache manager for the eviction
+        log. Does nothing when the log is off."""
+        if self._eviction_log is not None:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.attach(
+                    getattr(self.kv_cache_manager, "block_pool", None)
+                ),
+            )
+
+    def _lookup_enabled(self, req) -> bool:
+        """Whether get_computed_blocks would read the prefix cache for req."""
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return False
+        return not getattr(req, "skip_reading_prefix_cache", False)
+
+    def _host_hit_tokens(self, req, hbm_hit_tokens: int) -> int:
+        """Tokens of req that a host-tier load would supply past its HBM hit.
+
+        Asks each KV connector (or MultiConnector child) that has ``peek_host_hit``;
+        it reads the host index and changes no state. 0 without such a connector.
+        Used only to order the waiting queue: the base scheduler still asks the
+        connector for the real hit at admission, so output does not change.
+        """
+        if self.connector is None:
+            return 0
+        children = getattr(self.connector, "_connectors", None) or [self.connector]
+        total = 0
+        for child in children:
+            peek = getattr(child, "peek_host_hit", None)
+            if callable(peek):
+                total += int(peek(req, hbm_hit_tokens) or 0)
+        return min(total, max(req.num_prompt_tokens - hbm_hit_tokens, 0))
+
+    def _run_optional(self, name: str, fn) -> None:
+        """Run one of the optional TTFT features. If it raises, log it once and
+        turn the feature off for the rest of the run instead of failing the
+        engine step."""
+        if name in self._optional_failed:
+            return
+        try:
+            fn()
+        except Exception:
+            self._optional_failed.add(name)
+            logger.exception(
+                "%s failed and is switched off for the rest of this run.", name
+            )
+
+    def _order_waiting(self) -> None:
+        """waiting_order uncached_first / aged_cost: when no prefill is in
+        progress (a new one may start this step), put the waiting requests that
+        have not started in order. uncached_first: by uncached prompt tokens,
+        after any request waiting waiting_order_age_s or more (oldest first).
+        aged_cost: by uncached tokens minus waiting_order_boost x seconds
+        waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
+        place at the front. A request's uncached count is its prompt minus its
+        HBM prefix hit minus the host-tier hit past it (``peek_host_hit`` of the
+        KV connector, when there is one). It is looked up at most every 5 s (one
+        lookup walks its block hashes)."""
+        if self._eviction_log is not None:
+            # Flags of an earlier pass are stale once this step skips the pass.
+            self._eviction_log.note_waiting_order({})
+        if self.waiting_order == "fcfs" or len(self.waiting) < 2:
+            return
+        if self.has_prefill_in_running:
+            return
+        if self.waiting_order == "hit_first":
+            self._order_hit_first()
+            return
+        manager = self.kv_cache_manager
+        now = self._clock()
+        fixed, movable = [], []
+        for req in self.waiting:
+            if (
+                req.num_computed_tokens == 0
+                and req.num_preemptions == 0
+                and not self._is_structured_output_grammar_waiter(req)
+                and req not in self.deferred_waiting
+            ):
+                movable.append(req)
+            else:
+                fixed.append(req)
+        if len(movable) < 2:
+            return
+        if "ttft_guard" in self._optional_failed:
+            # The waits are normally kept by _update_ttft_guard; without it
+            # they would stay empty and aged_cost would never age.
+            self._track_waiting()
+        cache = self._uncached_tokens
+        live = {}
+        for req in movable:
+            entry = cache.get(req.request_id)
+            if entry is None or now - entry[1] >= 5.0:
+                hit_tokens = 0
+                if self._lookup_enabled(req) and req.block_hashes:
+                    hit_tokens = manager.coordinator.find_longest_cache_hit(
+                        req.block_hashes, req.num_tokens - 1
+                    )[1]
+                    # A host-tier hit past the HBM hit is not computed either.
+                    hit_tokens += self._host_hit_tokens(req, hit_tokens)
+                entry = (req.num_prompt_tokens - hit_tokens, now)
+            live[req.request_id] = entry
+        self._uncached_tokens = live
+        age = self.waiting_order_age_s
+        boost = self.waiting_order_boost
+        aged_cost = self.waiting_order == "aged_cost"
+        seen = self._waiting_seen
+
+        def key(req):
+            waited = now - seen.get(req.request_id, now)
+            if aged_cost:
+                return live[req.request_id][0] - boost * waited
+            if age and waited >= age:
+                return (0, -waited)
+            return (1, live[req.request_id][0])
+
+        movable.sort(key=key)  # stable: FCFS among equals
+        self.waiting.clear()
+        self.waiting.extend(fixed + movable)
+        if self._eviction_log is not None:
+            self._eviction_log.note_waiting_order(
+                {
+                    req.request_id: bool(
+                        0
+                        < live[req.request_id][0]
+                        <= boost * (now - seen.get(req.request_id, now))
+                        if aged_cost
+                        else age and now - seen.get(req.request_id, now) >= age
+                    )
+                    for req in movable
+                }
+            )
+
+    def _hit_first_eligible(self, req) -> bool:
+        """Whether hit_first may move req: not started, not preempted, no grammar
+        wait and not deferred (the same requests the other orders move)."""
+        return (
+            req.num_computed_tokens == 0
+            and req.num_preemptions == 0
+            and not self._is_structured_output_grammar_waiter(req)
+            and req not in self.deferred_waiting
+        )
+
+    def _connector_children(self) -> list:
+        if self.connector is None:
+            return []
+        return getattr(self.connector, "_connectors", None) or [self.connector]
+
+    def _hit_cache_version(self) -> tuple[int, int]:
+        """(HBM prefix cache version, host tier version): changes when the
+        contents of either cache change. Attaches the counter to the current
+        block pools, so a replaced KV cache manager is followed."""
+        self._cache_version.attach_manager(self.kv_cache_manager)
+        host = 0
+        for child in self._connector_children():
+            host += int(getattr(child, "host_cache_version", 0) or 0)
+        return (self._cache_version.value, host)
+
+    def _prefix_hit_tokens(self, req) -> int:
+        """Prompt tokens of req that are cached: the HBM prefix hit plus the
+        host-tier hit past it."""
+        self.hit_first_lookups += 1
+        if not (self._lookup_enabled(req) and req.block_hashes):
+            return 0
+        hbm = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+            req.block_hashes, req.num_tokens - 1
+        )[1]
+        return hbm + self._host_hit_tokens(req, hbm)
+
+    def _within_skip(self, req, now: float) -> bool:
+        """Whether req has waited less than waiting_skip_s: others may still
+        pass it when the KV cache refuses it."""
+        waited = now - self._waiting_seen.get(req.request_id, now)
+        return self.waiting_skip_s > 0 and waited < self.waiting_skip_s
+
+    def _refusal_unmet(self, rid: str) -> bool:
+        """Whether the free blocks are still fewer than the refusal of rid needed."""
+        need = self._skip_needs.get(rid)
+        if need is None:
+            return False
+        return any(free < n for free, n in zip(self._free_kv_blocks(), need))
+
+    def _another_may_pass(self, refused: Request) -> bool:
+        """waiting_order hit_first: whether the KV cache refused ``refused``, it is
+        within waiting_skip_s and another waiting request has not been refused
+        for blocks that are still missing. Then the next step tries that one."""
+        if (
+            not self._hit_first_eligible(refused)
+            or not self._within_skip(refused, self._clock())
+        ):
+            return False
+        for queue in (self.waiting, self.holdback_queue):
+            for req in queue:
+                if (
+                    req is not refused
+                    and self._hit_first_eligible(req)
+                    and not self._refusal_unmet(req.request_id)
+                ):
+                    return True
+        return False
+
+    def _order_hit_first(self) -> None:
+        """waiting_order hit_first: put the waiting requests that have not started
+        in order of the deepest cached prefix (HBM plus host tier), arrival order
+        among equals. Requests waiting waiting_order_age_s or more go first, in the
+        same order among themselves; those waiting twice that go before them, oldest
+        first, so that hits arriving later cannot keep a cold request waiting. A request the KV cache refused, still within
+        waiting_skip_s and with the missing blocks still missing, goes last, so
+        others pass it; after waiting_skip_s it keeps its place and nothing is
+        tried behind it. A request's prefix lookup is kept until the cache version
+        changes, and then for ``HIT_LOOKUP_KEEP_S`` at most: under load every step
+        stores or evicts a block, and one lookup walks the whole prompt's hashes."""
+        fixed, movable = [], []
+        for req in self.waiting:
+            (movable if self._hit_first_eligible(req) else fixed).append(req)
+        waiting_ids = {req.request_id for req in self.waiting}
+        self._skip_needs = {
+            rid: need for rid, need in self._skip_needs.items() if rid in waiting_ids
+        }
+        if "ttft_guard" in self._optional_failed:
+            self._track_waiting()
+        if len(movable) < 2:
+            self._hit_memo = {}
+            return
+        now = self._clock()
+        version = self._hit_cache_version()
+        live: dict[str, tuple[int, tuple[int, int], float]] = {}
+        for req in movable:
+            entry = self._hit_memo.get(req.request_id)
+            if entry is None or (
+                entry[1] != version and now - entry[2] >= HIT_LOOKUP_KEEP_S
+            ):
+                entry = (self._prefix_hit_tokens(req), version, now)
+            live[req.request_id] = entry
+        self._hit_memo = live
+        age = self.waiting_order_age_s
+        seen = self._waiting_seen
+        arrival = self._arrival
+        last = len(arrival) + 1
+        passed = set()
+        for req in movable:
+            rid = req.request_id
+            if rid in self._skip_needs:
+                if not self._refusal_unmet(rid):
+                    del self._skip_needs[rid]
+                elif self._within_skip(req, now):
+                    passed.add(rid)
+
+        def key(req):
+            rid = req.request_id
+            if rid in passed:
+                return (3, 0, arrival.get(rid, last))
+            waited = now - seen.get(rid, now)
+            if age and waited >= 2 * age:
+                # Oldest first: a request that hits keep passing cannot wait longer.
+                return (0, 0, arrival.get(rid, last))
+            return (
+                1 if age and waited >= age else 2,
+                -live[rid][0],
+                arrival.get(rid, last),
+            )
+
+        movable.sort(key=key)
+        self.waiting.clear()
+        self.waiting.extend(fixed + movable)
+        if self._eviction_log is not None:
+            self._eviction_log.note_waiting_order(
+                {
+                    req.request_id: bool(age and now - seen.get(req.request_id, now) >= age)
+                    for req in movable
+                }
+            )
+
+    def _pool_needs(self, count_blocks) -> tuple[int, ...]:
+        """Blocks of each pool for one ``get_num_blocks_to_allocate`` call, in the
+        order of ``_free_kv_blocks()``. With the split KV pool the coordinator keeps
+        the need of each pool; its count alone is a sentinel when the sliding pool
+        is short."""
+        count = count_blocks()
+        coordinator = self.kv_cache_manager.coordinator
+        if getattr(coordinator, "sliding_pool", None) is not None:
+            return tuple(coordinator.last_pool_need)
+        return (count,)
+
+    def _pass_eligible(self, req) -> bool:
+        """Whether a request in ``waiting`` may pass a long prompt: one that
+        hit_first may move, or one whose connector lookup was deferred and would
+        not be deferred again."""
+        if req.lora_request is not None:
+            return False
+        if req not in self.deferred_waiting:
+            return self._hit_first_eligible(req)
+        return (
+            req.status == RequestStatus.WAITING
+            and req.num_computed_tokens == 0
+            and req.num_preemptions == 0
+            and not any(
+                deferred(req.request_id)
+                for deferred in self._connector_lookup_deferred()
+            )
+        )
+
+    def _fits_beside(self, long_prefill: Request, need: tuple[int, ...]) -> bool:
+        """Whether the free blocks of each pool hold ``need``, the rest of the long
+        prompt and one block more for each running request, which decodes on."""
+        rest = self._pool_needs(lambda: self._request_remaining_blocks(long_prefill))
+        spare = len(self.running)
+        return all(
+            free >= a + b + spare
+            for free, a, b in zip(self._free_kv_blocks(), rest, need)
+        )
+
+    def _pass_candidate(self, long_prefill: Request) -> Request | None:
+        """The request that may pass ``long_prefill`` now: at most
+        prefill_pass_tokens uncached prompt tokens, fewer than the long prompt has
+        left, and the free KV blocks hold it and the rest of the long prompt (so
+        that the long prompt is not preempted for it).
+
+        A request with a host-tier hit passes twice: first the base scheduler
+        starts its load, with no tokens, and parks it in ``kv_holding_waiting``;
+        once the load is done it has its last chunk to run. Such a request holds KV
+        blocks, so it goes before the longest waiting one. A prefix lookup is kept
+        for ``HIT_LOOKUP_KEEP_S``; the chosen request is looked up again."""
+        now = self._clock()
+        left = self._prefill_end(long_prefill) - long_prefill.num_computed_tokens
+        limit = min(self.prefill_pass_tokens, left - 1)
+        for req in self._admissible_deferred_waiters([]):
+            if (
+                req.lora_request is None
+                and self._prefill_end(req) - req.num_computed_tokens <= limit
+                and self._kv_in_use() < self._max_kv_concurrent
+                and self._fits_beside(
+                    long_prefill,
+                    self._pool_needs(
+                        lambda req=req: self._request_remaining_blocks(req)
+                    ),
+                )
+            ):
+                return req
+        loading = len(self.kv_holding_waiting)
+        if (
+            self._kv_in_use_for_admission() >= self._max_kv_concurrent
+            or len(self.running) + loading >= self.max_num_active_reqs
+        ):
+            return self._no_pass("no free seat")
+        memo = {}
+        found = None
+        for req in self.waiting:
+            if not self._pass_eligible(req):
+                continue
+            entry = self._pass_memo.get(req.request_id)
+            if entry is None or now - entry[1] >= HIT_LOOKUP_KEEP_S:
+                entry = (req.num_prompt_tokens - self._prefix_hit_tokens(req), now)
+            memo[req.request_id] = entry
+            if entry[0] <= limit and not self._refusal_unmet(req.request_id):
+                if found is None or self._arrival_of(req) < self._arrival_of(found):
+                    found = req
+        self._pass_memo = memo
+        if found is None:
+            return self._no_pass("no nearly cached request")
+        coordinator = self.kv_cache_manager.coordinator
+        blocks, hbm = self.kv_cache_manager.empty_kv_cache_blocks.blocks, 0
+        if self._lookup_enabled(found) and found.block_hashes:
+            blocks, hbm = coordinator.find_longest_cache_hit(
+                found.block_hashes, found.num_tokens - 1
+            )[:2]
+        cached = hbm + self._host_hit_tokens(found, hbm)
+        uncached = found.num_prompt_tokens - cached
+        memo[found.request_id] = (uncached, now)
+        if uncached > limit:
+            return self._no_pass("hit gone")
+        num_tokens = min(found.num_tokens, self.max_model_len)
+        need = self._pool_needs(
+            lambda: coordinator.get_num_blocks_to_allocate(
+                request_id=found.request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=cached,
+                num_local_computed_tokens=hbm,
+                num_tokens_main_model=num_tokens,
+                apply_admission_cap=True,
+                prefill_end=max(found.num_prompt_tokens, found.num_tokens - 1),
+            )
+        )
+        if not self._fits_beside(long_prefill, need):
+            return self._no_pass("too few free KV blocks")
+        return found
+
+    def _no_pass(self, reason: str) -> None:
+        """Count why nothing passed a long prompt in this step; the counts go to the
+        log once a minute while prompts wait behind one."""
+        self.prefill_pass_refusals[reason] = (
+            self.prefill_pass_refusals.get(reason, 0) + 1
+        )
+        now = self._clock()
+        if self._pass_logged_at is None or now - self._pass_logged_at >= 60.0:
+            self._pass_logged_at = now
+            logger.info(
+                "prefill_pass_tokens: %d request(s) passed a long prompt so far; "
+                "steps without a pass, by reason: %s",
+                self.prefill_passes,
+                self.prefill_pass_refusals,
+            )
+
+    def _arrival_of(self, req) -> int:
+        return self._arrival.get(req.request_id, len(self._arrival) + 1)
+
+    def _set_long_prefill_aside(self) -> Request | None:
+        """prefill_pass_tokens: let a nearly cached request run between the chunks
+        of a long prompt.
+
+        One prompt with hundreds of thousands of uncached tokens takes every prefill
+        chunk for minutes, and a request whose prompt is cached but for one chunk
+        waits behind it. With prefill_pass_tokens > 0 such a request (see
+        ``_pass_candidate``) starts while the long prompt is in progress: the long
+        one leaves ``self.running`` for this call, as the decodes do in a prefill
+        step, so a batch still holds one prefill. The passing request runs to the end
+        of its prompt, then the long prompt gets as many chunks as it gave up before
+        the next request may pass: it keeps at least half of the chunks.
+
+        Returns:
+            The request taken out of ``self.running`` (the caller puts it back), or
+            None.
+        """
+        self._pass_only = None
+        if self._pack > 1 or not (self.prefill_pass_tokens or self._passing):
+            return None
+        prefills = [
+            req
+            for req in self.running
+            if self._is_prefill_request(req)
+            and not self._is_bench_last_token_recompute(req)
+        ]
+        if len(prefills) == 2:
+            # A passing request needs another chunk: the shorter of the two runs.
+            aside = max(
+                prefills, key=lambda r: self._prefill_end(r) - r.num_computed_tokens
+            )
+            self.running.remove(aside)
+            return aside
+        self._passing = False
+        if len(prefills) != 1:
+            self._pass_debt = 0
+            return None
+        long_prefill = prefills[0]
+        if (
+            not self.prefill_pass_tokens
+            or self._pass_debt > 0
+            or not (self.waiting or self.kv_holding_waiting)
+            or self.pause_state != PauseState.UNPAUSED
+            or long_prefill.lora_request is not None
+        ):
+            return None
+        if self.at_capacity:
+            return self._no_pass("no free seat")
+        if any(self._is_structured_output_grammar_waiter(r) for r in self.waiting):
+            return self._no_pass("a grammar request waits")
+        if (
+            self.prefill_chunks_per_decode_step
+            and self._prefill_steps_since_decode >= self.prefill_chunks_per_decode_step
+            and len(self.running) > 1
+        ):
+            return None  # the decodes' turn
+        candidate = self._pass_candidate(long_prefill)
+        if candidate is None:
+            return None
+        if candidate in self.waiting:
+            self.waiting.remove(candidate)
+            self.waiting.appendleft(candidate)
+        self._pass_only = candidate
+        self.running.remove(long_prefill)
+        return long_prefill
+
+    def _hide_from_pass(self) -> tuple[list[Request], list[Request]]:
+        """Leave only the request chosen to pass a long prompt to the base scheduler.
+
+        The base takes finished loads before ``waiting`` and scans both in order,
+        so a deferred request could take the place of the chosen one. Loads in
+        progress stay: the base only looks at them.
+
+        Returns:
+            The finished loads and the waiting requests taken out, for
+            ``_restore_after_pass``.
+        """
+        chosen = self._pass_only
+        loaded = [r for r in self._admissible_deferred_waiters([]) if r is not chosen]
+        for req in loaded:
+            self.kv_holding_waiting.remove(req)
+        others = [r for r in self.waiting if r is not chosen]
+        for req in others:
+            self.waiting.remove(req)
+        return loaded, others
+
+    def _restore_after_pass(self, hidden: tuple[list, list]) -> None:
+        loaded, others = hidden
+        self.kv_holding_waiting.extendleft(reversed(loaded))
+        self.waiting.extend(others)
+
+    def _note_pass(self, aside: Request | None, scheduled: dict) -> None:
+        """After a prefill step: count the chunks of passing requests (the debt to
+        the long prompt) and take off the ones the long prompt has had since."""
+        if aside is None:
+            if self._pass_debt and scheduled:
+                self._pass_debt -= 1
+            return
+        self._pass_debt += 1  # also when the KV cache refused the request after all
+        if scheduled and not self._passing:
+            self._passing = True
+            self.prefill_passes += 1
+            logger.log(
+                logging.INFO if self.prefill_passes == 1 else logging.DEBUG,
+                "Request %s passes the prefill of %s, which has %d prompt tokens "
+                "left (prefill_pass_tokens=%d).",
+                next(iter(scheduled)),
+                aside.request_id,
+                self._prefill_end(aside) - aside.num_computed_tokens,
+                self.prefill_pass_tokens,
+            )
+
+    def _protect_hit_paths(self) -> None:
+        """waiting_order hit_first: keep the cached blocks on the hit path of the
+        request that starts next, and of the requests that were refused and may be
+        passed, out of LRU eviction: they move to the MRU end of the free queue (the
+        next request last). The host chunks of the same hit are marked recently
+        used in the host tier. Nothing is held, the free count does not change.
+        Skipped while neither the waiting requests, the cache contents nor the
+        free count changed since the last pass, and for ``HIT_PROTECT_EVERY_S``
+        after a pass for the same requests: the blocks sit at the far end of the
+        free queue, which takes many steps to turn over."""
+        if self.waiting_order != "hit_first" or not self.waiting:
+            return
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return
+        eligible = [req for req in self.waiting if self._hit_first_eligible(req)]
+        if not eligible:
+            return
+        want = [eligible[0]] + [
+            req for req in eligible[1:] if req.request_id in self._skip_needs
+        ]
+        pool = manager.block_pool
+        stamp = (
+            tuple(req.request_id for req in want),
+            self._hit_cache_version(),
+            pool.free_block_queue.num_free_blocks,
+        )
+        if stamp == self._protected:
+            return
+        now = self._clock()
+        if (
+            self._protected is not None
+            and stamp[0] == self._protected[0]
+            and now - self._protected_at < HIT_PROTECT_EVERY_S
+        ):
+            return
+        hits = []
+        touchers = [
+            touch
+            for touch in (
+                getattr(child, "touch_host_hit", None)
+                for child in self._connector_children()
+            )
+            if callable(touch)
+        ]
+        for req in want:
+            if not (self._lookup_enabled(req) and req.block_hashes):
+                continue
+            blocks, hbm_tokens = manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )[:2]
+            hits.append(blocks)
+            for touch in touchers:
+                touch(req, hbm_tokens)
+        self.hit_first_blocks_protected += move_hit_blocks_to_mru(pool, hits)
+        self._protected = stamp
+        self._protected_at = now
+
+    def _refresh_waiting_prefixes(self) -> None:
+        """prefix_refresh_s: move the free cached blocks of every waiting
+        request's prompt prefix to the MRU end of the free queue, the request at
+        the head of the queue last (it is evicted last). Within a request the
+        first block goes last, as vLLM frees a request's blocks."""
+        if not self.prefix_refresh_s or not self.waiting:
+            return
+        now = self._clock()
+        if (
+            self._prefix_refreshed_at is not None
+            and now - self._prefix_refreshed_at < self.prefix_refresh_s
+        ):
+            return
+        self._prefix_refreshed_at = now
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return
+        started = time.perf_counter()
+        pool = manager.block_pool
+        # Requests can share prefix blocks (system prompt, a parent's context): such
+        # a block is taken off the queue once and ends where the request nearest
+        # the head puts it. Every lookup runs first and the queue is changed only
+        # after all of them, so a failing lookup leaves the queue as it was.
+        hits = []
+        for req in self.waiting:
+            if (
+                req.num_computed_tokens
+                or not req.block_hashes
+                or not self._lookup_enabled(req)
+            ):
+                continue
+            # HBM blocks only: a host-tier hit is loaded into new blocks at admission,
+            # so there is nothing in the free queue to protect for it.
+            hits.append(
+                manager.coordinator.find_longest_cache_hit(
+                    req.block_hashes, req.num_tokens - 1
+                )[0]
+            )
+        self.prefix_refresh_blocks_moved += move_hit_blocks_to_mru(pool, hits)
+        # prefix_refresh_s refreshes blocks of the global pool only (not the split sliding pool).
+        # Its cost on the scheduler thread, logged once a minute.
+        self._refresh_calls += 1
+        self._refresh_seconds += time.perf_counter() - started
+        if self._refresh_logged_at is None:
+            self._refresh_logged_at = now
+        elif now - self._refresh_logged_at >= 60.0:
+            logger.info(
+                "prefix_refresh_s: %d refresh(es), %.1f ms each on average, "
+                "%d blocks moved in all",
+                self._refresh_calls,
+                1e3 * self._refresh_seconds / self._refresh_calls,
+                self.prefix_refresh_blocks_moved,
+            )
+            self._refresh_logged_at = now
+            self._refresh_calls = 0
+            self._refresh_seconds = 0.0
 
     def _reload_control_file(self) -> None:
         """Re-read the control file at most once a second, when its mtime has
-        changed. Lines are key=value for the three scheduler options; a key
+        changed. Lines are key=value for the scheduler options; a key
         not in the file takes its start-up value, so an empty file restores
-        them. A missing file or a bad value keeps the current options."""
+        them. A missing file or a bad value keeps the current options.
+        eviction_log and step_trace take a file path (switch that log on, appending)
+        or off (switch it off); their start-up value is the environment variable. They
+        are applied after the numeric options, each on its own: a path that cannot be
+        opened is logged and leaves that log off, the options still apply."""
         if not self._control_file:
             return
         now = self._clock()
@@ -567,6 +1530,7 @@ class NeuronScheduler(Scheduler):
             return
         self._control_mtime = mtime
         options = dict(self._startup_scheduler_options)
+        diag = dict(self._startup_diag)
         old = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -581,6 +1545,9 @@ class NeuronScheduler(Scheduler):
                     raise ValueError(f"not key=value: {line!r}")
                 key, value = (part.strip() for part in line.split("=", 1))
                 key = key.lower().removeprefix("vllm_neuron_")
+                if key in diag:
+                    diag[key] = value
+                    continue
                 if key not in options:
                     raise ValueError(f"unknown option {key!r}")
                 options[key] = value
@@ -590,6 +1557,7 @@ class NeuronScheduler(Scheduler):
                 "Scheduler control file %s ignored: %s", self._control_file, e
             )
             return
+        self._apply_diag_options(diag)
         new = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -601,12 +1569,24 @@ class NeuronScheduler(Scheduler):
             self._interleave_decode_steps = 0
             self._logged_decode_steps = None
         logger.info(
-            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
-            "decode_steps_per_prefill=%d decode_target_ms=%g",
+            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
+            "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
+            "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
+            "waiting_order_age_s=%g waiting_order_boost=%g waiting_skip_s=%g "
+            "prefill_pass_tokens=%d",
             self._control_file,
             new[0],
+            self._diag_state(),
             new[1],
             new[2] * 1e3,
+            self.prefix_refresh_s,
+            self.ttft_guard_s,
+            self.ttft_guard_target_s * 1e3,
+            self.waiting_order,
+            self.waiting_order_age_s,
+            self.waiting_order_boost,
+            self.waiting_skip_s,
+            self.prefill_pass_tokens,
         )
         self._log_scheduler_options()
 
@@ -628,22 +1608,29 @@ class NeuronScheduler(Scheduler):
         """decode_target_ms: remember a scheduled step's kind and time. A step
         with more tokens than requests carries a prefill chunk (Neuron batches
         are prefill-only or decode-only); a one-token last chunk counts as a
-        decode step, which does not move the averages much."""
+        decode step, which does not move the averages much. The draft tokens of
+        a speculative verify step are not prompt tokens: a decode row carries one
+        token plus its drafts, so the drafts are taken off the count."""
         num_reqs = len(scheduler_output.num_scheduled_tokens)
+        num_drafts = sum(
+            len(ids)
+            for ids in (scheduler_output.scheduled_spec_decode_tokens or {}).values()
+        )
         kind = (
             "prefill"
-            if scheduler_output.total_num_scheduled_tokens > num_reqs
+            if scheduler_output.total_num_scheduled_tokens - num_drafts > num_reqs
             else "decode"
         )
         if len(self._pending_step_kinds) > 64:  # outputs that never came back
             self._pending_step_kinds.clear()
         self._pending_step_kinds[id(scheduler_output)] = (kind, self._clock())
 
-    def _note_step_done(self, scheduler_output) -> None:
+    def _note_step_done(self, scheduler_output, model_runner_output=None) -> None:
         """decode_target_ms: a step's time is from when it could start (it was
         scheduled, and the previous step's output was back) to its own output.
         With async scheduling the next step is scheduled while one runs, so the
-        later of the two is its start."""
+        later of the two is its start. A decode step also records how many tokens
+        it gave a request: a verify step gives the accepted drafts and one more."""
         now = self._clock()
         entry = self._pending_step_kinds.pop(id(scheduler_output), None)
         if entry is not None:
@@ -656,42 +1643,154 @@ class NeuronScheduler(Scheduler):
             self._step_time_ema[kind] = (
                 seconds if prev is None else 0.8 * prev + 0.2 * seconds
             )
+            sampled = getattr(model_runner_output, "sampled_token_ids", None)
+            if kind == "decode" and sampled:
+                tokens = max(1.0, sum(len(ids) for ids in sampled) / len(sampled))
+                prev = self._decode_tokens_ema
+                self._decode_tokens_ema = (
+                    tokens if prev is None else 0.8 * prev + 0.2 * tokens
+                )
         self._last_output_time = now
 
     def _decode_steps_this_turn(self) -> int:
         """Decode steps per turn of the decodes: decode_steps_per_prefill, or with
-        decode_target_ms enough that (N x prefill + M x decode) / M stays within
-        the target, capped at max_decode_steps_per_prefill. When the target is
-        below a decode step, the divisor stops at a quarter of a decode step."""
+        decode_target_ms enough that (N x prefill + M x decode) / (M x tokens per
+        decode step) stays within the target, capped at
+        max_decode_steps_per_prefill. When the target is below a decode step's
+        time per token, the divisor stops at a quarter of a decode step."""
         steps = self.decode_steps_per_prefill
         pre = self._step_time_ema.get("prefill")
         dec = self._step_time_ema.get("decode")
-        if self.decode_target_s and pre is not None and dec is not None:
+        target = (
+            self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
+        )
+        if target and pre is not None and dec is not None:
+            tokens = self._decode_tokens_ema or 1.0
             need = (
                 self.prefill_chunks_per_decode_step
                 * pre
-                / max(0.25 * dec, self.decode_target_s - dec)
+                / max(0.25 * dec, target * tokens - dec)
             )
             steps = max(steps, min(self.max_decode_steps_per_prefill, math.ceil(need)))
             if steps != self._logged_decode_steps:
                 self._logged_decode_steps = steps
                 logger.info(
                     "decode_target_ms: %d decode step(s) per turn (prefill step "
-                    "%.0f ms, decode step %.0f ms, measured averages)",
+                    "%.0f ms, decode step %.0f ms, %.2f tokens per decode step, "
+                    "measured averages)",
                     steps,
                     pre * 1e3,
                     dec * 1e3,
+                    tokens,
                 )
         return steps
 
+    def _open_step_trace(self, path: str) -> "StepTrace | None":
+        if not path:
+            return None
+        try:
+            trace = StepTrace(path)
+        except OSError:
+            logger.exception("Step trace file %s cannot be opened; no trace.", path)
+            return None
+        logger.info("Step trace on: %s", path)
+        return trace
+
+    def _set_step_trace(self, path: str) -> None:
+        """Control file step_trace: close the trace that is on, then open path for
+        append (empty: leave it off). A path that cannot be opened leaves it off."""
+        old, self._step_trace = self._step_trace, None
+        if old is not None:
+            old.close()
+            logger.info("Step trace off: %s", old.path)
+        self._step_trace = self._open_step_trace(path)
+
+    def _set_eviction_log(self, path: str) -> None:
+        """Control file eviction_log: switch off the log that is on (hooks taken off the
+        block pool, file closed), then open path for append and hook the pool (empty
+        path: leave it off). Rank != 0, or a path that cannot be opened, leaves it off."""
+        old, self._eviction_log = self._eviction_log, None
+        if old is not None:
+            old.close()
+            logger.info("Eviction log off: %s", old.path)
+        self._optional_failed.discard("eviction_log")
+        if not path:
+            return
+        log = EvictionLog.from_env(
+            path, self._eviction_rank, lambda: self._clock(), self._eviction_block_size
+        )
+        if log is None:
+            logger.warning(
+                "Eviction log %s not opened: only data-parallel rank 0 writes it "
+                "(this is rank %s).",
+                path,
+                self._eviction_rank,
+            )
+            return
+        try:
+            log.open()
+        except OSError:
+            logger.exception("Eviction log file %s cannot be opened; no log.", path)
+            return
+        log.note_start(self)
+        self._eviction_log = log
+        self._attach_eviction_log()
+        logger.info("Eviction log on: %s", path)
+
+    def _apply_diag_options(self, wanted: dict) -> None:
+        """Switch the eviction log and the step trace to the paths the control file
+        asks for ("off" or empty: off). A path already asked for is left alone, and a
+        failure in one does not stop the other."""
+        for key, setter in (
+            ("eviction_log", self._set_eviction_log),
+            ("step_trace", self._set_step_trace),
+        ):
+            path = wanted[key]
+            if path.lower() == "off":
+                path = ""
+            if path == self._diag_requested[key]:
+                continue
+            self._diag_requested[key] = path
+            try:
+                setter(path)
+            except Exception:
+                logger.exception("Control file %s=%s failed; it stays off.", key, path)
+
+    def _diag_state(self) -> str:
+        """The two logs' state for the control-file read line: path or off. The read line
+        puts them right after the first key, so a ``cut -c1-400`` of the line (the kit's
+        ctl_line) keeps both paths; the later keys keep their order."""
+        log = self._eviction_log
+        evict = (
+            log.path
+            if log is not None
+            and not log.failed
+            and "eviction_log" not in self._optional_failed
+            else "off"
+        )
+        trace = self._step_trace
+        return f"eviction_log={evict} step_trace={trace.path if trace is not None else 'off'}"
+
     def update_from_output(self, scheduler_output, model_runner_output):
+        trace = self._step_trace
+        if trace is None:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        started = trace.begin_update(scheduler_output)
+        try:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        finally:
+            trace.end_update(
+                scheduler_output, started, len(self.waiting) + len(self.running)
+            )
+
+    def _update_from_output(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
         reqs with JF tokens in next iteration.
         """
         # The grammars accept the sampled tokens here, so a cached bitmask is stale.
         self._grammar_output_cache = None
         if self._measures_step_times():
-            self._note_step_done(scheduler_output)
+            self._note_step_done(scheduler_output, model_runner_output)
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
@@ -845,6 +1944,8 @@ class NeuronScheduler(Scheduler):
                     "jump-forward decoding is enabled (max_jump_forward_tokens="
                     f"{self.max_jump_forward_tokens})."
                 )
+        self._arrival_no += 1
+        self._arrival[request.request_id] = self._arrival_no
         super().add_request(request)
 
     def _free_request(self, request, delay_free_blocks: bool = False):
@@ -858,6 +1959,9 @@ class NeuronScheduler(Scheduler):
 
         TODO(vLLM PR #40695): remove this override (see __init__).
         """
+        self._arrival.pop(request.request_id, None)
+        self._skip_needs.pop(request.request_id, None)
+        self._hit_memo.pop(request.request_id, None)
         # clear jf tokens at req_id for removed request.
         self._pending_jf_tokens.pop(request.request_id, None)
         self._resumed_prefill_end.pop(request.request_id, None)
@@ -1244,6 +2348,33 @@ class NeuronScheduler(Scheduler):
             for req in self.running
         )
 
+    def _num_prefills_in_running(self) -> int:
+        """Count the prefills of the running queue (the ones ``has_prefill_in_running`` looks for)."""
+        return sum(
+            1
+            for req in self.running
+            if self._is_prefill_request(req) and not self._is_bench_last_token_recompute(req)
+        )
+
+    def _reserve_prefill_lookahead(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """End a piece that the row budget cuts on the ownership stride (packed prefill chunks only).
+
+        The base scheduler calls this for every piece it schedules. A packed chunk holds the next pieces of several
+        requests; the budget that is left cuts the last one wherever it ends, and the next piece of that request
+        must start on the stride (DCP size x KV block size). A piece that reaches the end of its prefill is not cut.
+        A result of 0 leaves the request for the next step.
+        """
+        num_new_tokens = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        if self._pack_cut_stride and num_new_tokens > 0:
+            num_new_tokens = prefill_pack.cut_to_stride(
+                num_computed_tokens, num_new_tokens, request.num_tokens, self._pack_cut_stride
+            )
+        return num_new_tokens
+
     def _is_bench_last_token_recompute(self, request: Request) -> bool:
         """Report whether a request's only prompt work is the decode-bench last-token recompute.
 
@@ -1537,7 +2668,34 @@ class NeuronScheduler(Scheduler):
         state_pool = getattr(self, "_state_pool", None)
         if state_pool is not None:
             pools.append(state_pool)
+        # The sliding pool of the split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1), last.
+        sliding_pool = getattr(self.kv_cache_manager.coordinator, "sliding_pool", None)
+        if sliding_pool is not None:
+            pools.append(sliding_pool)
         return tuple(pool.get_num_free_blocks() for pool in pools)
+
+    def _log_split_pool_free(self) -> None:
+        """Log the free ids of the sliding pool, once a minute, with the split KV pool.
+
+        KVCacheManager.usage covers the global pool only, so the sliding pool shows
+        in no other metric. Without the split pool this logs nothing.
+        """
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        sliding_pool = getattr(coordinator, "sliding_pool", None)
+        if sliding_pool is None:
+            return
+        now = self._clock()
+        logged_at = getattr(self, "_split_free_logged_at", None)
+        if logged_at is not None and now - logged_at < 60.0:
+            return
+        self._split_free_logged_at = now
+        logger.info(
+            "Split KV pool free ids: global %d of %d, sliding %d of %d",
+            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.kv_cache_manager.block_pool.num_gpu_blocks - 1,
+            sliding_pool.get_num_free_blocks(),
+            sliding_pool.num_gpu_blocks - 1,
+        )
 
     def _note_prefill_refusal(
         self, running_holdback: list[Request], scheduler_output: "SchedulerOutput"
@@ -1579,7 +2737,18 @@ class NeuronScheduler(Scheduler):
             return
         request, shortfall = failed
         free = self._free_kv_blocks()
-        if shortfall is None:
+        coordinator = self.kv_cache_manager.coordinator
+        pool_need = getattr(coordinator, "last_pool_need", None)
+        if (
+            shortfall is None
+            and pool_need is not None
+            and getattr(coordinator, "sliding_pool", None) is not None
+            and len(free) == 2
+        ):
+            # Split KV pool: the coordinator kept the block need of each pool, so the
+            # sliding shortfall behind its sentinel count is known.
+            need = (max(free[0], pool_need[0]), max(free[1] + 1, pool_need[1]))
+        elif shortfall is None:
             need = tuple(blocks + 1 for blocks in free)
         else:
             # The main pool explains the refusal. The other pools need no more
@@ -1587,6 +2756,8 @@ class NeuronScheduler(Scheduler):
             need = (free[0] + shortfall,) + (0,) * (len(free) - 1)
         self._refused_prefill = request
         self._refused_prefill_need = need
+        if self.waiting_order == "hit_first":
+            self._skip_needs[request.request_id] = need
         if not self._prefill_refusal_warned:
             logger.warning(
                 "Prefill deferred: the KV cache has too few free blocks for the "
@@ -1644,7 +2815,12 @@ class NeuronScheduler(Scheduler):
             and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and any(free < blocks for free, blocks in zip(self._free_kv_blocks(), need))
         ):
-            return True
+            # hit_first: another waiting request may go ahead of the refused one
+            # for waiting_skip_s; the refusal stays recorded.
+            return not (
+                self.waiting_order == "hit_first"
+                and self._another_may_pass(request)
+            )
         self._refused_prefill = None
         self._refused_prefill_need = None
         return False
@@ -1816,13 +2992,19 @@ class NeuronScheduler(Scheduler):
         if self.at_capacity:
             return False
 
-        # There is already an active prefill request in the running queue
-        if self.has_prefill_in_running:
-            return False
+        if self._pack > 1:
+            # Packed prefill: the prefills of the running queue and the waiters that may start share one
+            # chunk, at most max_prefills_per_batch of them.
+            if self._num_prefills_in_running() + len(self.waiting) >= self.max_prefills_per_batch:
+                return False
+        else:
+            # There is already an active prefill request in the running queue
+            if self.has_prefill_in_running:
+                return False
 
-        # Check prefill batch capacity (only 1 prefill at a time)
-        if len(self.waiting) >= self.max_prefills_per_batch:
-            return False
+            # Check prefill batch capacity (only 1 prefill at a time)
+            if len(self.waiting) >= self.max_prefills_per_batch:
+                return False
 
         # The KV cache stopped the last prefill. Let the running requests free
         # blocks first, or the prefill step schedules nothing again.
@@ -2094,6 +3276,7 @@ class NeuronScheduler(Scheduler):
         prefill_count = 0
         decode_count = 0
         total_padding_this_batch = 0
+        packed_pieces: list[tuple[str, int]] = []
 
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             request = self.requests.get(req_id)
@@ -2141,6 +3324,11 @@ class NeuronScheduler(Scheduler):
                     continue
 
                 prefill_count += 1
+                if self._pack > 1:
+                    # Packed prefill: the pieces share one chunk and one bucket, padded below.
+                    packed_pieces.append((req_id, num_tokens))
+                    scheduler_output.num_scheduled_tokens_padded[req_id] = num_tokens
+                    continue
                 padded_tokens = self._calculate_padded_count(num_tokens)
                 padding_added = padded_tokens - num_tokens
 
@@ -2177,6 +3365,29 @@ class NeuronScheduler(Scheduler):
                 logger.debug(
                     "Decode request %s: %d tokens (no padding)", req_id, num_tokens
                 )
+
+        if packed_pieces:
+            # First fill the chunk with the pieces, then take the smallest bucket that holds all their rows. The
+            # last piece also holds the padding rows, so the rows of the chunk follow each other.
+            actual = [n for _, n in packed_pieces]
+            bucket = self._calculate_padded_count(sum(actual))
+            for (req_id, _), padded in zip(
+                packed_pieces, prefill_pack.spread_padding(actual, bucket)
+            ):
+                scheduler_output.num_scheduled_tokens_padded[req_id] = padded
+            padding_added = bucket - sum(actual)
+            NUM_BATCHED_TOKENS_PADDING.labels(
+                model_name=self.model_name, bucket_name=f"prefill_s{bucket}"
+            ).observe(bucket)
+            self.total_padding_tokens += padding_added
+            self.total_scheduled_tokens += sum(actual)
+            total_padding_this_batch += padding_added
+            logger.debug(
+                "PADDING: packed prefill chunk of %d request(s): %s -> %d rows",
+                len(actual),
+                actual,
+                bucket,
+            )
 
         # Log batch summary
         if prefill_count > 0 and total_padding_this_batch > 0:
@@ -2229,6 +3440,19 @@ class NeuronScheduler(Scheduler):
         return scheduler_output
 
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+        trace = self._step_trace
+        if trace is None:
+            return self._schedule(throttle_prefills)
+        trace.begin_schedule()
+        output = self._schedule(throttle_prefills)
+        try:
+            kind = step_kind(self, output)
+        except Exception:
+            kind = "unknown"
+        trace.end_schedule(output, kind, len(self.waiting), len(self.running))
+        return output
+
+    def _schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
 
         Flow:
@@ -2249,9 +3473,25 @@ class NeuronScheduler(Scheduler):
             SchedulerOutput with padded token counts for prefill requests.
         """
         self._reload_control_file()
+        if self._eviction_log is not None:
+            self._run_optional("eviction_log", self._track_waiting)
+        self._run_optional("ttft_guard", self._update_ttft_guard)
+        self._run_optional("prefix_refresh_s", self._refresh_waiting_prefixes)
+        if self._step_trace is None:
+            self._run_optional("waiting_order", self._order_waiting)
+        else:
+            order_started = time.perf_counter()
+            self._run_optional("waiting_order", self._order_waiting)
+            self._step_trace.note_order_waiting(time.perf_counter() - order_started)
+        if self.waiting_order == "hit_first":
+            self._run_optional("hit_first_protect", self._protect_hit_paths)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
+            self._attach_eviction_log()
+        # A long prefill that others pass in this step (prefill_pass_tokens), hidden
+        # like the decodes of a prefill step and put back in step 5.
+        aside = self._set_long_prefill_aside()
         logger.debug(
             "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
             "deferred=%d, running=%d)",
@@ -2364,6 +3604,9 @@ class NeuronScheduler(Scheduler):
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
         interleave_decode_step = False
+        # True when the base scheduler sees prefill requests only (3.1 and 3.2): the
+        # decodes are hidden, so no step row needs a drafting slot.
+        prefill_only_step = False
         running_decodes = (
             [req for req in self.running if not self._is_prefill_request(req)]
             if self.prefill_chunks_per_decode_step
@@ -2395,6 +3638,7 @@ class NeuronScheduler(Scheduler):
             )
         elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
+            prefill_only_step = True
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)
             ]
@@ -2431,11 +3675,15 @@ class NeuronScheduler(Scheduler):
             )
         elif can_start_prefill:
             # 3.2 New requests waiting for prefill - hide decode requests
+            prefill_only_step = True
             running_holdback = self.running
             self.running = []
             if cap_deferred_admission:
                 available_slots = max(
-                    0, self.max_num_active_reqs - len(running_holdback)
+                    0,
+                    self.max_num_active_reqs
+                    - len(running_holdback)
+                    - (aside is not None),
                 )
                 max_num_running_reqs_override = min(
                     self.max_prefills_per_batch,
@@ -2526,21 +3774,38 @@ class NeuronScheduler(Scheduler):
             # `assert len(self.running) <= self.max_num_running_reqs`.
             # finally: both caps persist on the instance, so a raise from
             # _call_base_schedule must not leave them permanently decremented.
-            hidden_count = len(running_holdback)
+            hidden_count = len(running_holdback) + (aside is not None)
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
         self._failed_kv_allocation = None
+        if self._rows_graphs:
+            self._share_verify_rows()
+        self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
+        hidden_from_pass = self._hide_from_pass() if self._pass_only else None
         try:
-            scheduler_output = self._call_base_schedule(throttle_prefills)
+            with self._prefill_chunk_budget(prefill_only_step):
+                scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
+            if hidden_from_pass is not None:
+                self._restore_after_pass(hidden_from_pass)
+            self._pack_cut_stride = 0
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
+        if self._rows_cut:
+            self._restore_unscheduled_drafts(scheduler_output)
         self._note_prefill_refusal(running_holdback, scheduler_output)
+        self._log_split_pool_free()
         self._record_resumed_prefill_ends(scheduler_output)
 
         # Step 5: Restore holdbacks
         self.running = self.running + running_holdback
+        if aside is not None:
+            self.running.insert(0, aside)
+        if prefill_only_step and (self.prefill_pass_tokens or aside is not None):
+            self._note_pass(aside, scheduler_output.num_scheduled_tokens)
+        elif self._pass_only is not None:
+            self._pass_debt += 1  # no prefill step came of it: the long prompt is next
         while self.holdback_queue:
             self.waiting.append(self.holdback_queue.popleft())
         # Put the grammar waiters back at the front, in their queue order. A
@@ -2618,11 +3883,173 @@ class NeuronScheduler(Scheduler):
                 self._release_dispatched_producers()
             )
 
+        if self._eviction_log is not None and not self._eviction_log.failed:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.end_step(
+                    self,
+                    scheduler_output,
+                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                ),
+            )
         return scheduler_output
+
+    def _share_verify_rows(self) -> None:
+        """Cut each decoding request's drafts to its share of the verify rows (VLLM_NEURON_DSPARK_ROWS).
+
+        Runs before the base scheduler on a step whose running requests all decode. The drafts are the ones the
+        drafter proposed after the last step (``spec_token_ids``); the base scheduler then schedules a request's
+        anchor and the drafts left, so the step's rows are the plan's. Drafts cut here are dropped (the drafter
+        proposes anew after the step). A request whose last block accepted every draft ranks first. When the plan
+        gives no request a draft, every request's drafts go and the step is a plain decode step.
+        """
+        self._rows_cut = []
+        running = list(self.running)
+        if not running or any(self._is_prefill_request(r) for r in running):
+            return
+        avail = [len(r.spec_token_ids or ()) for r in running]
+        if not any(avail):
+            return
+        # Rank: the requests whose last block was accepted whole first, then the requests that had no block yet,
+        # then the rest, the one drafted longest ago first (so no request starves behind others that keep missing).
+        self._rows_clock += 1
+        keys = []
+        for i, r in enumerate(running):
+            last = getattr(r, "_rows_last", None)  # (drafts sent, outputs before the step, step of the last draft)
+            if last is None:
+                keys.append((1, -1, i))
+                continue
+            sent, outputs, drafted_at = last
+            whole = sent > 0 and r.num_output_tokens - outputs - 1 == sent
+            keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
+        rank = sorted(range(len(running)), key=keys.__getitem__)
+        plan = dspark_rows.plan_step(
+            avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
+        )
+        drafts = plan.drafts if plan is not None else (0,) * len(running)
+        self._rows_cut = []
+        for r, d in zip(running, drafts):
+            before = getattr(r, "_rows_last", None)
+            if d < len(r.spec_token_ids or ()):
+                self._rows_cut.append((r, list(r.spec_token_ids), before))
+            r.spec_token_ids = list(r.spec_token_ids)[:d]
+            r._rows_last = (
+                d,
+                r.num_output_tokens,
+                self._rows_clock if d > 0 else (before[2] if before else -1),
+            )
+        if plan is None:
+            self.rows_stats["plain_steps"] += 1
+            self.rows_stats["plain_rows"] += len(running)
+        else:
+            self.rows_stats["spec_steps"] += 1
+
+    def _restore_unscheduled_drafts(self, scheduler_output: "SchedulerOutput") -> None:
+        """Give back the drafts that ``_share_verify_rows`` cut from a request the base scheduler did not schedule.
+
+        The base clears ``spec_token_ids`` of each request it schedules, and the drafter proposes anew after the
+        step. A request left out of the step (the token budget ran out first) keeps the cut list, and nothing
+        proposes for it again, so its next step would start from fewer drafts than the drafter made. Its tokens did
+        not move, so the whole proposal is still valid; its rank record goes back too, since no block was sent.
+        """
+        scheduled = scheduler_output.num_scheduled_tokens
+        for r, drafts, last in self._rows_cut:
+            if r.request_id in scheduled or r.request_id not in self.requests or r.status != RequestStatus.RUNNING:
+                continue
+            r.spec_token_ids = drafts
+            r._rows_last = last
+        self._rows_cut = []
+
+    def _drafting_slots(self) -> int:
+        """Return the input slots per request that the base scheduler keeps free for drafting.
+
+        DSpark with K = 7 keeps K - 1 = 6. Zero without speculative decoding.
+        """
+        spec = self.vllm_config.speculative_config
+        return spec.max_num_new_slots_for_drafting if spec is not None else 0
+
+    @contextmanager
+    def _prefill_chunk_budget(self, prefill_only_step: bool):
+        """Give a prefill-only step the same chunk budget as a server without drafting.
+
+        The base scheduler cuts a chunk to ``max_num_batched_tokens`` less the drafting
+        slots (2048 - 6 = 2042 for DSpark), which keeps room for the draft rows that a
+        decode batch adds to its step. A step that holds prefill requests only (decodes
+        are hidden, and a prompt chunk is never padded with drafts) adds no such rows,
+        and the step pads to the same bucket either way. With the slots kept free, the
+        first chunk of a long prompt ends at 2042 and the next one starts there. With DCP
+        every prefill chunk must start on the ownership stride (DCP size times KV block
+        size: 8 * 32 = 256), and the model runner refuses 2042. This raises the base
+        scheduler's input budget by the slots for the one call, so a chunk is the
+        configured budget again (2048), as without speculation. It never shortens a
+        chunk, so a final chunk and a prompt of fewer than 256 tokens run as before. A
+        decode step and an interleaved decode step keep the base budget.
+
+        Args:
+            prefill_only_step: True when the base scheduler sees prefill requests only.
+        """
+        slots = self._drafting_slots() if prefill_only_step else 0
+        if slots <= 0:
+            yield
+            return
+        config = self.scheduler_config
+        config.max_num_batched_tokens += slots
+        try:
+            yield
+        finally:
+            config.max_num_batched_tokens -= slots
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""
         return Scheduler.schedule(self, throttle_prefills)
+
+    def _make_cached_request_data(
+        self,
+        running_reqs,
+        resumed_reqs,
+        num_scheduled_tokens,
+        spec_decode_tokens,
+        req_to_new_blocks,
+    ):
+        """Cached-request data whose ``all_token_ids`` holds only the output tail.
+
+        The base scheduler copies the whole token list (prompt and output) of every request
+        that the previous step did not schedule. With decode and prefill steps interleaved
+        that is every request of the other kind at each switch: 0.2 ms per request at
+        125,000 prompt tokens, 13 ms for 64 requests. The only reader, the model runner's
+        ``_update_states``, takes ``all_token_ids[req_id][-num_output_tokens:]`` of a request
+        that is not in its batch, so the last ``num_output_tokens`` entries are the same
+        list that it gets from the full copy. The entry stays a snapshot (a slice), and
+        ``VLLM_NEURON_TAIL_TOKEN_IDS=0`` gives back the full copy.
+        """
+        if not self._tail_token_ids or self.use_v2_model_runner:
+            return super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        # The base fills all_token_ids only when it is not the V2 runner's scheduler. Ask
+        # for none, and fill the same requests here.
+        self.use_v2_model_runner = True
+        try:
+            data = super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        finally:
+            self.use_v2_model_runner = False
+        previous = self.prev_step_scheduled_req_ids
+        for req in itertools.chain(running_reqs, resumed_reqs):
+            req_id = req.request_id
+            if req_id not in previous:
+                n = req.num_output_tokens + req.num_output_placeholders
+                data.all_token_ids[req_id] = req.all_token_ids[-n:] if n > 0 else []
+        return data
 
     def _drop_lone_spec_padding(self, scheduler_output: "SchedulerOutput") -> None:
         """Undo #55126 padding when no running request is scheduled.

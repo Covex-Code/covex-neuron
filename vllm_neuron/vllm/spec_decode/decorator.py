@@ -32,6 +32,7 @@ from __future__ import annotations
 import functools
 
 import torch
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_neuron import functional as NF
 
@@ -87,8 +88,71 @@ def async_speculative_decoding(cls: type) -> type:
         prev_sampled_token_ids=None,
         prev_num_draft_tokens=None,
         req_indices_per_token=None,
+        async_draft_source=None,
+        row_draft_src=None,
+        use_async_draft_source=None,
         **kwargs,
     ):
+        # Optional on-device draft gather for variable-draft verify graphs
+        # (VLLM_NEURON_DSPARK_ROWS under async scheduling): gathers each row's
+        # anchor/draft token from the previous draft NEFF's [bs, 1+K] future
+        # inside the compiled target boundary without a CPU sync or eager op.
+        if (
+            async_draft_source is not None
+            and row_draft_src is not None
+            and use_async_draft_source is not None
+        ):
+            gathered_ids = async_draft_source.reshape(-1)[row_draft_src]
+            if "input_ids" in kwargs and kwargs["input_ids"] is not None:
+                cur_ids = kwargs["input_ids"]
+                new_ids = torch.where(
+                    use_async_draft_source, gathered_ids.to(cur_ids.dtype), cur_ids
+                )
+                kwargs = dict(kwargs)
+                kwargs["input_ids"] = new_ids
+            elif args:
+                cur_ids = args[0]
+                new_ids = torch.where(
+                    use_async_draft_source, gathered_ids.to(cur_ids.dtype), cur_ids
+                )
+                args = (new_ids, *args[1:])
+            else:
+                new_ids = None
+            if new_ids is not None and spec_decode_metadata is not None:
+                draft_pos = (spec_decode_metadata.target_logits_indices + 1).clamp(
+                    max=new_ids.shape[0] - 1
+                )
+                gathered_drafts = new_ids[draft_pos].to(
+                    spec_decode_metadata.draft_token_ids.dtype
+                )
+                new_draft_ids = torch.where(
+                    use_async_draft_source,
+                    gathered_drafts,
+                    spec_decode_metadata.draft_token_ids,
+                )
+                # Construct a fresh SpecDecodeMetadata instance instead of mutating
+                # the caller's dataclass in place (which would emit an extra
+                # side-effect graph output) and avoid type(spec_decode_metadata)(...)
+                # (which emits an unserializable local CLASS_MATCH guard under
+                # torch._dynamo.config.caching_precompile=True). Pass
+                # ``[max_spec_len]`` for ``num_draft_tokens`` so ``__post_init__``
+                # preserves ``max_spec_len`` without guarding on every element of
+                # the caller's per-step Python list (which varies across rows steps).
+                max_spec_len = getattr(spec_decode_metadata, "max_spec_len", None)
+                spec_decode_metadata = SpecDecodeMetadata(
+                    draft_token_ids=new_draft_ids,
+                    num_draft_tokens=(
+                        [max_spec_len]
+                        if max_spec_len is not None
+                        else spec_decode_metadata.num_draft_tokens
+                    ),
+                    cu_num_draft_tokens=spec_decode_metadata.cu_num_draft_tokens,
+                    cu_num_sampled_tokens=spec_decode_metadata.cu_num_sampled_tokens,
+                    target_logits_indices=spec_decode_metadata.target_logits_indices,
+                    bonus_logits_indices=spec_decode_metadata.bonus_logits_indices,
+                    logits_indices=spec_decode_metadata.logits_indices,
+                )
+
         # Prologue: on-device num_computed_tokens correction. Only runs
         # when the runner injected the prev-step kwargs (async decode
         # path). Each branch traces a separate graph by shape; warmup

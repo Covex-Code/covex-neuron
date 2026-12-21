@@ -60,10 +60,10 @@ def test_reference_matches_mxfp4_py():
 
 
 def test_far_blocks_are_what_per_row_fp8_drops():
-    """The outlier blocks are the ones mxfp4.py zeroes; the MXFP4 path keeps them."""
+    """The outlier blocks are the ones e4m3 mxfp4.py zeroes; the MXFP4 path keeps them."""
     codes, scales = random_mxfp4(64, 256)
     blocks = (codes[:, 0::2] | (codes[:, 1::2] << 4)).to(torch.uint8)
-    _, _, n_clamped = mxfp4_to_fp8_rows(blocks, scales)
+    _, _, n_clamped = mxfp4_to_fp8_rows(blocks, scales, fmt="e4m3")
     assert n_clamped > 0
     w = mx4.dequant_kn(codes, scales)
     assert torch.equal(w.bfloat16().float(), w)  # every value is exact in BF16

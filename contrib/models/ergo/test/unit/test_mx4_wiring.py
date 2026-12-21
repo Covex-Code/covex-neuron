@@ -51,6 +51,7 @@ def _ensure_ergo_import_stubs():
         ps = _pkg("vllm.distributed.parallel_state")
         ps.get_tp_group = lambda: None
         ps.get_dcp_group = lambda: None
+        _pkg("vllm.model_executor.models.interfaces").SupportsEagle3 = type("SupportsEagle3", (), {})
 
     if _missing("vllm_neuron"):
         wl = _pkg("vllm_neuron.utils.weight_loader")
@@ -84,6 +85,11 @@ def _ensure_ergo_import_stubs():
         kvc.paged_slot_indices = lambda *a, **kw: (None, None)
         _pkg("vllm_neuron.utils.checkpoints").SafetensorsCheckpoint = object
         _pkg("vllm_neuron.utils.dtype_utils").FP8_CLAMP_MAX = 240.0
+        _pkg("vllm_neuron.utils.prefill_pack").pack_size = lambda: 1
+        _pkg("vllm_neuron.vllm.spec_decode.decorator").async_speculative_decoding = lambda cls: cls
+        ad = _pkg("vllm_neuron.functional.attention.attention_decode")
+        ad.packed_fp8_viable_for_bucket = lambda *a, **kw: False
+        ad.scatter_packed_k = lambda *a, **kw: None
 
     if _missing("transformers"):
         _pkg("transformers").PretrainedConfig = type("PretrainedConfig", (), {})
@@ -330,9 +336,10 @@ def test_flag_off_vs_on_params_and_mappings(monkeypatch):
     monkeypatch.setattr(ergo_moe, "_EXPERTS_MXFP4", False)
     m_fp8 = ergo_moe.ErgoMoE(cfg)
     assert not m_fp8.experts_mxfp4
-    assert m_fp8.up_weight.dtype == torch.float8_e4m3fn and m_fp8.up_weight.shape == (El, H, I)
+    want_fp8 = ergo_moe.fp8_dtype(ergo_moe.expert_fp8_format())
+    assert m_fp8.up_weight.dtype == want_fp8 and m_fp8.up_weight.shape == (El, H, I)
     assert m_fp8.up_scale.dtype == torch.float32 and m_fp8.up_scale.shape == (El, I)
-    assert m_fp8.down_weight.dtype == torch.float8_e4m3fn and m_fp8.down_weight.shape == (El, I, H)
+    assert m_fp8.down_weight.dtype == want_fp8 and m_fp8.down_weight.shape == (El, I, H)
     assert m_fp8.down_scale.dtype == torch.float32 and m_fp8.down_scale.shape == (El, H)
     assert not hasattr(m_fp8, "up_codes")
     map_fp8 = m_fp8.mappings("p", "c")
@@ -384,8 +391,8 @@ def test_loader_one_expert_at_a_time_far_blocks_and_safe_scales(monkeypatch):
     cd, sd = cd.view(E, H, I), sd.view(E, H, I // 32)
     norm = torch.ones(E, H)
 
-    # Confirm FP8 row conversion would drop far blocks in these inputs.
-    assert mxfp4_to_fp8_rows(_to_blocks(cd), sd)[2] > 0
+    # Confirm e4m3 FP8 row conversion would drop far blocks in these inputs.
+    assert mxfp4_to_fp8_rows(_to_blocks(cd), sd, fmt="e4m3")[2] > 0
 
     for rank in range(tp):
         track: dict = {}
@@ -447,10 +454,14 @@ def test_shard_cache_path_separation(monkeypatch, tmp_path):
     stub = types.SimpleNamespace(
         world_size=64,
         rank=3,
-        model=types.SimpleNamespace(layers=[None] * 64),
+        model=types.SimpleNamespace(
+            layers=[None] * 64,
+            embed_tokens=types.SimpleNamespace(weight=torch.empty(1, dtype=torch.float32)),
+        ),
     )
     fn = ergo_model.ErgoForCausalLM._shard_cache_path
-    assert ergo_model._SHARD_LAYOUT == 1
+    v = ergo_model._SHARD_LAYOUT
+    fmt = ergo_moe.expert_fp8_format()
 
     monkeypatch.delenv("VLLM_NEURON_ERGO_SHARD_CACHE", raising=False)
     monkeypatch.setattr(ergo_moe, "_EXPERTS_MXFP4", False)
@@ -465,8 +476,8 @@ def test_shard_cache_path_separation(monkeypatch, tmp_path):
     p_mx4 = fn(stub, str(ckpt))
 
     fp = ergo_model._checkpoint_fingerprint(str(ckpt))
-    assert p_fp8 == os.path.join(str(cache), f"tp64_L64_v1_{fp}", "rank03.safetensors")
-    assert p_mx4 == os.path.join(str(cache), f"tp64_L64_v1_{fp}_mx4", "rank03.safetensors")
+    assert p_fp8 == os.path.join(str(cache), f"tp64_L64_v{v}_{fmt}_{fp}", "rank03.safetensors")
+    assert p_mx4 == os.path.join(str(cache), f"tp64_L64_v{v}_{fmt}_{fp}_mx4", "rank03.safetensors")
     assert os.path.dirname(p_fp8) != os.path.dirname(p_mx4)
 
 
@@ -479,8 +490,8 @@ def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     su[1, 5, :] = 120
     su[1, 5, 0] = 100
     sd[1, :, 0] -= 25
-    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1])[2] > 0
-    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1])[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1], fmt="e4m3")[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1], fmt="e4m3")[2] > 0
 
     g = torch.Generator().manual_seed(11)
     norm = (0.5 + torch.rand(E, H, generator=g)).float()
@@ -510,6 +521,7 @@ def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     monkeypatch.setattr(mod, "shared_up", nn.Parameter(torch.zeros(H, 64, dtype=torch.bfloat16)))
     monkeypatch.setattr(mod, "shared_down", nn.Parameter(torch.zeros(64, H, dtype=torch.bfloat16)))
 
+    mod.materialize_cte_scales()  # must be a safe no-op when experts_mxfp4=True
     monkeypatch.setattr(ergo_moe, "_REFERENCE", False)
     mod(torch.zeros(8, H, dtype=torch.bfloat16))
     mod(torch.zeros(64, H, dtype=torch.bfloat16))
@@ -517,7 +529,7 @@ def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     monkeypatch.setattr(ergo_moe, "_REFERENCE", True)
     mod(torch.zeros(8, H, dtype=torch.bfloat16))
     mod(torch.zeros(129, H, dtype=torch.bfloat16))
-    assert calls == ["tkg_mx", "ref_mx", "cte_mx", "ref_mx", "ref_mx"]
+    assert calls == ["tkg_mx", "tkg_mx", "tkg_mx", "cte_mx", "ref_mx", "ref_mx"]
 
     # Flag off still dispatches exclusively to the unchanged FP8 paths.
     monkeypatch.setattr(ergo_moe, "_EXPERTS_MXFP4", False)
@@ -536,7 +548,7 @@ def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     mod_fp8(torch.zeros(129, H, dtype=torch.bfloat16))
     monkeypatch.setattr(ergo_moe, "_REFERENCE", True)
     mod_fp8(torch.zeros(8, H, dtype=torch.bfloat16))
-    assert calls_fp8 == ["tkg", "ref", "cte", "ref"]
+    assert calls_fp8 == ["tkg", "tkg", "tkg", "cte", "ref"]
 
 
 def test_loader_with_real_safetensors_slices_and_shard_roundtrip(monkeypatch, tmp_path):
@@ -726,8 +738,8 @@ def test_tkg_mx_dispatch_keeps_far_blocks(monkeypatch):
             su[1, i, :] = 120
             su[1, i, k // 32] = 100  # 20 binades below row max
             sd[1, :, i // 32] -= 25
-    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1])[2] > 0
-    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1])[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1], fmt="e4m3")[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1], fmt="e4m3")[2] > 0
     norm = torch.linspace(0.5, 1.5, H).unsqueeze(0).expand(E, H).clone()
     comb = torch.zeros(T, E)
     comb[:, 1] = 0.5
@@ -813,8 +825,8 @@ def test_cte_mx_far_block_nonzero():
             su[1, i, :] = 120
             su[1, i, k // 32] = 100  # 20 binades below row max
             sd[1, :, i // 32] -= 20  # 20 binades below row max
-    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1])[2] > 0
-    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1])[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1], fmt="e4m3")[2] > 0
+    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1], fmt="e4m3")[2] > 0
 
     norm = torch.linspace(0.75, 1.25, H).unsqueeze(0).expand(E, H).clone()
     comb = torch.zeros(T, E)

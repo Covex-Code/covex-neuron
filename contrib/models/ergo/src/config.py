@@ -10,12 +10,110 @@ quantization block aside (``ergo_quantization``). The MXFP4 experts are
 converted to FP8 by the model's own loader.
 """
 
+import os
 from dataclasses import dataclass, field
 
 import torch
 from transformers import PretrainedConfig
 
 from vllm_neuron.model.neuron_config import NeuronConfig
+
+
+NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
+ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
+EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
+HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
+ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
+DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
+PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
+
+
+def _flag(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{name}={raw!r} must be 1 or 0")
+
+
+def head_rows() -> bool:
+    """``VLLM_NEURON_ERGO_HEAD_ROWS=1``: a prefill chunk gathers only its sampled rows before the
+    LM head, not the whole chunk. Off by default. Read when the graph is traced."""
+    return _flag(HEAD_ROWS_ENV)
+
+
+def route_local() -> bool:
+    """``VLLM_NEURON_ERGO_ROUTE_LOCAL=1``: prefill MoE layers route each core's own token rows and
+    gather the routing, not route every row on every core. Off by default. Read when the graph is traced."""
+    return _flag(ROUTE_LOCAL_ENV)
+
+
+def decode_flat() -> bool:
+    """``VLLM_NEURON_ERGO_DECODE_FLAT=1``: plain decode uses one graph per batch size for every
+    context length. The global layers read a full-width block table and build the prior mask on
+    the chip from each row's own length, and the flash loop stops after the tiles the longest row
+    fills. Off by default. Read when the graph is traced; the runner reads the same variable to drop
+    the context buckets."""
+    return _flag(DECODE_FLAT_ENV)
+
+
+def prefill_global_flat() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1``: prefill of the global-attention layers gathers the
+    request's local KV blocks once into a flat buffer and runs plain attention with a per-query
+    upper bound (``prefill_flat.py``), not the segmented kernel. Off by default. Read when the
+    graph is traced."""
+    return _flag(PREFILL_GLOBAL_FLAT_ENV)
+
+
+def embed_dtype() -> torch.dtype:
+    """Storage dtype of the vocabulary embedding table: ``VLLM_NEURON_ERGO_EMBED_DTYPE``
+    = ``fp32`` (default, the checkpoint's own dtype) or ``bf16``. The published Ergo precision
+    policy (row "Embedding": BF16 or FP32, native FP32) allows both. ``bf16`` halves the table
+    (128 -> 64 MiB per TP rank at TP 64); the checkpoint's FP32 values are rounded to BF16 once
+    at load. The sum over ranks stays FP32 (the lookup is cast up before the collective), so the
+    reduction keeps "BF16 input, FP32 accumulation". Read when the model is built: a compiled
+    graph keeps the dtype of its trace. The LM head is BF16 in both modes (policy: must match
+    native)."""
+    raw = os.environ.get(EMBED_DTYPE_ENV, "").strip().lower()
+    if raw in ("", "fp32", "float32"):
+        return torch.float32
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    raise ValueError(f"{EMBED_DTYPE_ENV}={raw!r} must be fp32 or bf16")
+
+
+def last_layer_attn_only() -> bool:
+    """True when ``VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY=1``: the last built layer stops
+    after its attention block (its MLP is skipped). Together with ``NUM_LAYERS`` this
+    puts the model output at any stage boundary, for the layer trace tool. Debug only:
+    the output is not that of the full model."""
+    raw = os.environ.get(ATTN_ONLY_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{ATTN_ONLY_ENV}={raw!r} must be 1 or 0")
+
+
+def layer_limit(total: int) -> int:
+    """How many decoder layers to build: ``total``, or the first N when
+    ``VLLM_NEURON_ERGO_NUM_LAYERS=N`` is set (a truncated model for quick bring-up).
+
+    The layer pattern is kept: layer i is the same kind (sliding or global, dense or
+    MoE) as in the full model, and the final norm and LM head stay. The checkpoint's
+    later layers are never read. The output is not that of the full model.
+    """
+    raw = os.environ.get(NUM_LAYERS_ENV, "").strip()
+    if not raw:
+        return total
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"{NUM_LAYERS_ENV}={raw!r} is not an integer") from None
+    if not 1 <= n <= total:
+        raise ValueError(f"{NUM_LAYERS_ENV}={n} must be between 1 and the model's {total} layers")
+    return n
 
 
 class ErgoHFConfig(PretrainedConfig):
@@ -75,6 +173,11 @@ class ErgoHFConfig(PretrainedConfig):
             for i in range(num_hidden_layers)
         ]
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        # Truncated bring-up: vLLM sizes everything from this config, so cut it here.
+        n = layer_limit(self.num_hidden_layers)
+        if n != self.num_hidden_layers:
+            self.num_hidden_layers = n
+            self.layer_types = list(self.layer_types)[:n]
 
     def __setattr__(self, key, value):
         # vLLM copies ``quantization_config`` from the raw config.json onto the
@@ -121,6 +224,10 @@ class ErgoConfig:
     neuron_config: NeuronConfig | None = None
 
     def __post_init__(self):
+        n = layer_limit(self.num_hidden_layers)
+        if n != self.num_hidden_layers:  # no-op when the HF config was already cut
+            self.num_hidden_layers = n
+            self.layer_types = list(self.layer_types)[:n]
         if not self.layer_types:
             n = self.global_attention_every_n_layers
             self.layer_types = [
