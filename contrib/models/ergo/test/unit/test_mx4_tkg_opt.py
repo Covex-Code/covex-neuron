@@ -54,8 +54,12 @@ def _ensure_stubs():
             transform: object = None
             spec: object = None
 
+            def load(self, slices, rank):
+                return (self.transform(slices, rank) if self.transform else slices[0][:]).contiguous()
+
         wl.SafetensorsWeightLoader = _SafetensorsWeightLoader
         wl.set_weight_loader = lambda p, loader: setattr(p, "_weight_loader", loader)
+        wl.get_weight_loader = lambda p: getattr(p, "_weight_loader", _SafetensorsWeightLoader())
         wl.sharding_weight_loader = lambda **kw: _SafetensorsWeightLoader()
         nps = _pkg("vllm_neuron.parallel.neuron_parallel_state")
         nps.shard_select = lambda t, dim, group: t.chunk(group.world_size, dim=dim)[group.rank_in_group]
