@@ -579,3 +579,69 @@ def test_plan_step_with_p_accept_respects_budget_and_favors_hot():
     assert sum(plan.drafts) == 12
     assert all(d >= 1 for d in plan.drafts)
     assert plan.drafts[1] >= plan.drafts[3] > plan.drafts[2] >= plan.drafts[0]
+
+
+# --- per-bucket exact row mapping (1:8,4:32,8:64,32:128) -----------------------------------------------------
+
+
+def test_parse_bucket_map_valid_and_invalid():
+    assert dr.parse_bucket_map("") is None
+    assert dr.parse_bucket_map("32,64,128") is None
+    spec = "1:8, 4:32, 8:64, 32:128"
+    assert dr.parse_bucket_map(spec) == {1: 8, 4: 32, 8: 64, 32: 128}
+    assert dr.parse_rows(spec) == (8, 32, 64, 128)
+    for bad in (
+        "1:8,32",           # mixed mapped and bare
+        "4:4",              # rows <= bucket
+        "8:4",              # rows <= bucket
+        "4:32,4:64",        # duplicate bucket
+        "8:64,4:32",        # descending bucket
+        "4:64,8:32",        # decreasing rows
+        "32:256",           # rows > MAX_ROWS
+        "0:8",              # bucket < 1
+        "1:8:16",           # malformed
+    ):
+        with pytest.raises(ValueError):
+            dr.parse_bucket_map(bad)
+
+
+def test_bucket_map_reachable_graphs_eliminates_cartesian_pairs():
+    bmap = dr.parse_bucket_map("1:8,4:32,8:64,32:128")
+    graphs = dr.parse_rows("1:8,4:32,8:64,32:128")
+    pairs = dr.reachable_graphs(K, graphs, (1, 4, 8, 32), 32, bucket_map=bmap)
+    assert pairs == [(1, 8), (4, 32), (8, 64), (32, 128)]
+
+
+def test_bucket_map_plan_step_and_runner_consistency(monkeypatch):
+    spec = "1:8,4:32,8:64,32:128"
+    bmap = dr.parse_bucket_map(spec)
+    graphs = dr.parse_rows(spec)
+    buckets = (1, 4, 8, 32)
+
+    # C1 (n=1) -> exact (b1, r8) with full K=7 and 0 padding.
+    p1 = dr.plan_step([7], K, graphs, buckets, bucket_map=bmap)
+    assert (p1.graph_rows, p1.padded_reqs, p1.drafts) == (8, 1, (7,))
+    # Partial cap at n=2 (bucket 4) still uses mapped (b4, r32), never dead (b4, r8).
+    p2 = dr.plan_step([1, 1], K, graphs, buckets, bucket_map=bmap)
+    assert (p2.graph_rows, p2.padded_reqs, p2.drafts) == (32, 4, (1, 1))
+    # C8 (n=8) -> (b8, r64) full K=7.
+    p8 = dr.plan_step([7] * 8, K, graphs, buckets, bucket_map=bmap)
+    assert (p8.graph_rows, p8.padded_reqs) == (64, 8) and p8.drafts == (7,) * 8
+    # C24 (n=24) -> (b32, r128) with 96 free draft rows (4.0/req).
+    p24 = dr.plan_step([7] * 24, K, graphs, buckets, p_accept=[0.7] * 24, bucket_map=bmap)
+    assert (p24.graph_rows, p24.padded_reqs) == (128, 32) and sum(p24.drafts) == 96
+    # C32 (n=32) -> (b32, r128) with 96 free draft rows (3.0/req).
+    p32 = dr.plan_step([7] * 32, K, graphs, buckets, p_accept=[0.7] * 32, bucket_map=bmap)
+    assert (p32.graph_rows, p32.padded_reqs) == (128, 32) and sum(p32.drafts) == 96
+
+    # Runner mixin selects identical mapped graph and compiles only 1 verify variant per bucket.
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", spec)
+    runner = DSparkRowsRunnerMixin()
+    runner.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=K)
+    runner.neuron_config = SimpleNamespace(num_seqs_buckets=list(buckets))
+    assert runner._rows_graph_pairs(buckets, 32) == [(1, 8), (4, 32), (8, 64), (32, 128)]
+    for b, r in [(1, 8), (4, 32), (8, 64), (32, 128)]:
+        assert [v.target_rows for v in runner._rows_variants(b)] == [r]
+    # Partial drafts on bucket 4 land on graph 32 (not 8).
+    lay = runner._rows_plan_step(np.array([2, 2], dtype=np.int64), 4, True, False)
+    assert lay is not None and lay.graph_rows == 32 and lay.padded_reqs == 4

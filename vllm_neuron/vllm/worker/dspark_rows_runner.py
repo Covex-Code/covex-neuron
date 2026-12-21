@@ -53,6 +53,16 @@ class DSparkRowsRunnerMixin:
             self._rows_graphs_cache = cached
         return cached
 
+    def _rows_bucket_map_cfg(self) -> dict[int, int] | None:
+        """Per-bucket verify row mapping (e.g. ``1:8,4:32,8:64,32:128``), or None for bare row lists."""
+        if not hasattr(self, "_rows_bucket_map_cache"):
+            spec = self.speculative_config
+            on = spec is not None and getattr(spec, "method", None) == "dspark"
+            self._rows_bucket_map_cache = (
+                dspark_rows.parse_bucket_map(envs.VLLM_NEURON_DSPARK_ROWS) if on else None
+            )
+        return self._rows_bucket_map_cache
+
     def _rows_k(self) -> int:
         return self.speculative_config.num_speculative_tokens
 
@@ -78,11 +88,17 @@ class DSparkRowsRunnerMixin:
         drafts = np.maximum(np.asarray(actual_num_tokens, dtype=np.int64) - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
-        graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+        bmap = self._rows_bucket_map_cfg()
+        graph = dspark_rows.graph_rows_for(
+            padded_num_reqs + int(drafts.sum()),
+            graphs,
+            padded_reqs=padded_num_reqs,
+            bucket_map=bmap,
+        )
         if graph is None:
             raise RuntimeError(
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "
-                f"than the largest of {dspark_rows.ENV}={graphs}"
+                f"than the largest of {dspark_rows.ENV}={bmap or graphs}"
             )
         self._rows_step = dspark_rows.build_layout(drafts.tolist(), padded_num_reqs, graph)
         return self._rows_step
@@ -210,7 +226,13 @@ class DSparkRowsRunnerMixin:
 
     def _rows_graph_pairs(self, buckets, max_num_seqs: int) -> list[tuple[int, int]]:
         """Every (request bucket, graph rows) a verify step can reach: what the warm-up compiles."""
-        return dspark_rows.reachable_graphs(self._rows_k(), self._rows_graphs_cfg(), buckets, max_num_seqs)
+        return dspark_rows.reachable_graphs(
+            self._rows_k(),
+            self._rows_graphs_cfg(),
+            buckets,
+            max_num_seqs,
+            bucket_map=self._rows_bucket_map_cfg(),
+        )
 
     def _rows_graphs_for_bucket(self, batch_size: int) -> list[int]:
         """The verify graphs (row counts) a request bucket can reach; [] for a bucket that never holds a draft."""
@@ -279,6 +301,9 @@ class DSparkRowsRunnerMixin:
 
     def _rows_plain_only(self, bucket: int) -> bool:
         """Whether a request bucket never holds a draft (the largest graph has no free row): its steps are plain."""
+        bmap = self._rows_bucket_map_cfg()
+        if bmap is not None:
+            return bucket not in bmap or bucket >= bmap[bucket]
         graphs = self._rows_graphs_cfg()
         return bool(graphs) and bucket >= graphs[-1]
 

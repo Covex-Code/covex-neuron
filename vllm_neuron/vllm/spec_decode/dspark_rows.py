@@ -30,22 +30,70 @@ MAX_ROWS = 128
 ENV = "VLLM_NEURON_DSPARK_ROWS"
 
 
+def parse_bucket_map(text: str) -> dict[int, int] | None:
+    """Parse per-bucket row mapping ``"1:8,4:32,8:64,32:128"`` into ``{bucket: rows}``, or ``None`` for bare lists.
+
+    Each ``bucket:rows`` entry assigns an exact verify row graph to that sequence bucket, avoiding unused
+    Cartesian ``(bucket, smaller_rows)`` graphs and saving both HBM and compile time.
+
+    Raises:
+        ValueError: Mixed bare/mapped entries, invalid integers, ``rows <= bucket``, ``rows > MAX_ROWS``,
+            non-ascending buckets, or decreasing rows.
+
+    Example:
+        >>> parse_bucket_map("1:8,4:32,8:64,32:128")
+        {1: 8, 4: 32, 8: 64, 32: 128}
+        >>> parse_bucket_map("32,64,128") is None
+        True
+    """
+    text = (text or "").strip()
+    if not text or ":" not in text:
+        return None
+    out: dict[int, int] = {}
+    prev_b = 0
+    prev_r = 0
+    for item in text.split(","):
+        item = item.strip()
+        parts = item.split(":")
+        if len(parts) != 2 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+            raise ValueError(
+                f"{ENV} bucket mapping entries must be 'bucket:rows' (e.g. '1:8,4:32,8:64,32:128'), got {text!r}"
+            )
+        b, r = int(parts[0].strip()), int(parts[1].strip())
+        if b < 1 or r < 2 or r > MAX_ROWS or r <= b:
+            raise ValueError(
+                f"{ENV} entry '{b}:{r}' must satisfy 1 <= bucket < rows <= {MAX_ROWS}, got {text!r}"
+            )
+        if b <= prev_b:
+            raise ValueError(f"{ENV} bucket keys must strictly ascend, got {text!r}")
+        if r < prev_r:
+            raise ValueError(f"{ENV} mapped row counts must be non-decreasing, got {text!r}")
+        out[b] = r
+        prev_b, prev_r = b, r
+    return out
+
+
 def parse_rows(text: str) -> tuple[int, ...]:
-    """Parse ``"32,64,128"`` (verify row counts, ascending) into a tuple; empty text is off (empty tuple).
+    """Parse ``"32,64,128"`` or ``"1:8,4:32,8:64,32:128"`` into ascending unique verify row counts; empty is off.
 
     Raises:
         ValueError: An entry is not a positive whole number, the list does not ascend, or an entry is above
             :data:`MAX_ROWS`.
 
     Example:
-        >>> parse_rows("32, 64,128")
+        >>> parse_rows(" 32, 64,128 ")
         (32, 64, 128)
+        >>> parse_rows("1:8,4:32,8:64,32:128")
+        (8, 32, 64, 128)
         >>> parse_rows("")
         ()
     """
     text = (text or "").strip()
     if not text:
         return ()
+    if ":" in text:
+        bmap = parse_bucket_map(text)
+        return tuple(sorted(set(bmap.values()))) if bmap else ()
     out = []
     for item in text.split(","):
         item = item.strip()
@@ -74,13 +122,22 @@ def padded_requests(n: int, buckets: Sequence[int]) -> int:
     return n
 
 
-def graph_rows_for(rows: int, graphs: Sequence[int]) -> int | None:
-    """The smallest listed row count that holds ``rows``, or None when none does.
+def graph_rows_for(
+    rows: int,
+    graphs: Sequence[int],
+    *,
+    padded_reqs: int | None = None,
+    bucket_map: dict[int, int] | None = None,
+) -> int | None:
+    """The smallest listed row count that holds ``rows`` (or exact mapped graph when ``bucket_map`` is set).
 
     Example:
         >>> graph_rows_for(20, (32, 64)), graph_rows_for(33, (32, 64)), graph_rows_for(65, (32, 64))
         (32, 64, None)
     """
+    if bucket_map is not None:
+        g = bucket_map.get(padded_reqs) if padded_reqs is not None else None
+        return g if (g is not None and rows <= g) else None
     for g in graphs:
         if g >= rows:
             return g
@@ -219,12 +276,15 @@ def plan_step(
     buckets: Sequence[int],
     rank: Sequence[int] | None = None,
     p_accept: Sequence[float] | None = None,
+    *,
+    bucket_map: dict[int, int] | None = None,
 ) -> RowPlan | None:
     """Plan a verify step: how many drafts each request takes, and which graph runs it. None = plain decode step.
 
     ``avail[i]`` is the drafts request i has (0 for a request that has none yet), ``k`` the most one request may
     use, ``graphs`` the listed row counts, ``buckets`` the request buckets, ``rank`` the request indices best first
-    (default: in order; the best are the requests whose last block was fully accepted).
+    (default: in order; the best are the requests whose last block was fully accepted). When ``bucket_map`` is
+    provided, each request bucket uses its exact mapped row graph instead of picking from ``graphs``.
 
     The rows of the step are one per live request plus its drafts, one per padding request of the bucket, and
     padding up to the graph. The graph is the smallest listed row count that holds every wanted draft; when even
@@ -242,7 +302,7 @@ def plan_step(
         True
     """
     n = len(avail)
-    if n == 0 or not graphs:
+    if n == 0 or (not graphs and not bucket_map):
         return None
     padded = padded_requests(n, buckets)
     pad_rows = padded - n
@@ -250,10 +310,17 @@ def plan_step(
     if sum(caps) == 0:
         return None
     want = n + sum(caps) + pad_rows
-    graph = graph_rows_for(want, graphs)
-    if graph is not None:
-        return RowPlan(graph, padded, tuple(caps))
-    graph = graphs[-1]
+    if bucket_map is not None:
+        graph = bucket_map.get(padded)
+        if graph is None:
+            return None
+        if want <= graph:
+            return RowPlan(graph, padded, tuple(caps))
+    else:
+        graph = graph_rows_for(want, graphs)
+        if graph is not None:
+            return RowPlan(graph, padded, tuple(caps))
+        graph = graphs[-1]
     free = graph - pad_rows - n
     if free < 1:
         return None
@@ -272,17 +339,28 @@ def plan_step(
     return RowPlan(graph, padded, tuple(drafts))
 
 
-def reachable_graphs(k: int, graphs: Sequence[int], buckets: Sequence[int], max_num_seqs: int) -> list[tuple[int, int]]:
+def reachable_graphs(
+    k: int,
+    graphs: Sequence[int],
+    buckets: Sequence[int],
+    max_num_seqs: int,
+    *,
+    bucket_map: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
     """Every ``(request bucket, graph rows)`` pair a verify step can take: what the warm-up compiles.
 
     A step with ``n`` live requests has between ``n + 1`` (one draft) and ``min(n * (K + 1), budget)`` rows, plus
     the padding requests' rows; the graphs it can take are the listed row counts from the smallest that holds the
-    first to the smallest that holds the last.
+    first to the smallest that holds the last. With ``bucket_map``, each reachable request bucket maps to at most
+    one exact row graph.
 
     Example:
         >>> reachable_graphs(7, (32, 64, 128), (1, 2, 4, 8, 16, 32), 32)
         [(1, 32), (2, 32), (4, 32), (8, 32), (8, 64), (16, 32), (16, 64), (16, 128), (32, 64), (32, 128)]
     """
+    if bucket_map is not None:
+        seen = sorted({padded_requests(n, buckets) for n in range(1, max_num_seqs + 1)})
+        return [(b, bucket_map[b]) for b in seen if b in bucket_map and bucket_map[b] > b]
     out: set[tuple[int, int]] = set()
     if not graphs:
         return []

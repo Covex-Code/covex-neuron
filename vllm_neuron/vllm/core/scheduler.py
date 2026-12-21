@@ -309,6 +309,11 @@ class NeuronScheduler(Scheduler):
             if getattr(vllm_config.speculative_config, "method", None) == "dspark"
             else ()
         )
+        self._rows_bucket_map: dict[int, int] | None = (
+            dspark_rows.parse_bucket_map(envs.VLLM_NEURON_DSPARK_ROWS)
+            if getattr(vllm_config.speculative_config, "method", None) == "dspark"
+            else None
+        )
         self._skip_decode_holdback = skip_decode_holdback(kv_transfer_config, self._rows_graphs)
         logger.info(
             "Decode holdback skip: %s. A pure KV consumer keeps the running decodes when "
@@ -3994,6 +3999,7 @@ class NeuronScheduler(Scheduler):
             self.num_seqs_buckets,
             rank,
             p_accept=p_accept,
+            bucket_map=self._rows_bucket_map,
         )
         drafts = plan.drafts if plan is not None else (0,) * len(eligible)
         self._rows_cut = []

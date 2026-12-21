@@ -45,7 +45,12 @@ class Toy:
         self.good = good or {}
         self.default_good = default_good
         self.graphs = s._rows_graphs
-        self.reachable = set(dr.reachable_graphs(K, self.graphs, s.num_seqs_buckets, s.max_num_seqs))
+        self.bucket_map = s._rows_bucket_map
+        self.reachable = set(
+            dr.reachable_graphs(
+                K, self.graphs, s.num_seqs_buckets, s.max_num_seqs, bucket_map=self.bucket_map
+            )
+        )
         self.out = {}
         self.proposed = {}  # rid -> the drafts proposed after the last step
         self.steps = []  # (n decode rows, drafts per request, graph rows, padded requests)
@@ -81,7 +86,9 @@ class Toy:
             n = len(req_ids)
             bucket = dr.padded_requests(n, s.num_seqs_buckets)
             rows = bucket + sum(sent)
-            graph = dr.graph_rows_for(rows, self.graphs)
+            graph = dr.graph_rows_for(
+                rows, self.graphs, padded_reqs=bucket, bucket_map=self.bucket_map
+            )
             if sum(sent):
                 if graph is None:
                     self.fault.append(("rows above the budget", rows, sent))
@@ -486,3 +493,30 @@ def test_adaptive_rows_pipelined_async_tracks_acceptance_accurately(
             assert snap[r] >= 4, (r, snap)
         for r in cold:
             assert snap[r] == 1, (r, snap)
+
+
+def test_scheduler_bucket_map_exact_per_bucket_rows(model_dirs, monkeypatch):
+    """Per-bucket mapping ('1:8,4:32,8:40') serves C1 at full K=7 and shares bucket-8 rows without Cartesian graphs."""
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "1:8,4:32,8:40")
+    s = make_scheduler(model_dirs)
+    s.num_seqs_buckets = [1, 4, 8]
+    assert s._rows_bucket_map == {1: 8, 4: 32, 8: 40}
+    toy = Toy(s)
+    assert toy.reachable == {(1, 8), (4, 32), (8, 40)}
+    # Single request (C1) gets full K=7 drafts inside bucket 1 (graph 8).
+    toy.add("solo", 40, 20)
+    toy.run(toy.done("solo"))
+    assert toy.fault == []
+    toy.expect_plain("solo", 40, 20)
+    assert any(b.get("solo") == K for b in toy.by_req)
+
+    # 8 requests share 40 - 8 = 32 free draft rows (4 drafts/req) inside bucket 8 (graph 40).
+    ids = [f"b8_{i}" for i in range(8)]
+    for i, rid in enumerate(ids):
+        toy.add(rid, 40 + i, 120)
+    toy.run(toy.done(*ids))
+    assert toy.fault == []
+    full = [b for b in toy.by_req if len(b) == 8]
+    assert full and all(sum(b.values()) == 32 for b in full)
+    for i, rid in enumerate(ids):
+        toy.expect_plain(rid, 40 + i, 120)
