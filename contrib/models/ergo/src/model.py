@@ -288,8 +288,13 @@ class ErgoDecoderLayer(nn.Module):
         # last layer only; a plain Python bool, so a traced forward specialises on it.
         self.attn_only = False
 
-    def _ffn(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> torch.Tensor:
-        """x: this core's tokens (all tokens in decode, a token shard in prefill)."""
+    def _ffn_parts(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """x: this core's tokens (all tokens in decode, a token shard in prefill).
+
+        Returns ``(dense_out, None)`` for dense layers and ``(routed_reduced, shared_reduced)``
+        (before ``shared_norm`` and ``routed + shared_norm``) for MoE layers so callers can
+        either fuse the MoE epilogue in SBUF or finish in torch.
+        """
         sp = not is_decode and self.world_size > 1
         routing = None
         if sp and not self.dense and route_local():
@@ -307,7 +312,7 @@ class ErgoDecoderLayer(nn.Module):
                     out = _reduce.reduce_scatter(self.tp_group, out, is_decode, dim=0)
                 else:
                     out = _reduce.all_reduce(self.tp_group, out, is_decode)
-            return out.float()
+            return out.float(), None
         # MoE: routed partial (EP) and shared partial (TP).
         # The kernels return the routed partial in FP32: with FP32 accumulation on it enters the
         # collective unrounded (no BF16 downcast in between); off keeps the old BF16 tensor.
@@ -330,7 +335,7 @@ class ErgoDecoderLayer(nn.Module):
                 shared = reduce_fn(self.tp_group, shared, is_decode, **({"dim": 0} if sp else {})).float()
                 routed = self.mlp.forward_routed(x, token_mask, routing).to(dt)
                 routed = reduce_fn(self.tp_group, routed, is_decode, **({"dim": 0} if sp else {})).float()
-            return routed + self.mlp.shared_norm(shared)
+            return routed, shared
         routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
         both = torch.cat([routed.to(dt), shared.to(dt)], dim=-1)
         if self.world_size > 1:
@@ -339,31 +344,66 @@ class ErgoDecoderLayer(nn.Module):
             else:
                 both = _reduce.all_reduce(self.tp_group, both, is_decode)
         routed, shared = both.float().chunk(2, dim=-1)
+        return routed, shared
+
+    def _ffn(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> torch.Tensor:
+        """x: this core's tokens (all tokens in decode, a token shard in prefill)."""
+        routed, shared = ErgoDecoderLayer._ffn_parts(self, x, is_decode, token_mask)
+        if shared is None:
+            return routed
         return routed + self.mlp.shared_norm(shared)
 
-    def forward(self, hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask=None):
+    def forward(
+        self,
+        hidden_states,
+        positions,
+        position_embeddings,
+        attn_metadata,
+        is_decode,
+        token_mask=None,
+        *,
+        pre_normed_x=None,
+        next_pre_w=None,
+        next_out_bf16: bool = True,
+    ):
         residual = hidden_states
         if _use_fused_norm_gate(hidden_states):
             from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
             from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
             from .kernels.norm_gate import (
+                ergo_moe_post_norm_gate_kernel,
+                ergo_moe_post_norm_gate_pre_norm_kernel,
                 ergo_post_norm_gate_kernel,
                 ergo_post_norm_gate_pre_norm_kernel,
                 ergo_rmsnorm_kernel,
             )
 
             lnc = get_logical_nc_config()
-            x = wrap_nki(ergo_rmsnorm_kernel)[lnc](
-                hidden_states,
-                self.input_layernorm.weight.unsqueeze(0),
-                self.input_layernorm.eps,
-                self.dtype == torch.bfloat16,
-            )
-            if self.dtype != torch.bfloat16:
-                x = x.to(self.dtype)
+            if pre_normed_x is not None:
+                x = pre_normed_x
+            else:
+                x = wrap_nki(ergo_rmsnorm_kernel)[lnc](
+                    hidden_states,
+                    self.input_layernorm.weight.unsqueeze(0),
+                    self.input_layernorm.eps,
+                    self.dtype == torch.bfloat16,
+                )
+                if self.dtype != torch.bfloat16:
+                    x = x.to(self.dtype)
             x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
             if self.attn_only:
+                if next_pre_w is not None:
+                    return wrap_nki(ergo_post_norm_gate_pre_norm_kernel)[lnc](
+                        x,
+                        residual,
+                        self.post_attention_layernorm.weight.unsqueeze(0),
+                        self.attention_residual_gate.branch.unsqueeze(0),
+                        self.attention_residual_gate.residual.unsqueeze(0),
+                        next_pre_w.unsqueeze(0),
+                        self.post_attention_layernorm.eps,
+                        next_out_bf16,
+                    )
                 return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
                     x,
                     residual,
@@ -393,9 +433,49 @@ class ErgoDecoderLayer(nn.Module):
                 )
                 x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
             residual = hidden_states
-            x = self._ffn(x, is_decode, token_mask)
+            routed, shared = ErgoDecoderLayer._ffn_parts(self, x, is_decode, token_mask)
+            if shared is not None and hasattr(self.mlp, "shared_norm_weight"):
+                # MoE layer: fuse shared_norm + routed_add + post_ffn_norm + residual_gate
+                # (and next layer input_layernorm / final norm when provided) in SBUF.
+                if next_pre_w is not None:
+                    return wrap_nki(ergo_moe_post_norm_gate_pre_norm_kernel)[lnc](
+                        routed,
+                        shared,
+                        residual,
+                        self.mlp.shared_norm_weight.unsqueeze(0),
+                        self.post_feedforward_layernorm.weight.unsqueeze(0),
+                        self.feedforward_residual_gate.branch.unsqueeze(0),
+                        self.feedforward_residual_gate.residual.unsqueeze(0),
+                        next_pre_w.unsqueeze(0),
+                        self.post_feedforward_layernorm.eps,
+                        next_out_bf16,
+                    )
+                return wrap_nki(ergo_moe_post_norm_gate_kernel)[lnc](
+                    routed,
+                    shared,
+                    residual,
+                    self.mlp.shared_norm_weight.unsqueeze(0),
+                    self.post_feedforward_layernorm.weight.unsqueeze(0),
+                    self.feedforward_residual_gate.branch.unsqueeze(0),
+                    self.feedforward_residual_gate.residual.unsqueeze(0),
+                    self.post_feedforward_layernorm.eps,
+                )
+            if shared is not None:
+                routed = routed + self.mlp.shared_norm(shared)
+            # Dense layer (layer 0): fuse post_ffn_norm + residual_gate (+ next input_layernorm).
+            if next_pre_w is not None:
+                return wrap_nki(ergo_post_norm_gate_pre_norm_kernel)[lnc](
+                    routed,
+                    residual,
+                    self.post_feedforward_layernorm.weight.unsqueeze(0),
+                    self.feedforward_residual_gate.branch.unsqueeze(0),
+                    self.feedforward_residual_gate.residual.unsqueeze(0),
+                    next_pre_w.unsqueeze(0),
+                    self.post_feedforward_layernorm.eps,
+                    next_out_bf16,
+                )
             return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
-                x,
+                routed,
                 residual,
                 self.post_feedforward_layernorm.weight.unsqueeze(0),
                 self.feedforward_residual_gate.branch.unsqueeze(0),
@@ -492,13 +572,31 @@ class ErgoModel(nn.Module):
         md0 = attn_metadata.get(self.layers[0].self_attn.layer_name) if attn_metadata else None
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
         aux = []
+        fused_chain = _use_fused_norm_gate(hidden_states) and self.config.torch_dtype == torch.bfloat16
+        pre_normed_x = None
+        num_layers = len(self.layers)
         for idx, layer in enumerate(self.layers):
             if idx in self.aux_hidden_state_layers:
                 aux.append(hidden_states.to(self.config.torch_dtype))
-            hidden_states = layer(
-                hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
-            )
-        hidden_states = self.norm(hidden_states)
+            if fused_chain:
+                is_last = idx == num_layers - 1
+                next_w = self.norm.weight if is_last else self.layers[idx + 1].input_layernorm.weight
+                hidden_states, pre_normed_x = layer(
+                    hidden_states,
+                    positions,
+                    position_embeddings,
+                    attn_metadata,
+                    is_decode,
+                    token_mask,
+                    pre_normed_x=pre_normed_x,
+                    next_pre_w=next_w,
+                    next_out_bf16=not is_last,
+                )
+            else:
+                hidden_states = layer(
+                    hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask
+                )
+        hidden_states = pre_normed_x if fused_chain and pre_normed_x is not None else self.norm(hidden_states)
         aux = torch.cat(aux, dim=-1) if aux else None
         if sp:
             if head_rows_apply(sp, None if sampling_positions is None else sampling_positions.shape[0],

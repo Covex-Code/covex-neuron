@@ -163,17 +163,20 @@ def ergo_post_norm_gate_kernel(branch, residual, post_w, gate_a, gate_b, eps: fl
 
 
 @nki.jit(mode="trace")
-def ergo_post_norm_gate_pre_norm_kernel(branch, residual, post_w, gate_a, gate_b, pre_w, eps: float):
-    """Fused LNC2 post-norm + residual-gate + pre-FFN-norm (to BF16).
+def ergo_post_norm_gate_pre_norm_kernel(
+    branch, residual, post_w, gate_a, gate_b, pre_w, eps: float, out_bf16: bool = True
+):
+    """Fused LNC2 post-norm + residual-gate + next pre-norm (BF16 or FP32).
 
     Computes:
       ``hidden = gate_a * rms_norm_fp32(branch, post_w, eps) + gate_b * residual`` (FP32)
-      ``normed = rms_norm_fp32(hidden, pre_w, eps).to(bf16)`` (BF16)
+      ``normed = rms_norm_fp32(hidden, pre_w, eps)`` (BF16 if ``out_bf16`` else FP32)
     in a single SBUF-resident pass with zero HBM roundtrips between gate and pre-norm.
     """
     T, H = branch.shape
+    norm_dtype = nl.bfloat16 if out_bf16 else nl.float32
     hidden_out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
-    normed_out = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    normed_out = nl.ndarray((T, H), dtype=norm_dtype, buffer=nl.shared_hbm)
     lo, hi = _shard_rows(T)
     if lo == hi:
         return hidden_out, normed_out
@@ -206,6 +209,127 @@ def ergo_post_norm_gate_pre_norm_kernel(branch, residual, post_w, gate_a, gate_b
         h_fp32 = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=h_fp32, data1=norm_scaled, data2=res_scaled, op=nl.add)
         nisa.dma_copy(dst=hidden_out[nl.ds(s, t), 0:H], src=h_fp32)
-        n_bf16 = _rmsnorm_in_sbuf(h_fp32, pre_bcast[0:t, 0:H], eps_sb[0:t, 0:1], out_dtype=nl.bfloat16)
-        nisa.dma_copy(dst=normed_out[nl.ds(s, t), 0:H], src=n_bf16)
+        n_out = _rmsnorm_in_sbuf(h_fp32, pre_bcast[0:t, 0:H], eps_sb[0:t, 0:1], out_dtype=norm_dtype)
+        nisa.dma_copy(dst=normed_out[nl.ds(s, t), 0:H], src=n_out)
+    return hidden_out, normed_out
+
+
+@nki.jit(mode="trace")
+def ergo_moe_post_norm_gate_kernel(
+    routed, shared, residual, shared_w, post_w, gate_a, gate_b, eps: float
+):
+    """Fused LNC2 MoE epilogue: shared_norm + routed_add + post_ffn_norm + residual_gate.
+
+    Computes:
+      ``branch = routed + rms_norm_fp32(shared, shared_w, eps)``
+      ``hidden = gate_a * rms_norm_fp32(branch, post_w, eps) + gate_b * residual``
+    in a single SBUF-resident pass, eliminating the unfused GpSimd ``shared_norm`` and
+    intermediate ``routed + shared_norm`` HBM roundtrip.
+    """
+    T, H = routed.shape
+    out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    lo, hi = _shard_rows(T)
+    if lo == hi:
+        return out
+    t_max = min(P_TILE, hi - lo)
+    pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
+    nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
+    eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
+    ew_bcast = nl.ndarray((t_max, H), dtype=nl.float32, buffer=nl.sbuf)
+    _broadcast_row(eff_w_row, ew_bcast)
+    sw_bcast = _broadcast_hbm_row(shared_w, t_max, H)
+    gb_bcast = _broadcast_hbm_row(gate_b, t_max, H)
+    eps_sb = nl.ndarray((t_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=eps_sb, value=float(eps))
+    for s in range(lo, hi, P_TILE):
+        t = min(P_TILE, hi - s)
+        s_sb = _load_fp32_tile(shared, s, t, H)
+        r_sb = _load_fp32_tile(residual, s, t, H)
+
+        def _scale_res():
+            rs = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=rs, data1=r_sb, data2=gb_bcast[0:t, 0:H], op=nl.multiply)
+            return rs
+
+        s_norm, res_scaled = _rmsnorm_in_sbuf(
+            s_sb, sw_bcast[0:t, 0:H], eps_sb[0:t, 0:1], pre_scale_cb=_scale_res
+        )
+        rt_sb = _load_fp32_tile(routed, s, t, H)
+        branch_sb = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=branch_sb, data1=rt_sb, data2=s_norm, op=nl.add)
+        norm_scaled = _rmsnorm_in_sbuf(branch_sb, ew_bcast[0:t, 0:H], eps_sb[0:t, 0:1])
+        h_fp32 = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=h_fp32, data1=norm_scaled, data2=res_scaled, op=nl.add)
+        nisa.dma_copy(dst=out[nl.ds(s, t), 0:H], src=h_fp32)
+    return out
+
+
+@nki.jit(mode="trace")
+def ergo_moe_post_norm_gate_pre_norm_kernel(
+    routed,
+    shared,
+    residual,
+    shared_w,
+    post_w,
+    gate_a,
+    gate_b,
+    next_pre_w,
+    eps: float,
+    next_out_bf16: bool = True,
+):
+    """Fused LNC2 MoE epilogue + post-FFN norm-gate + next layer input_layernorm (or final norm).
+
+    Computes:
+      ``branch = routed + rms_norm_fp32(shared, shared_w, eps)``
+      ``hidden = gate_a * rms_norm_fp32(branch, post_w, eps) + gate_b * residual`` (FP32)
+      ``next_normed = rms_norm_fp32(hidden, next_pre_w, eps)`` (BF16 or FP32)
+    in a single SBUF-resident pass across 63 MoE layers per step (eliminates 190 unfused
+    ops and intermediate HBM roundtrips per forward pass).
+    """
+    T, H = routed.shape
+    norm_dtype = nl.bfloat16 if next_out_bf16 else nl.float32
+    hidden_out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    normed_out = nl.ndarray((T, H), dtype=norm_dtype, buffer=nl.shared_hbm)
+    lo, hi = _shard_rows(T)
+    if lo == hi:
+        return hidden_out, normed_out
+    t_max = min(P_TILE, hi - lo)
+    pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
+    nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
+    eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
+    ew_bcast = nl.ndarray((t_max, H), dtype=nl.float32, buffer=nl.sbuf)
+    _broadcast_row(eff_w_row, ew_bcast)
+    sw_bcast = _broadcast_hbm_row(shared_w, t_max, H)
+    gb_bcast = _broadcast_hbm_row(gate_b, t_max, H)
+    next_bcast = _broadcast_hbm_row(next_pre_w, t_max, H)
+    eps_sb = nl.ndarray((t_max, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=eps_sb, value=float(eps))
+    for s in range(lo, hi, P_TILE):
+        t = min(P_TILE, hi - s)
+        s_sb = _load_fp32_tile(shared, s, t, H)
+        r_sb = _load_fp32_tile(residual, s, t, H)
+
+        def _scale_res():
+            rs = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=rs, data1=r_sb, data2=gb_bcast[0:t, 0:H], op=nl.multiply)
+            return rs
+
+        s_norm, res_scaled = _rmsnorm_in_sbuf(
+            s_sb, sw_bcast[0:t, 0:H], eps_sb[0:t, 0:1], pre_scale_cb=_scale_res
+        )
+        rt_sb = _load_fp32_tile(routed, s, t, H)
+        branch_sb = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=branch_sb, data1=rt_sb, data2=s_norm, op=nl.add)
+        norm_scaled = _rmsnorm_in_sbuf(branch_sb, ew_bcast[0:t, 0:H], eps_sb[0:t, 0:1])
+        h_fp32 = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=h_fp32, data1=norm_scaled, data2=res_scaled, op=nl.add)
+        nisa.dma_copy(dst=hidden_out[nl.ds(s, t), 0:H], src=h_fp32)
+        n_out = _rmsnorm_in_sbuf(h_fp32, next_bcast[0:t, 0:H], eps_sb[0:t, 0:1], out_dtype=norm_dtype)
+        nisa.dma_copy(dst=normed_out[nl.ds(s, t), 0:H], src=n_out)
     return hidden_out, normed_out
