@@ -498,3 +498,137 @@ def test_tkg_mx_rows_and_e5m2_dense_match_reference_with_skew():
     if unrouted.any():
         assert np.array_equal(out_1d[unrouted], np.zeros_like(out_1d[unrouted]))
         assert np.array_equal(out_e5[unrouted], np.zeros_like(out_e5[unrouted]))
+
+
+def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
+    """Compile full-Ergo (H=8192, I=4096, E=4, LNC=2) MXFP4 kernels with NKI fast SBUF
+    allocation strictly enforced (nki_alloc_fallback=False) so any SBUF OOM / HBM spill
+    fails locally in seconds instead of silently spilling on Trn2."""
+    import tempfile
+    import ml_dtypes
+    import nki.compiler.driver as drv
+    import nki.compiler.frontend as fe
+    from ergo_neuron.kernels.moe_cte_mx import ergo_moe_cte_mx_kernel
+    from ergo_neuron.kernels.moe_tkg_mx_opt import (
+        e5m2_rows_sbuf_bytes,
+        ergo_moe_tkg_mx_e5m2_rows_kernel,
+        ergo_moe_tkg_mx_rows_kernel,
+    )
+
+    H, I, E = 8192, 4096, 4
+    Ih, Iq = I // 2, I // 4
+    assert e5m2_rows_sbuf_bytes(32, H, Ih, nbuf=3, nconv=2) <= TKG_OPT_SBUF_BUDGET + 8 * 1024
+
+    dec_in = dict(
+        x=np.zeros((128, H), dtype=ml_dtypes.bfloat16),
+        chunk_exp=np.zeros((16, 1), dtype=np.int32),
+        chunk_tok=np.zeros((16, 32), dtype=np.int32),
+        chunk_aff=np.zeros((16, 32), dtype=np.float32),
+        num_chunks=np.array([[4]], dtype=np.int32),
+        up_codes=np.zeros((E, 2, H, Iq), dtype=np.uint8),
+        up_sc=np.zeros((E, 2, H // 32, Ih), dtype=np.uint8),
+        dn_codes=np.zeros((E, I, H // 2), dtype=np.uint8),
+        dn_sc=np.zeros((E, I // 32, H), dtype=np.uint8),
+        expert_norm=np.zeros((E, H), dtype=np.float32),
+    )
+    cte_in = dict(
+        hidden_states=np.zeros((2048, H), dtype=ml_dtypes.bfloat16),
+        expert_affinities_masked=np.zeros((2048 * E, 1), dtype=np.float32),
+        up_codes=dec_in["up_codes"],
+        up_sc=dec_in["up_sc"],
+        dn_codes=dec_in["dn_codes"],
+        dn_sc=dec_in["dn_sc"],
+        expert_norm=dec_in["expert_norm"],
+        token_position_to_id=np.zeros((16 * 256,), dtype=np.int32),
+        block_to_expert=np.zeros((16,), dtype=np.int32),
+        conditions=np.ones((16,), dtype=np.int32),
+        block_size=256,
+    )
+    frontend = fe.resolve_frontend_cls()()
+    for name, fn, kwargs in [
+        ("e5m2_gpsimd", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in, "nbuf": 3, "nconv": 2, "scale_engine": "gpsimd"}),
+        ("rows_1d", ergo_moe_tkg_mx_rows_kernel.func, {**dec_in, "nbuf": 3, "nconv": 2, "scalar_scale": True}),
+        ("cte_mx", ergo_moe_cte_mx_kernel.func, cte_in),
+    ]:
+        with tempfile.TemporaryDirectory(prefix=f"test_nki_{name}_") as wd:
+            opts = drv.CompileOptions(target="trn2", lnc=2, artifacts_dir=wd, nki_alloc_fallback=False)
+            bir = drv.compile_to_bir(fn, frontend=frontend, inputs=kwargs, compile_opts=opts, enable_cache=False)
+            assert bir is not None, f"{name} failed BIR compile with nki_alloc_fallback=False"
+
+
+def test_moe_mx_forward_torch_compile_fullgraph(monkeypatch):
+    """Trace ErgoMoE.forward_routed under real torch.compile(fullgraph=True) on non-meta
+    tensors across T in (1, 8, 32, 64, 128, 256) so data-dependent symbolic guards (like
+    GuardOnDataDependentSymNode in materialize/forward) are caught locally."""
+    import types
+    from ergo_neuron.config import ErgoConfig
+    from ergo_neuron import moe as moe_mod
+
+    monkeypatch.setattr(moe_mod, "_EXPERTS_MXFP4", True)
+    monkeypatch.setattr(moe_mod, "_MXFP4_POST_SCALE", True)
+    monkeypatch.setattr(moe_mod, "_REFERENCE", False)
+    monkeypatch.setattr(moe_mod, "get_tp_group", lambda: types.SimpleNamespace(world_size=1, rank_in_group=0))
+
+    # Stub wrap_nki so torch.compile traces every Python control-flow & tensor op in forward_routed!
+    seen_kernels: list[tuple[int, str]] = []
+
+    class _Grid:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def __getitem__(self, _g):
+            fn = self._fn
+            name = fn.__name__
+
+            def _call(*args, **kwargs):
+                x = kwargs.get("x", args[0] if args else None)
+                seen_kernels.append((int(x.shape[0]), name))
+                if name == "ergo_moe_tkg_mx_pm_kernel":
+                    E_l = kwargs["up_codes"].shape[0]
+                    return torch.zeros((2, E_l, x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
+                return torch.zeros((x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
+
+            return _call
+
+    def _fake_wrap_nki(fn):
+        return _Grid(fn)
+
+    fake_hop = types.ModuleType("libtorch_neuronx_lite.nki.nki_hop")
+    fake_hop.wrap_nki = _fake_wrap_nki
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite", types.ModuleType("libtorch_neuronx_lite"))
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki", types.ModuleType("libtorch_neuronx_lite.nki"))
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki.nki_hop", fake_hop)
+
+    H, I, E = 2048, 1024, 4
+    cfg = ErgoConfig(
+        hidden_size=H,
+        num_experts=E,
+        moe_intermediate_size=I,
+        shared_intermediate_size=I,
+        num_experts_per_tok=2,
+        rms_norm_eps=1e-6,
+    )
+    m = moe_mod.ErgoMoE(cfg)
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=777, outliers=False)
+    up_c, up_s, dn_c, dn_s = pack_experts(cu, su, cd, sd)
+    m.up_codes.data.copy_(up_c)
+    m.up_sc.data.copy_(up_s)
+    m.dn_codes.data.copy_(dn_c)
+    m.dn_sc.data.copy_(dn_s)
+    m.materialize_cte_scales()
+    assert m._mx_e5m2_eligible is True
+
+    for impl, expected_hi in [("auto", "ergo_moe_tkg_mx_e5m2_rows_kernel"), ("1d", "ergo_moe_tkg_mx_rows_kernel")]:
+        monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", impl)
+        compiled = torch.compile(lambda x_in: m.forward_routed(x_in), backend="eager", fullgraph=True)
+        for T in (1, 8, 32, 64, 128, 256):
+            torch._dynamo.reset()
+            x_in = torch.randn(T, H, dtype=torch.bfloat16)
+            out = compiled(x_in)
+            assert out.shape == (T, H) and out.dtype == torch.float32
+        # Also verify eager dispatch kernel selection for T=64, 128, 256
+        seen_kernels.clear()
+        for T in (64, 128, 256):
+            m.forward_routed(torch.randn(T, H, dtype=torch.bfloat16))
+        by_t = dict(seen_kernels)
+        assert by_t[64] == expected_hi and by_t[128] == expected_hi and by_t[256] == expected_hi, (impl, by_t)

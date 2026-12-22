@@ -81,6 +81,20 @@ def sbuf_bytes(T: int, H: int, I: int, B: int, E: int, cond_len: int | None = No
     )
 
 
+def _build_scale_scalar(dst, src, nparts: int, n: int):
+    """Build BF16 ``2**(s - 121)`` on Scalar Engine ``(s * 128) + 768`` to offload VectorE."""
+    d16 = dst.ap(pattern=[[cv._per_part(dst), nparts], [1, n]], offset=0, dtype=nl.uint16)
+    nisa.tensor_scalar(
+        dst=d16,
+        data=src[0:nparts, 0:n],
+        op0=nl.multiply,
+        operand0=128.0,
+        op1=nl.add,
+        operand1=768.0,
+        engine=nisa.engine.scalar,
+    )
+
+
 def _broadcast(src, dst):
     """Broadcast partition 0 of 2D SBUF ``src`` to every partition of ``dst``."""
     npar, width = dst.shape
@@ -276,7 +290,7 @@ def ergo_moe_cte_mx_kernel(
                         indirect_dim=0,
                     ),
                 )
-            cv.build_scale(sup, su8, P, Ih)
+            _build_scale_scalar(sup, su8, P, Ih)
             for g in range(JU // up_g):
                 c = cb[buf_i % NBUF]
                 buf_i += 1
@@ -291,7 +305,7 @@ def ergo_moe_cte_mx_kernel(
                         ),
                     )
                 cv.decode(f8, c, Ih, rows=up_g)
-                cv.apply_scale(wb, f8, sup, Ih, rows=up_g)
+                cv.apply_scale(wb, f8, sup, Ih, rows=up_g, vector_cols=Ih // 4)
                 for bt in range(nb):
                     for jj in range(up_g):
                         _transpose_perm_tile(
@@ -352,7 +366,7 @@ def ergo_moe_cte_mx_kernel(
                                 indirect_dim=0,
                             ),
                         )
-                    cv.build_scale(sdn, sd8, P, HC)
+                    _build_scale_scalar(sdn, sd8, P, HC)
                     for g in range(JD // dn_g):
                         c = cb[buf_i % NBUF]
                         buf_i += 1
@@ -370,7 +384,7 @@ def ergo_moe_cte_mx_kernel(
                                 ),
                             )
                         cv.decode(f8, c, HC, rows=dn_g)
-                        cv.apply_scale(wb, f8, sdn, HC, rows=dn_g)
+                        cv.apply_scale(wb, f8, sdn, HC, rows=dn_g, vector_cols=HC // 4)
                         for jj in range(dn_g):
                             ti = b * JD + g * dn_g + jj
                             w_lo = wb[0:P, jj * HC : jj * HC + hc_half]

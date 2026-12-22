@@ -1303,9 +1303,8 @@ def _col_max_e8m0(src_f32, scratch, dst_row0, tmp_row, nparts: int, width: int):
     """Exact column-wise max of ``src_f32 [nparts, width]`` (float32) into ``dst_row0 [1, width]``.
 
     ``nparts`` is a power of two in ``{16, 32, 64, 128}``; ``scratch`` has shape
-    ``[max(32, nparts), width]`` (float32).
+    ``[>= nparts, width]`` (float32). Both ``src_f32`` and ``scratch`` are clobbered.
     """
-    nisa.tensor_copy(dst=scratch[0:nparts, 0:width], src=src_f32[0:nparts, 0:width])
     q_n = min(32, nparts)
     n_quads = (nparts + 31) // 32
     step = q_n // 2
@@ -1314,20 +1313,20 @@ def _col_max_e8m0(src_f32, scratch, dst_row0, tmp_row, nparts: int, width: int):
         for q in range(n_quads):
             r0 = q * 32
             nisa.nc_stream_shuffle(
-                src=scratch[r0 : r0 + q_n, 0:width],
-                dst=src_f32[r0 : r0 + q_n, 0:width],
+                src=src_f32[r0 : r0 + q_n, 0:width],
+                dst=scratch[r0 : r0 + q_n, 0:width],
                 shuffle_mask=mask,
             )
             nisa.tensor_tensor(
-                dst=scratch[r0 : r0 + q_n, 0:width],
-                data1=scratch[r0 : r0 + q_n, 0:width],
-                data2=src_f32[r0 : r0 + q_n, 0:width],
+                dst=src_f32[r0 : r0 + q_n, 0:width],
+                data1=src_f32[r0 : r0 + q_n, 0:width],
+                data2=scratch[r0 : r0 + q_n, 0:width],
                 op=nl.maximum,
             )
         step //= 2
-    nisa.tensor_copy(dst=dst_row0[0:1, 0:width], src=scratch[0:1, 0:width])
+    nisa.tensor_copy(dst=dst_row0[0:1, 0:width], src=src_f32[0:1, 0:width])
     for q in range(1, n_quads):
-        nisa.tensor_copy(dst=tmp_row[0:1, 0:width], src=scratch[q * 32 : q * 32 + 1, 0:width])
+        nisa.tensor_copy(dst=tmp_row[0:1, 0:width], src=src_f32[q * 32 : q * 32 + 1, 0:width])
         nisa.tensor_tensor(
             dst=dst_row0[0:1, 0:width],
             data1=dst_row0[0:1, 0:width],
@@ -1341,41 +1340,39 @@ def _prepare_e5m2_scales(
     sc_f32,
     sc_tmp,
     rel_sc_bf,
-    row_sc_f32,
+    row_sc_dst,
     e_max_row,
     tmp_row,
     n_blk: int,
     width: int,
     rel_col_off: int = 0,
-    row_col_off: int = 0,
+    row_part_off: int = 0,
 ):
     """From preloaded E8M0 exponents ``sc_u8 [p_blk, n_fold * width]`` (uint8), compute:
 
-    * ``row_sc_f32 [1, width]``: FP32 ``2**(S_row - 127)``, where ``S_row = max(e_max - 13, 2)``;
-    * ``rel_sc_bf [p_blk, n_fold * width]``: BF16 ``2**(sc - S_row + 6)`` (exact integer
-      shift in ``[118..146]`` for ``Delta_e <= 26`` normals-only / ``<= 28`` with subnormals).
+    * ``row_sc_dst [row_part_off : row_part_off + 1, 0:width]``: FP32 ``2**(S_row - 127)``,
+      where ``S_row = max(e_max - 13, 2)`` (``row_part_off`` in ``{0, 32, 64, 96}``);
+    * ``rel_sc_bf [0:p_blk, rel_col_off : rel_col_off + n_fold * width]``: BF16
+      ``2**(sc - S_row + 6)`` (exact integer shift in ``[118..146]`` for ``Delta_e <= 26``
+      normals-only / ``<= 28`` with subnormals).
     """
     p_blk = min(P, n_blk)
     n_fold = n_blk // p_blk
-    total_w = n_fold * width
 
-    # Convert uint8 E8M0 -> float32 (exact integers 2..248) into sc_f32.
-    nisa.tensor_copy(dst=sc_f32[0:p_blk, 0:total_w], src=sc_u8[0:p_blk, 0:total_w])
-
-    # Fold across n_fold chunks into sc_tmp[0:p_blk, 0:width] before partition max-reduction.
-    nisa.tensor_copy(dst=sc_tmp[0:p_blk, 0:width], src=sc_f32[0:p_blk, 0:width])
+    # Fold max across n_fold chunks into sc_tmp[0:p_blk, 0:width] using single-width sc_f32.
+    nisa.tensor_copy(dst=sc_tmp[0:p_blk, 0:width], src=sc_u8[0:p_blk, 0:width])
     for f in range(1, n_fold):
+        nisa.tensor_copy(dst=sc_f32[0:p_blk, 0:width], src=sc_u8[0:p_blk, f * width : (f + 1) * width])
         nisa.tensor_tensor(
             dst=sc_tmp[0:p_blk, 0:width],
             data1=sc_tmp[0:p_blk, 0:width],
-            data2=sc_f32[0:p_blk, f * width : (f + 1) * width],
+            data2=sc_f32[0:p_blk, 0:width],
             op=nl.maximum,
         )
-    # Use sc_tmp[0:p_blk, width:2*width] or rel_sc_bf? Use sc_f32? Do NOT overwrite sc_f32!
-    # Instead reduce in-place using a second column slice of sc_tmp (allocated with 2*width).
+    # Reduce sc_tmp[0:p_blk, 0:width] across partitions into e_max_row using sc_f32 as scratch.
     _col_max_e8m0(
         sc_tmp[0:p_blk, 0:width],
-        sc_tmp[0:p_blk, width : 2 * width],
+        sc_f32[0:p_blk, 0:width],
         e_max_row,
         tmp_row,
         p_blk,
@@ -1385,21 +1382,25 @@ def _prepare_e5m2_scales(
     # S_row = max(e_max - 13, 2) -> exact normal FP32 2**(S_row - 127) via bits S_row << 23.
     nisa.tensor_scalar(dst=e_max_row[0:1, 0:width], data=e_max_row[0:1, 0:width], op0=nl.subtract, operand0=13.0)
     nisa.tensor_scalar(dst=e_max_row[0:1, 0:width], data=e_max_row[0:1, 0:width], op0=nl.maximum, operand0=2.0)
-    row_u32 = row_sc_f32.ap(pattern=[[cv._per_part(row_sc_f32), 1], [1, width]], offset=row_col_off, dtype=nl.uint32)
+    row_u32 = row_sc_dst[row_part_off : row_part_off + 1, 0:width].ap(
+        pattern=[[cv._per_part(row_sc_dst), 1], [1, width]], offset=0, dtype=nl.uint32
+    )
     nisa.tensor_scalar(
         dst=row_u32,
         data=e_max_row[0:1, 0:width],
         op0=nl.multiply,
         operand0=8388608.0,  # 2**23, bit-exact FP32 exponent field
+        engine=nisa.engine.scalar,
     )
 
     # Broadcast S_row [1, width] -> sc_tmp[0:p_blk, 0:width] and build rel_sc_bf = 2**(sc - S_row + 6).
     _broadcast_row0(e_max_row[0:1, 0:width], sc_tmp[0:p_blk, 0:width])
     for f in range(n_fold):
         c0 = f * width
+        nisa.tensor_copy(dst=sc_f32[0:p_blk, 0:width], src=sc_u8[0:p_blk, c0 : c0 + width])
         nisa.tensor_tensor(
-            dst=sc_f32[0:p_blk, c0 : c0 + width],
-            data1=sc_f32[0:p_blk, c0 : c0 + width],
+            dst=sc_f32[0:p_blk, 0:width],
+            data1=sc_f32[0:p_blk, 0:width],
             data2=sc_tmp[0:p_blk, 0:width],
             op=nl.subtract,
         )
@@ -1408,25 +1409,26 @@ def _prepare_e5m2_scales(
             offset=rel_col_off + c0,
             dtype=nl.uint16,
         )
-        # BF16 bits of 2**(k) are (k + 127) << 7; here k = sc - S_row + 6 -> (sc - S_row + 133) * 128.
+        # BF16 bits of 2**(k) are (k + 127) << 7; here k = sc - S_row + 6 -> (sc - S_row) * 128 + 133 * 128.
         nisa.tensor_scalar(
             dst=d16,
-            data=sc_f32[0:p_blk, c0 : c0 + width],
-            op0=nl.add,
-            operand0=133.0,
-            op1=nl.multiply,
-            operand1=128.0,
+            data=sc_f32[0:p_blk, 0:width],
+            op0=nl.multiply,
+            operand0=128.0,
+            op1=nl.add,
+            operand1=133.0 * 128.0,
+            engine=nisa.engine.scalar,
         )
 
 
-def _expand_4blk_scale_tile(rel_sc_bf, sc_tile, g: int, p_blk: int, width: int):
+def _expand_4blk_scale_tile(rel_sc_bf, sc_tile, g: int, p_blk: int, width: int, base_col_off: int = 0):
     """Expand the 4 MXFP4 block scales for 128-row K-tile ``g`` into ``sc_tile [128, width]``."""
     b0 = 4 * g
     fold = b0 // p_blk
     row_in_fold = b0 % p_blk
     q_src = row_in_fold // 32
     off = row_in_fold % 32
-    c0 = fold * width
+    c0 = base_col_off + fold * width
     q_len = min(32, p_blk)
     for r in range(4):
         nisa.nc_stream_shuffle(
@@ -1440,28 +1442,30 @@ def e5m2_rows_sbuf_bytes(
     block_t: int,
     H: int,
     Ih: int,
-    nbuf: int = 4,
+    nbuf: int = 3,
     nconv: int = 2,
     up_g: int = 4,
 ) -> int:
-    """Conservative SBUF bytes/partition estimate for ``ergo_moe_tkg_mx_e5m2_rows_kernel``."""
+    """Conservative SBUF bytes/partition estimate (zero-overlap sum) for ``ergo_moe_tkg_mx_e5m2_rows_kernel``."""
     Hh = H // 2
     NB_U = H // P
     NB_D = Ih // P
     W = max(up_g * Ih, H)
-    sc_w = max(2 * Ih, H)  # max(n_fold_u * Ih, n_fold_d * H)
-    tmp_w = max(2 * Ih, 2 * H)  # scratch for _col_max_e8m0 (width * 2) -> keep compact via H
+    n_fold_u = max(1, (H // BLK) // min(P, H // BLK))
+    n_fold_d = max(1, (Ih // BLK) // min(P, Ih // BLK))
+    rel_w = max(n_fold_u * Ih, n_fold_d * H)
+    u8_w = max(n_fold_u, n_fold_d) * Ih
     total = 0
     total += H * 2  # x_sub [block_t, H] bf16
     total += NB_U * block_t * 2  # xT [P, NB_U, block_t] bf16
     total += nbuf * (W // 2)  # cb uint8
     total += nconv * W  # f8_e4 fp8
-    total += nconv * W  # w_e5 fp8 (HALF of BF16!)
-    total += sc_w * 1 + sc_w * 4 + sc_w * 2 + tmp_w * 4  # sc_u8, sc_f32, rel_sc_bf, sc_tmp
-    total += H * 2  # sc_tile [P, max(Ih, H)] bf16
-    total += H * 4 * 3  # row_sc_f32, e_max_row, tmp_row
+    total += nconv * Ih  # w_e5 [P, Ih] fp8 (stripe-pipelined, 4x smaller than W!)
+    total += u8_w * 1 + Ih * 4 * 2 + rel_w * 2 + Ih * 2  # sc_u8, sc_f32, sc_tmp, rel_sc, sc_tile
+    total += Ih * 4 * 2  # e_max_row, tmp_row
+    total += Ih * 4 * 2  # row_sc_u [1, Ih], row_sc_d [n_stripes_d * 32, Ih] (quadrant-aligned)
     total += Ih * 4 + Ih * 2 + NB_D * block_t * 2  # hpre, h, hT
-    total += 3 * Hh * 4 + (Hh // 2) * 4  # y_own, y_oth, y_recv, g_tile
+    total += 3 * Hh * 4 + 2 * CT_N * 4  # y_own, y_oth, y_recv, g_row [1, CT_N], g_tile [block_t, CT_N]
     return total
 
 
@@ -1479,11 +1483,11 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     expert_norm,
     eps: float = 1e-6,
     dge: str = "auto",
-    nbuf: int = 4,
+    nbuf: int = 3,
     nconv: int = 2,
     up_g: int = 4,
-    scale_engine: str = "vector",
-    vector_frac: float = 0.5,
+    scale_engine: str = "split",
+    vector_frac: float = 0.25,
 ):
     """On-chip Exact E5M2 Dense MXFP4 MoE kernel (native 4-bit HBM -> dense 128 x BLOCK_T PE).
 
@@ -1492,14 +1496,11 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     each weight tile on-chip into exact ``float8_e5m2`` relative to a per-output-column
     power-of-two exponent ``S_row = max(e_max - 13, 2)``.
 
-    Because FP4 E2M1 has 1 mantissa bit and ``float8_e5m2`` provides 2 mantissa bits +
-    5 exponent bits, every row whose E8M0 exponent spread satisfies ``Delta_e <= 26``
-    (normals-only, no subnormals needed; ``<= 28`` with subnormals) is **100% value-exact**
-    in ``float8_e5m2`` (Amazon Ergo's real checkpoint has ``max_spread <= 18`` across all
-    33.8B blocks). This eliminates the 75% zero-padding of 1D block-diagonal PE packing,
-    executing **100%-dense 128 x BLOCK_T systolic ``nc_matmul``** (4x fewer matmuls at
-    ``BLOCK_T = 32``) with zero in-loop post-matmul scale multiplies and a single per-column
-    FP32 scale recovery after each full K reduction.
+    Zero-spill SBUF layout (<= 184 KiB/partition at full H=8192, I=4096, BLOCK_T=32):
+    shares one ``rel_sc`` buffer across up/down, computes scale reductions and E5M2
+    recoding in ``Ih``-column stripes with double-buffered ``w_e5 [P, Ih]`` overlapped
+    across Vector + GpSimd engines, and folds ``row_sc_u/d`` to ``[Q, CT_N]`` so NKI's
+    fast SBUF allocator succeeds with zero HBM spill.
     """
     T, H = x.shape
     _, block_t = chunk_tok.shape
@@ -1508,7 +1509,6 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     E, n_sh, _, Iq = up_codes.shape
     Ih = 2 * Iq
     Hh = H // 2
-    Hh_half = Hh // 2
     s = nl.program_id(axis=0)
     NQ = Ih // CT_N
     HQ = H // CT_N
@@ -1517,8 +1517,11 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     N_BG = HQ // QB
     N_BLK_U = H // BLK
     N_BLK_D = Ih // BLK
+    n_stripes_d = H // Ih
     assert n_sh == 2 and nl.num_programs(axes=0) == 2
-    assert NQ <= QB and HQ % QB == 0 and NB_U % up_g == 0 and Hh % 2 == 0
+    assert NQ <= QB and HQ % QB == 0 and NB_U % up_g == 0 and H % Ih == 0 and Ih % CT_N == 0
+    assert n_stripes_d <= 4, f"n_stripes_d={n_stripes_d} exceeds 4 SBUF quadrants"
+    assert e5m2_rows_sbuf_bytes(block_t, H, Ih, nbuf, nconv, up_g) <= SBUF_BUDGET + 8 * 1024
 
     p_blk_u = min(P, N_BLK_U)
     n_fold_u = N_BLK_U // p_blk_u
@@ -1532,21 +1535,21 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     mode = {"auto": nisa.dge_mode.unknown, "hw": nisa.dge_mode.hwdge, "hw2": nisa.dge_mode.hwdge}[dge]
     engines = [nisa.engine.sync, nisa.engine.scalar] if dge == "hw2" else [nisa.engine.unknown] * 2
 
-    def _apply_e5m2_scale(dst_e5, src_e4, sc_tile_bf, col_off: int, n_cols: int):
+    def _apply_e5m2_scale(dst_e5, src_e4, sc_tile_bf, src_col_off: int, n_cols: int):
         if scale_engine == "split":
             vc = int(n_cols * vector_frac) // 16 * 16
             if vc > 0:
                 nisa.tensor_tensor(
-                    dst=dst_e5[0:P, col_off : col_off + vc],
-                    data1=src_e4[0:P, col_off : col_off + vc],
+                    dst=dst_e5[0:P, 0:vc],
+                    data1=src_e4[0:P, src_col_off : src_col_off + vc],
                     data2=sc_tile_bf[0:P, 0:vc],
                     op=nl.multiply,
                     engine=nisa.engine.vector,
                 )
             if vc < n_cols:
                 nisa.tensor_tensor(
-                    dst=dst_e5[0:P, col_off + vc : col_off + n_cols],
-                    data1=src_e4[0:P, col_off + vc : col_off + n_cols],
+                    dst=dst_e5[0:P, vc:n_cols],
+                    data1=src_e4[0:P, src_col_off + vc : src_col_off + n_cols],
                     data2=sc_tile_bf[0:P, vc:n_cols],
                     op=nl.multiply,
                     engine=nisa.engine.gpsimd,
@@ -1554,12 +1557,19 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
         else:
             eng = {"vector": nisa.engine.vector, "gpsimd": nisa.engine.gpsimd}[scale_engine]
             nisa.tensor_tensor(
-                dst=dst_e5[0:P, col_off : col_off + n_cols],
-                data1=src_e4[0:P, col_off : col_off + n_cols],
+                dst=dst_e5[0:P, 0:n_cols],
+                data1=src_e4[0:P, src_col_off : src_col_off + n_cols],
                 data2=sc_tile_bf[0:P, 0:n_cols],
                 op=nl.multiply,
                 engine=eng,
             )
+
+    def _broadcast_row_q(src_2d, row_idx: int, n_rows_src: int, dst_tile):
+        nisa.nc_stream_shuffle(
+            src=src_2d[0:n_rows_src, 0:CT_N],
+            dst=dst_tile[0:block_t, 0:CT_N],
+            shuffle_mask=[row_idx] * 32,
+        )
 
     cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=cnt_sb, src=num_chunks)
@@ -1577,22 +1587,19 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
 
     cb = [nl.ndarray((P, W // 2), dtype=nl.uint8, buffer=nl.sbuf) for _ in range(nbuf)]
     f8_e4 = [nl.ndarray((P, W), dtype=nl.float8_e4m3, buffer=nl.sbuf) for _ in range(nconv)]
-    w_e5 = [nl.ndarray((P, W), dtype=nl.float8_e5m2, buffer=nl.sbuf) for _ in range(nconv)]
+    w_e5 = [nl.ndarray((P, Ih), dtype=nl.float8_e5m2, buffer=nl.sbuf) for _ in range(nconv)]
 
-    # Compact on-chip scale work buffers: process down scales in two Hh halves so max width <= H.
-    half_sc_w = max(n_fold_u * Ih, n_fold_d * Hh)
-    sc_u8 = nl.ndarray((P_SC, half_sc_w), dtype=nl.uint8, buffer=nl.sbuf)
-    sc_f32 = nl.ndarray((P_SC, half_sc_w), dtype=nl.float32, buffer=nl.sbuf)
-    sc_tmp = nl.ndarray((P_SC, 2 * max(Ih, Hh)), dtype=nl.float32, buffer=nl.sbuf)
-    rel_sc_u = nl.ndarray((P_SC, n_fold_u * Ih), dtype=bf, buffer=nl.sbuf)
-    rel_sc_d = nl.ndarray((P_SC, n_fold_d * H), dtype=bf, buffer=nl.sbuf)
-    sc_tile = nl.ndarray((P, max(Ih, H)), dtype=bf, buffer=nl.sbuf)
+    # Compact shared on-chip scale work buffers (width = Ih = 2048; single shared rel_sc).
+    sc_u8 = nl.ndarray((P_SC, max(n_fold_u, n_fold_d) * Ih), dtype=nl.uint8, buffer=nl.sbuf)
+    sc_f32 = nl.ndarray((P_SC, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    sc_tmp = nl.ndarray((P_SC, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    rel_sc = nl.ndarray((P_SC, max(n_fold_u * Ih, n_fold_d * H)), dtype=bf, buffer=nl.sbuf)
+    sc_tile = nl.ndarray((P, Ih), dtype=bf, buffer=nl.sbuf)
 
     row_sc_u = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
-    row_sc_u_b = nl.ndarray((block_t, Ih), dtype=nl.float32, buffer=nl.sbuf)
-    row_sc_d = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    e_max_row = nl.ndarray((1, max(Ih, Hh)), dtype=nl.float32, buffer=nl.sbuf)
-    tmp_row = nl.ndarray((1, max(Ih, Hh)), dtype=nl.float32, buffer=nl.sbuf)
+    row_sc_d = nl.ndarray((n_stripes_d * 32, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    e_max_row = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    tmp_row = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
 
     hpre = nl.ndarray((block_t, Ih), dtype=nl.float32, buffer=nl.sbuf)
     h = nl.ndarray((block_t, Ih), dtype=bf, buffer=nl.sbuf)
@@ -1601,8 +1608,8 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     y_own = nl.ndarray((block_t, Hh), dtype=nl.float32, buffer=nl.sbuf)
     y_oth = nl.ndarray((block_t, Hh), dtype=nl.float32, buffer=nl.sbuf)
     y_recv = nl.ndarray((block_t, Hh), dtype=nl.float32, buffer=nl.sbuf)
-    g_row = nl.ndarray((1, Hh), dtype=nl.float32, buffer=nl.sbuf)
-    g_tile = nl.ndarray((block_t, Hh_half), dtype=nl.float32, buffer=nl.sbuf)
+    g_row = nl.ndarray((1, CT_N), dtype=nl.float32, buffer=nl.sbuf)
+    g_tile = nl.ndarray((block_t, CT_N), dtype=nl.float32, buffer=nl.sbuf)
     ss_own = nl.ndarray((block_t, 1), dtype=nl.float32, buffer=nl.sbuf)
     ss_recv = nl.ndarray((block_t, 1), dtype=nl.float32, buffer=nl.sbuf)
     r_inv = nl.ndarray((block_t, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -1655,7 +1662,7 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                 dge_mode=mode,
             )
         _prepare_e5m2_scales(
-            sc_u8, sc_f32, sc_tmp, rel_sc_u, row_sc_u, e_max_row, tmp_row, N_BLK_U, Ih
+            sc_u8, sc_f32, sc_tmp, rel_sc, row_sc_u, e_max_row, tmp_row, N_BLK_U, Ih, rel_col_off=0, row_part_off=0
         )
 
         ps_u = nl.ndarray((NQ * CT, CT_N), dtype=nl.float32, buffer=nl.psum)
@@ -1677,14 +1684,14 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                     engine=engines[dma_n % 2],
                 )
                 cv.decode(f8_e4[conv_k], c, Ih, rows=up_g)
-            _expand_4blk_scale_tile(rel_sc_u, sc_tile, g, p_blk_u, Ih)
-            _apply_e5m2_scale(w_e5[conv_k], f8_e4[conv_k], sc_tile, jj * Ih, Ih)
+            wk = g % nconv
+            _expand_4blk_scale_tile(rel_sc, sc_tile, g, p_blk_u, Ih, base_col_off=0)
+            _apply_e5m2_scale(w_e5[wk], f8_e4[conv_k], sc_tile, jj * Ih, Ih)
             for q in range(NQ):
-                c0 = jj * Ih + q * CT_N
                 nisa.nc_matmul(
                     dst=ps_u[q * CT : q * CT + block_t, 0:CT_N],
                     stationary=xT[0:P, g, 0:block_t],
-                    moving=w_e5[conv_k][0:P, c0 : c0 + CT_N],
+                    moving=w_e5[wk][0:P, q * CT_N : (q + 1) * CT_N],
                     tile_position=(0, q * CT),
                     tile_size=(P, CT),
                 )
@@ -1694,21 +1701,26 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                 dst=hpre[0:block_t, q * CT_N : (q + 1) * CT_N],
                 src=ps_u[q * CT : q * CT + block_t, 0:CT_N],
             )
-        _broadcast_row0(row_sc_u[0:1, 0:Ih], row_sc_u_b[0:block_t, 0:Ih])
-        nisa.tensor_tensor(dst=hpre, data1=hpre, data2=row_sc_u_b, op=nl.multiply)
+            _broadcast_row0(row_sc_u[0:1, q * CT_N : (q + 1) * CT_N], g_tile)
+            nisa.tensor_tensor(
+                dst=hpre[0:block_t, q * CT_N : (q + 1) * CT_N],
+                data1=hpre[0:block_t, q * CT_N : (q + 1) * CT_N],
+                data2=g_tile,
+                op=nl.multiply,
+            )
         nisa.activation(dst=hpre, op=nl.relu, data=hpre)
         nisa.activation(dst=h, op=nl.square, data=hpre)
         _transpose_tiles(hT, h, ident, NB_D, block_t)
 
-        # ---- Down projection: process dn_sc in two Hh halves -> rel_sc_d [p_blk_d, n_fold_d * H]
-        for half_i in range(2):
-            hc0 = half_i * Hh
+        # ---- Down projection: process dn_sc in Ih-wide stripes -> rel_sc [p_blk_d, n_fold_d * H]
+        for st in range(n_stripes_d):
+            sc0 = st * Ih
             for f in range(n_fold_d):
                 nisa.dma_copy(
-                    dst=sc_u8[0:p_blk_d, f * Hh : (f + 1) * Hh],
+                    dst=sc_u8[0:p_blk_d, f * Ih : (f + 1) * Ih],
                     src=dn_sc.ap(
-                        pattern=[[H, p_blk_d], [1, Hh]],
-                        offset=(s * N_BLK_D + f * p_blk_d) * H + hc0,
+                        pattern=[[H, p_blk_d], [1, Ih]],
+                        offset=(s * N_BLK_D + f * p_blk_d) * H + sc0,
                         scalar_offset=cur,
                         indirect_dim=0,
                     ),
@@ -1718,14 +1730,14 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                 sc_u8,
                 sc_f32,
                 sc_tmp,
-                rel_sc_d,
+                rel_sc,
                 row_sc_d,
                 e_max_row,
                 tmp_row,
                 N_BLK_D,
-                Hh,
-                rel_col_off=hc0,
-                row_col_off=hc0,
+                Ih,
+                rel_col_off=st * n_fold_d * Ih,
+                row_part_off=st * 32,
             )
 
         ps_d = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(N_BG)]
@@ -1745,15 +1757,18 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                 engine=engines[dma_n % 2],
             )
             cv.decode(f8_e4[k], c, H, rows=1)
-            _expand_4blk_scale_tile(rel_sc_d, sc_tile, g, p_blk_d, H)
-            _apply_e5m2_scale(w_e5[k], f8_e4[k], sc_tile, 0, H)
-            for q in range(QB):
-                for bg in range(N_BG):
-                    kk = bg * QB + q
+            for st in range(n_stripes_d):
+                wk = st % nconv
+                _expand_4blk_scale_tile(rel_sc, sc_tile, g, p_blk_d, Ih, base_col_off=st * n_fold_d * Ih)
+                _apply_e5m2_scale(w_e5[wk], f8_e4[k], sc_tile, st * Ih, Ih)
+                for q_loc in range(NQ):
+                    kk = st * NQ + q_loc
+                    bg = kk // QB
+                    q = kk % QB
                     nisa.nc_matmul(
                         dst=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
                         stationary=hT[0:P, g, 0:block_t],
-                        moving=w_e5[k][0:P, kk * CT_N : (kk + 1) * CT_N],
+                        moving=w_e5[wk][0:P, q_loc * CT_N : (q_loc + 1) * CT_N],
                         tile_position=(0, q * CT),
                         tile_size=(P, CT),
                     )
@@ -1763,48 +1778,37 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
         for bg in range(N_BG):
             for q in range(QB):
                 kk = bg * QB + q
+                st_k = kk // NQ
+                q_loc = kk % NQ
                 c_local = (kk % half_q) * CT_N
+                nisa.tensor_copy(
+                    dst=g_row[0:1, 0:CT_N],
+                    src=row_sc_d[st_k * 32 : st_k * 32 + 1, q_loc * CT_N : (q_loc + 1) * CT_N],
+                )
+                _broadcast_row0(g_row, g_tile)
                 if (kk < half_q and s == 0) or (kk >= half_q and s == 1):
                     nisa.tensor_copy(
                         dst=y_own[0:block_t, c_local : c_local + CT_N],
                         src=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
+                    )
+                    nisa.tensor_tensor(
+                        dst=y_own[0:block_t, c_local : c_local + CT_N],
+                        data1=y_own[0:block_t, c_local : c_local + CT_N],
+                        data2=g_tile,
+                        op=nl.multiply,
                     )
                 else:
                     nisa.tensor_copy(
                         dst=y_oth[0:block_t, c_local : c_local + CT_N],
                         src=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
                     )
+                    nisa.tensor_tensor(
+                        dst=y_oth[0:block_t, c_local : c_local + CT_N],
+                        data1=y_oth[0:block_t, c_local : c_local + CT_N],
+                        data2=g_tile,
+                        op=nl.multiply,
+                    )
 
-        # Multiply y_own and y_oth by core s's own per-column FP32 scale before summing across cores.
-        own_off = s * Hh
-        oth_off = (1 - s) * Hh
-        for h_part in range(2):
-            c0 = h_part * Hh_half
-            _broadcast_row0(row_sc_d[0:1, own_off + c0 : own_off + c0 + Hh_half], g_tile)
-            nisa.tensor_tensor(
-                dst=y_own[0:block_t, c0 : c0 + Hh_half],
-                data1=y_own[0:block_t, c0 : c0 + Hh_half],
-                data2=g_tile,
-                op=nl.multiply,
-            )
-            _broadcast_row0(row_sc_d[0:1, oth_off + c0 : oth_off + c0 + Hh_half], g_tile)
-            nisa.tensor_tensor(
-                dst=y_oth[0:block_t, c0 : c0 + Hh_half],
-                data1=y_oth[0:block_t, c0 : c0 + Hh_half],
-                data2=g_tile,
-                op=nl.multiply,
-            )
-
-        nisa.dma_copy(
-            dst=g_row[0:1, 0:Hh],
-            src=expert_norm.ap(
-                pattern=[[H, 1], [1, Hh]],
-                offset=s * Hh,
-                scalar_offset=cur,
-                indirect_dim=0,
-            ),
-            oob_mode=nisa.oob_mode.error,
-        )
         nisa.sendrecv(src=y_oth, dst=y_recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
         nisa.tensor_tensor(dst=y_own, data1=y_own, data2=y_recv, op=nl.add)
         nisa.activation_reduce(dst=y_recv, op=nl.square, data=y_own, reduce_op=nl.add, reduce_res=ss_own)
@@ -1824,12 +1828,22 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
             ),
             oob_mode=nisa.oob_mode.skip,
         )
-        for h_part in range(2):
-            c0 = h_part * Hh_half
-            _broadcast_row0(g_row[0:1, c0 : c0 + Hh_half], g_tile)
+        for q_h in range(half_q):
+            c0 = q_h * CT_N
+            nisa.dma_copy(
+                dst=g_row[0:1, 0:CT_N],
+                src=expert_norm.ap(
+                    pattern=[[H, 1], [1, CT_N]],
+                    offset=s * Hh + c0,
+                    scalar_offset=cur,
+                    indirect_dim=0,
+                ),
+                oob_mode=nisa.oob_mode.error,
+            )
+            _broadcast_row0(g_row, g_tile)
             nisa.scalar_tensor_tensor(
-                dst=y_own[0:block_t, c0 : c0 + Hh_half],
-                data=y_own[0:block_t, c0 : c0 + Hh_half],
+                dst=y_own[0:block_t, c0 : c0 + CT_N],
+                data=y_own[0:block_t, c0 : c0 + CT_N],
                 op0=nl.multiply,
                 operand0=r_inv,
                 op1=nl.multiply,

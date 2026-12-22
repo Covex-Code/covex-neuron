@@ -46,6 +46,9 @@ _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
 # VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1: opt-in 1D block-diagonal Post-Matmul Block
 # Scaling decode kernels (kernels/moe_tkg_mx_opt.py) when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
 _MXFP4_POST_SCALE = os.environ.get("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "0") == "1"
+# VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL: "auto" (exact E5M2 dense when eligible, else 1D),
+# "e5m2" (exact E5M2 dense, asserts eligibility), or "1d" (1D block-diagonal rows kernel).
+_MXFP4_ROWS_IMPL = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto").strip().lower()
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # Single-pass decode kernel for 129..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
@@ -454,16 +457,22 @@ class ErgoMoE(nn.Module):
                 # E5M2 bound (Delta_e <= 26, true for all 33.8B blocks of Ergo), with automatic exact
                 # 1D block-diagonal fallback for wider arbitrary legal MXFP4 spreads (0 zeroed blocks).
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=32)
-                cached = getattr(self, "_mx_e5m2_eligible", None)
-                if cached is not None:
-                    use_e5m2 = cached
-                elif self.up_sc.device.type == "meta" or torch.compiler.is_compiling():
-                    use_e5m2 = True
+                impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
+                if impl == "1d":
+                    use_e5m2 = False
                 else:
-                    use_e5m2 = (
-                        row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
-                        and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
-                    )
+                    cached = getattr(self, "_mx_e5m2_eligible", None)
+                    if cached is not None:
+                        use_e5m2 = cached
+                    elif self.up_sc.device.type == "meta" or torch.compiler.is_compiling():
+                        use_e5m2 = True
+                    else:
+                        use_e5m2 = (
+                            row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
+                            and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
+                        )
+                    if impl == "e5m2" and not use_e5m2:
+                        raise RuntimeError("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL=e5m2 requested, but weights are ineligible")
                 if use_e5m2:
                     out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
                         x=x,
@@ -478,9 +487,9 @@ class ErgoMoE(nn.Module):
                         expert_norm=self.expert_norm,
                         eps=self.eps,
                         dge="auto",
-                        nbuf=4,
+                        nbuf=3,
                         nconv=2,
-                        scale_engine="vector",
+                        scale_engine="gpsimd",
                     )
                 else:
                     out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](

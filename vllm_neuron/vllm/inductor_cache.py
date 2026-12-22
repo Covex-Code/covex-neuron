@@ -305,6 +305,8 @@ def _model_graph_switches() -> dict[str, str]:
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
+        # MXFP4 rows kernel selection for T=33..256 (auto, e5m2, 1d): selects different NKI kernel in the graph
+        ("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto"),
     ):
         value = os.environ.get(name, "").strip().lower()
         if value not in ("", default):
