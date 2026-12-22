@@ -304,6 +304,7 @@ def ergo_moe_cte_mx_opt_kernel(
     # Use shared_hbm indexed by core s (2 slices) so spill_save_bytes stays 0.000 MB and both
     # cores run symmetric compaction with zero cross-core coordination.
     tok_hbm = nl.ndarray((2, E, T_pad), dtype=nl.int32, buffer=nl.shared_hbm)
+    cnt_hbm = nl.ndarray((2, E, 1), dtype=nl.int32, buffer=nl.shared_hbm)
     tok_tiles = tok_hbm[s].reshape((E * n_tiles_per_e, P))
     w512_exp = nl.ndarray((2, max_w512, 1), dtype=nl.int32, buffer=nl.shared_hbm)
     w512_row = nl.ndarray((2, max_w512, 1), dtype=nl.int32, buffer=nl.shared_hbm)
@@ -374,6 +375,7 @@ def ergo_moe_cte_mx_opt_kernel(
 
     e_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     row_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     nt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     q_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     r_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -436,9 +438,11 @@ def ergo_moe_cte_mx_opt_kernel(
             if T_pad > T:
                 nisa.dma_copy(dst=tok_hbm[s, e : e + 1, T:T_pad], src=neg1)
 
-            # Decompose cnt directly from SBUF pos_nz (zero HBM read) into flat worklists.
-            cnt_slice = pos_nz[k * LANES : k * LANES + 1, T : T + 1]
-            nisa.tensor_scalar(dst=nt_sb, data=cnt_slice, op0=nl.add, operand0=P - 1)
+            # Bounce 1x1 count through cnt_hbm into partition-0 cnt_sb (tensor_scalar
+            # requires partition start in {0, 32, 64, 96}, whereas nonzero_with_count writes 16*k).
+            nisa.dma_copy(dst=cnt_hbm[s, e : e + 1, 0:1], src=pos_nz[k * LANES : k * LANES + 1, T : T + 1])
+            nisa.dma_copy(dst=cnt_sb, src=cnt_hbm[s, e : e + 1, 0:1])
+            nisa.tensor_scalar(dst=nt_sb, data=cnt_sb, op0=nl.add, operand0=P - 1)
             nisa.tensor_scalar(dst=nt_sb, data=nt_sb, op0=nl.right_shift, operand0=7)
             nisa.memset(e_sb, value=e)
             nisa.memset(row_sb, value=e * n_tiles_per_e)
