@@ -580,7 +580,6 @@ free, or when the free KV blocks would not hold both the request and the rest of
 
 CPU tests: `test/unit/core/test_scheduler_prefill_pass.py` (real scheduler and KV cache manager) and, through the engine,
 `test/unit/test_tiny_e2e_prefill_pass.py`. Not shown by them: the effect on TTFT on a device.
->>>>>>> 727f041
 
 ## Compatibility Matrix
 
