@@ -651,6 +651,14 @@ class ErgoModel(nn.Module):
         # One line per start, for the run log (the gate's evidence of FP32 reductions).
         logger.info(_reduce.describe(self.world_size, config.num_hidden_layers, config.num_dense_blocks))
 
+    def initialize_runtime_process_groups(self) -> None:
+        """Pre-initialize opt-in runtime collective subgroups outside ``torch.device('meta')``
+        and before graph tracing (no-op when ``VLLM_NEURON_ERGO_HIERARCHICAL_AR=0``)."""
+        from .comm import get_hierarchical_ar_groups, hierarchical_ar_enabled
+
+        if hierarchical_ar_enabled() and self.world_size > 4 and self.world_size % 4 == 0:
+            get_hierarchical_ar_groups(self.tp_group)
+
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode, sampling_positions=None):
         """Returns ``(hidden_states, aux)``: the final normed states of all tokens,
         and the residual stream entering each layer of ``aux_hidden_state_layers``
@@ -783,6 +791,10 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
 
         self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
         self._log_decode_opt_level()
+
+    def initialize_runtime_process_groups(self) -> None:
+        """Forward runtime process-group initialization to ``ErgoModel``."""
+        self.model.initialize_runtime_process_groups()
 
     def _log_decode_opt_level(self) -> None:
         """Check VLLM_NEURON_DECODE_OPT_LEVEL at construction, so a typo fails before the

@@ -2084,6 +2084,12 @@ class NeuronModelRunner(
                     self.neuron_config,
                 )
 
+        # Initialize model-specific runtime process groups outside the meta
+        # device context and before weight loading, graph extraction, or warmup.
+        initializer = getattr(self.model, "initialize_runtime_process_groups", None)
+        if initializer is not None:
+            initializer()
+
         # Generic --convert seam: retype any *ForCausalLM into a pooling model
         # here. See pooling_adapter.as_neuron_pooling_model.
         if (
