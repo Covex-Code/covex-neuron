@@ -264,7 +264,8 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     assert called[-1][0] == "ergo_moe_tkg_mx_pm_kernel"
     assert float(np.abs(y_on1.numpy() - ref1).max() / np.abs(ref1).max()) < 1e-5
 
-    # Flag on, T=8 -> fused Tm=2
+    # Flag on, T=8/16/32 with impl="1d" -> fused Tm=2 / Tm=4 (1D block-diagonal fallback)
+    monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "1d")
     x8 = _exact_tokens(8, H, seed=82)
     comb8 = torch.zeros(8, E, dtype=torch.float32)
     comb8[0, 0], comb8[3, 0], comb8[5, 2], comb8[7, 3] = 0.5, 0.5, 0.7, 0.3
@@ -274,7 +275,6 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref8 = _full_moe_ref(x8, comb8, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on8.numpy() - ref8).max() / np.abs(ref8).max()) < 1e-5
 
-    # Flag on, T=16 -> fused Tm=4 (silicon probe: Tm=4 beats Tm=2 and Tm=8 on real & skewed routing)
     x16 = _exact_tokens(16, H, seed=84)
     comb16 = torch.zeros(16, E, dtype=torch.float32)
     for t in (0, 3, 7, 11, 15):
@@ -286,7 +286,6 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref16 = _full_moe_ref(x16, comb16, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on16.numpy() - ref16).max() / np.abs(ref16).max()) < 1e-5
 
-    # Flag on, T=32 -> fused Tm=4
     x32 = _exact_tokens(32, H, seed=83)
     comb32 = torch.zeros(32, E, dtype=torch.float32)
     for t in (1, 9, 17, 25, 31):
@@ -298,11 +297,17 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref32 = _full_moe_ref(x32, comb32, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on32.numpy() - ref32).max() / np.abs(ref32).max()) < 1e-5
 
-    # Flag on, T=64 with Delta_e <= 26 -> on-chip exact E5M2 dense rows kernel
+    # Flag on, impl="auto" (default) with Delta_e <= 26 -> exact E5M2 dense for T=8, 16, 32, 64
+    monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto")
     x64 = _exact_tokens(64, H, seed=85)
     comb64 = torch.zeros(64, E, dtype=torch.float32)
     comb64[0, 0], comb64[33, 0], comb64[50, 2] = 0.5, 0.5, 1.0
     if float((layer.up_sc.to(torch.int32).amax(dim=-2) - layer.up_sc.to(torch.int32).amin(dim=-2)).max()) <= 26 and float((layer.dn_sc.to(torch.int32).amax(dim=-2) - layer.dn_sc.to(torch.int32).amin(dim=-2)).max()) <= 26:
+        for xt, ct, rt, bt in ((x8, comb8, ref8, 8), (x16, comb16, ref16, 16), (x32, comb32, ref32, 32)):
+            y_e5 = layer._routed_tkg_mx(xt, ct).detach()
+            assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
+            assert called[-1][1]["chunk_tok"].shape[1] == bt
+            assert float(np.abs(y_e5.numpy() - rt).max() / np.abs(rt).max()) < 1e-4
         y_on64 = layer._routed_tkg_mx(x64, comb64).detach()
         assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
         ref64 = _full_moe_ref(x64, comb64, cu, su, cd, sd, norm_d)

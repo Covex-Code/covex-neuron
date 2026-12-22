@@ -2067,26 +2067,42 @@ def attention_decode(
         # identical numerics.
         if pos_ids is not None and dcp_size > 1:
             # Under DCP pos_ids is the rank-local filled-slot count, and the active
-            # token counts only on its owner rank (the kernel takes the owner from
-            # the active-only mask, which this branch replaces).
+            # tokens count only on their owner rank (the kernel takes the owner from
+            # the active-only mask, which this branch expands into the full mask).
             from vllm_neuron.functional.attention.attention_decode_mask import (
+                _build_block_kv_iota,
+                _resize_block_len,
                 gen_attention_decode_mask,
             )
 
-            assert S_tkg_x == 1, "the DCP fused mask is one token per row"
-            attention_mask = gen_attention_decode_mask(
-                pos_ids=pos_ids.reshape(1, B_x * S_tkg_x).to(torch.float32),
-                bs=B_x,
-                q_head=q_heads_local * dcp_size,
-                s_active=S_tkg_x,
-                s_prior=S_ctx_local,
-                block_len=block_len_local,
-                local_filled_slots=pos_ids.reshape(-1).to(torch.float32),
-                dcp_active_mask=None
-                if dcp_active_owner is None
-                else dcp_active_owner.reshape(-1).to(torch.float32),
-                kv_heads=kv_heads,
-            )
+            if S_tkg_x == 1:
+                attention_mask = gen_attention_decode_mask(
+                    pos_ids=pos_ids.reshape(1, B_x * S_tkg_x).to(torch.float32),
+                    bs=B_x,
+                    q_head=q_heads_local * dcp_size,
+                    s_active=S_tkg_x,
+                    s_prior=S_ctx_local,
+                    block_len=block_len_local,
+                    local_filled_slots=pos_ids.reshape(-1).to(torch.float32),
+                    dcp_active_mask=None
+                    if dcp_active_owner is None
+                    else dcp_active_owner.reshape(-1).to(torch.float32),
+                    kv_heads=kv_heads,
+                )
+            else:
+                q_heads_active = q_heads_local * dcp_size
+                eff_bl = _resize_block_len(
+                    block_len_local, B_x, q_heads_active, S_tkg_x, S_ctx_local, kv_heads=kv_heads
+                )
+                pos_iota = _build_block_kv_iota(
+                    S_ctx_local, eff_bl, pos_ids.device, torch.float32
+                ).view(S_ctx_local, 1, 1, 1)
+                lf = pos_ids.to(torch.float32).view(1, B_x, 1, S_tkg_x)
+                prior = (pos_iota < lf).expand(S_ctx_local, B_x, q_heads_active, S_tkg_x)
+                tail = S_ctx_local - S_tkg_x
+                key = (pos_iota - tail).clamp(min=0, max=S_tkg_x - 1).to(torch.long).view(S_ctx_local)
+                active = attention_mask.index_select(0, key).bool()
+                attention_mask = torch.where(pos_iota >= tail, active, prior).to(torch.uint8)
         elif pos_ids is not None:
             from vllm_neuron.functional.attention.attention_decode_mask import (
                 gen_attention_decode_mask,

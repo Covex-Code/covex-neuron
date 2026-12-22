@@ -172,15 +172,13 @@ def _use_fused_post_ffn(
 def warn_block_verify_with_flat() -> bool:
     """Log (and return True) when ``VLLM_NEURON_ERGO_DECODE_FLAT=1`` meets ``VLLM_NEURON_ERGO_VERIFY_ATTN=block``.
 
-    A plain decode step is then flat, but a DSpark verify block keeps the mask of the whole table width: the flat
-    step builds its mask on the chip from one-token rows only. The default ``rows`` form serves verify steps through
-    the flat path through the fused library decode kernel."""
+    Both plain decode and fixed-block DSpark verify now use on-chip prior mask generation (``pos_ids``)
+    and zero-prewrite active-token attention, with ``max_context_len`` early exit below 128 query rows."""
     if not (decode_flat() and verify_attn_mode() == "block"):
         return False
-    logger.warning(
-        "[ergo] VLLM_NEURON_ERGO_DECODE_FLAT=1 with VLLM_NEURON_ERGO_VERIFY_ATTN=block: a plain decode step is flat, "
-        "but a DSpark verify block keeps the mask of the whole table width, without the flat or exact gain. "
-        "VLLM_NEURON_ERGO_VERIFY_ATTN=rows (the default) serves verify steps through both."
+    logger.info(
+        "[ergo] VLLM_NEURON_ERGO_DECODE_FLAT=1 with VLLM_NEURON_ERGO_VERIFY_ATTN=block: "
+        "flat block-verify active (on-chip prior mask, zero pre-read KV projection, early exit < 128 query rows)."
     )
     return True
 

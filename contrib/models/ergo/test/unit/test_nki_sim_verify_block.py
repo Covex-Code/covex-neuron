@@ -179,6 +179,49 @@ def test_block_equals_rows(W, priors, S):
     assert np.abs(case.run("block") - case.run("rows")).max() < ATOL
 
 
+@pytest.mark.parametrize("W,priors,S", [CASES[0], CASES[1], CASES[2], CASES[5], CASES[6], CASES[7]])
+def test_flat_block_verify_matches_reference(W, priors, S):
+    """DECODE_FLAT=1 + VERIFY_ATTN=block: on-chip prior mask (pos_ids = local_filled(n)) +
+    active-only [S, B, W, S] triu*owner_k overlay matches exact reference without pre-writing K/V."""
+    case = _Case(W, priors, S)
+    B = len(priors)
+    n = np.array(priors, np.float32)
+    pos_b = n[:, None] + np.arange(S, dtype=np.float32)[None, :]
+    vblock = BLOCK * W
+    full0 = np.floor(n / vblock)
+    rem0 = n - full0 * vblock
+    rem_k = pos_b - np.floor(pos_b / vblock) * vblock
+    triu = np.triu(np.ones((S, S), dtype=np.float32))[:, None, None, :]
+    inputs = []
+    for r in range(W):
+        lf0 = (full0 * BLOCK + np.clip(rem0 - r * BLOCK, 0, BLOCK)).astype(np.float32)
+        lf_bs = np.repeat(lf0[:, None], S, axis=1)
+        owner_k = (np.floor(rem_k / BLOCK) % W == r).astype(np.float32)
+        act_mask = (triu * owner_k.T[:, :, None, None]).repeat(W, axis=2).astype(np.uint8)
+        kw = dict(
+            X=case.x, X_hidden_dim_actual=H, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
+            W_qkv=np.concatenate([case.wq[r], case.wk, case.wv], axis=1), bias_qkv=None,
+            quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
+            input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=False, rmsnorm_QK_pre_rope_eps=1e-6,
+            rmsnorm_QK_pre_rope_W_Q=None, rmsnorm_QK_pre_rope_W_K=None, cos=None, sin=None,
+            rope_contiguous_layout=True, rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=1e-6,
+            rmsnorm_QK_post_rope_W_Q=None, rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False,
+            active_blocks_table=case.table, K_cache=case.kc[r], V_cache=case.vc[r],
+            attention_mask=act_mask, pos_ids=lf_bs,
+            sink=np.full((W, 1), -1e4, BF16), update_cache=False, kv_cache_update_idx=None,
+            W_out=case.wo[r], bias_out=None, quantization_type_out=QuantizationType.NONE,
+            weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=False,
+            softmax_scale=D**-0.5, CP=W, CP_replica_group=ncc.ReplicaGroup([list(range(W))]),
+            CP_collective_mode=CPCollectiveMode.ALL_TO_ALL,
+        )
+        inputs.append(((), kw))
+    outs = nki.multi_rank_simulate(attention_block_tkg, world_size=W, per_rank_inputs=inputs)
+    out = np.stack([np.asarray(o[0] if isinstance(o, (tuple, list)) else o, np.float32).reshape(B * S, H) for o in outs])
+    ref = case.reference()
+    assert not np.isnan(out).any()
+    assert np.abs(out - ref).max() < ATOL
+
+
 def test_checker_rejects_a_wrong_reference():
     """Self-check: a reference that lets a query read one more token than it should is rejected."""
     case = _Case(4, [0, 5], 4)

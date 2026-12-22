@@ -214,3 +214,48 @@ def test_verify_mask_with_one_query_is_the_row_mask():
     )
     mine = gen_dcp_verify_mask(lf, owner, bs, q_head, 1, s_prior, BLOCK)
     assert torch.equal(row.to(torch.uint8), mine)
+
+
+@pytest.mark.parametrize("priors,S", CASES)
+def test_flat_block_verify_equals_token_by_token_decode(per_thread_groups, block_mode, monkeypatch, priors, S):
+    """DECODE_FLAT=1 + VERIFY_ATTN=block: zero pre-read KV projection, on-chip prior mask (pos_ids),
+    active-only [S, B, W, S] triu*owner_k overlay, and post-read KV write match token-by-token decode."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_DECODE_FLAT", "1")
+    results = _run_ranks(_case(priors, S))
+    for rank, (ref_out, flat_out, ref, blk) in enumerate(results):
+        assert torch.isfinite(flat_out.float()).all()
+        torch.testing.assert_close(flat_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+        assert torch.equal(blk.k_cache[1:], ref.k_cache[1:]), f"K cache differs on rank {rank}"
+        assert torch.equal(blk.v_cache[1:], ref.v_cache[1:]), f"V cache differs on rank {rank}"
+
+
+def test_flat_block_verify_skips_prewrite_and_passes_active_only_mask(per_thread_groups, block_mode, monkeypatch):
+    """Verify DECODE_FLAT=1 + VERIFY_ATTN=block never calls _write_block_kv and passes [S, B, W, S] mask + pos_ids."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_DECODE_FLAT", "1")
+    prewrites = []
+    calls = []
+    real_attn = ergo_model.NF.attention_decode
+
+    def fail_prewrite(self, *a, **kw):
+        prewrites.append(1)
+
+    def spy_attn(*a, **kw):
+        if kw["X"].shape[1] == 8:
+            calls.append((
+                tuple(kw["X"].shape),
+                tuple(kw["attention_mask"].shape),
+                None if kw.get("pos_ids") is None else tuple(kw["pos_ids"].shape),
+                kw.get("fp8_fused_mask_allowed"),
+            ))
+        return real_attn(*a, **kw)
+
+    monkeypatch.setattr(attention_mod.ErgoAttention, "_write_block_kv", fail_prewrite)
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy_attn)
+    _run_ranks(_case([45, 77, 3, 90], 8))
+    assert prewrites == [], "flat block-verify must not run redundant _write_block_kv"
+    assert len(calls) == W
+    for x_sh, mask_sh, pos_sh, fp8_ok in calls:
+        assert x_sh[:2] == (4, 8)
+        assert mask_sh == (8, 4, W, 8), f"expected tiny active-only mask [8, 4, {W}, 8], got {mask_sh}"
+        assert pos_sh == (4, 8)
+        assert fp8_ok is True

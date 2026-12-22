@@ -641,6 +641,7 @@ class ErgoMoE(nn.Module):
             )
             from .mx4_exact import row_exact_e5m2_eligible
 
+            dge_mode = tkg_dge_mode()
             if T in (1, 2, 4):
                 active = (comb != 0).any(dim=0)                                   # [El]
                 El = active.shape[0]
@@ -650,7 +651,7 @@ class ErgoMoE(nn.Module):
                     x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
                     up_codes=self.up_codes, up_sc=self.up_sc,
                     dn_codes=self.dn_codes, dn_sc=self.dn_sc,
-                    dge="auto", nbuf=4, nconv=2, scalar_scale=True, tile_mode="1d",
+                    dge=dge_mode, nbuf=4, nconv=2, scalar_scale=True, tile_mode="1d",
                 )
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 y = out.sum(0).transpose(1, 2)                                    # [El, H, T]
@@ -659,67 +660,71 @@ class ErgoMoE(nn.Module):
                 w = comb.t() * r                                                  # [El, T]
                 return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
 
+            # For T in (5..256), check exact on-chip E5M2 dense eligibility (Delta_e <= 26, 0 zeroed blocks).
+            # At T=8/16/32 (C1/C4 DSpark verify), block_t = 8/16/32 gives 1 chunk per active expert and
+            # 4x fewer PE matmuls than pm_fused_1d; at T=33..256, block_t = 32 is single-pass & skew-immune.
+            impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
+            if impl == "1d":
+                use_e5m2 = False
+            else:
+                cached = getattr(self, "_mx_e5m2_eligible", None)
+                if cached is not None:
+                    use_e5m2 = cached
+                elif self.up_sc.device.type == "meta" or torch.compiler.is_compiling():
+                    use_e5m2 = True
+                else:
+                    use_e5m2 = (
+                        row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
+                        and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
+                    )
+                if impl == "e5m2" and not use_e5m2:
+                    raise RuntimeError("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL=e5m2 requested, but weights are ineligible")
+
+            if use_e5m2:
+                block_t = 8 if T <= 8 else (16 if T <= 16 else 32)
+                chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=block_t)
+                out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
+                    x=x,
+                    chunk_exp=chunk_exp,
+                    chunk_tok=chunk_tok,
+                    chunk_aff=chunk_aff,
+                    num_chunks=num_chunks,
+                    up_codes=self.up_codes,
+                    up_sc=self.up_sc,
+                    dn_codes=self.dn_codes,
+                    dn_sc=self.dn_sc,
+                    expert_norm=self.expert_norm,
+                    up_row_s=self.up_row_s,
+                    dn_row_s=self.dn_row_s,
+                    eps=self.eps,
+                    dge=dge_mode,
+                    nbuf=4,
+                    nconv=2,
+                    scale_engine="split",
+                    vector_frac=0.3125,
+                )
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                return out.float()
+
             if T > _MX_TKG_MAX_T:
-                # Expert-outer single-pass 4-bit decode/verify kernel (BLOCK_T=32, skew-immune up to T=256).
-                # Uses on-chip exact E5M2 dense 128x32 matmul when every row fits within the normal-only
-                # E5M2 bound (Delta_e <= 26, true for all 33.8B blocks of Ergo), with automatic exact
-                # 1D block-diagonal fallback for wider arbitrary legal MXFP4 spreads (0 zeroed blocks).
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=32)
-                impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
-                if impl == "1d":
-                    use_e5m2 = False
-                else:
-                    cached = getattr(self, "_mx_e5m2_eligible", None)
-                    if cached is not None:
-                        use_e5m2 = cached
-                    elif self.up_sc.device.type == "meta" or torch.compiler.is_compiling():
-                        use_e5m2 = True
-                    else:
-                        use_e5m2 = (
-                            row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
-                            and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
-                        )
-                    if impl == "e5m2" and not use_e5m2:
-                        raise RuntimeError("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL=e5m2 requested, but weights are ineligible")
-                if use_e5m2:
-                    out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
-                        x=x,
-                        chunk_exp=chunk_exp,
-                        chunk_tok=chunk_tok,
-                        chunk_aff=chunk_aff,
-                        num_chunks=num_chunks,
-                        up_codes=self.up_codes,
-                        up_sc=self.up_sc,
-                        dn_codes=self.dn_codes,
-                        dn_sc=self.dn_sc,
-                        expert_norm=self.expert_norm,
-                        up_row_s=self.up_row_s,
-                        dn_row_s=self.dn_row_s,
-                        eps=self.eps,
-                        dge="auto",
-                        nbuf=4,
-                        nconv=2,
-                        scale_engine="split",
-                        vector_frac=0.3125,
-                    )
-                else:
-                    out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
-                        x=x,
-                        chunk_exp=chunk_exp,
-                        chunk_tok=chunk_tok,
-                        chunk_aff=chunk_aff,
-                        num_chunks=num_chunks,
-                        up_codes=self.up_codes,
-                        up_sc=self.up_sc,
-                        dn_codes=self.dn_codes,
-                        dn_sc=self.dn_sc,
-                        expert_norm=self.expert_norm,
-                        eps=self.eps,
-                        dge="auto",
-                        nbuf=3,
-                        nconv=2,
-                        scalar_scale=True,
-                    )
+                out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
+                    x=x,
+                    chunk_exp=chunk_exp,
+                    chunk_tok=chunk_tok,
+                    chunk_aff=chunk_aff,
+                    num_chunks=num_chunks,
+                    up_codes=self.up_codes,
+                    up_sc=self.up_sc,
+                    dn_codes=self.dn_codes,
+                    dn_sc=self.dn_sc,
+                    expert_norm=self.expert_norm,
+                    eps=self.eps,
+                    dge=dge_mode,
+                    nbuf=3,
+                    nconv=2,
+                    scalar_scale=True,
+                )
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 return out.float()
             chunk_t = 2 if T <= 8 else 4
@@ -736,7 +741,7 @@ class ErgoMoE(nn.Module):
                 dn_sc=self.dn_sc,
                 expert_norm=self.expert_norm,
                 eps=self.eps,
-                dge="auto",
+                dge=dge_mode,
                 nbuf=4,
                 nconv=2,
                 scalar_scale=True,
