@@ -250,6 +250,7 @@ class ErgoMoE(nn.Module):
         self.dtype = config.torch_dtype
         self.experts_mxfp4 = _EXPERTS_MXFP4
         self.mxfp4_post_scale = _MXFP4_POST_SCALE
+        self._mx_e5m2_eligible: bool | None = None
         self.load_stats: dict = {}
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
@@ -330,6 +331,15 @@ class ErgoMoE(nn.Module):
     def materialize_cte_scales(self) -> None:
         """Build the pre-packed ``[El, 2, I]`` scale buffer for prefill CTE once after weight load."""
         if self.experts_mxfp4:
+            from .mx4_exact import row_exact_e5m2_eligible
+
+            self._mx_e5m2_eligible = (
+                self.up_sc.device.type == "meta"
+                or (
+                    row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
+                    and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
+                )
+            )
             return
         self.up_scale_cte = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1).contiguous()
 
@@ -444,13 +454,16 @@ class ErgoMoE(nn.Module):
                 # E5M2 bound (Delta_e <= 26, true for all 33.8B blocks of Ergo), with automatic exact
                 # 1D block-diagonal fallback for wider arbitrary legal MXFP4 spreads (0 zeroed blocks).
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=32)
-                use_e5m2 = (
-                    self.up_sc.device.type == "meta"
-                    or (
+                cached = getattr(self, "_mx_e5m2_eligible", None)
+                if cached is not None:
+                    use_e5m2 = cached
+                elif self.up_sc.device.type == "meta" or torch.compiler.is_compiling():
+                    use_e5m2 = True
+                else:
+                    use_e5m2 = (
                         row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
                         and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
                     )
-                )
                 if use_e5m2:
                     out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
                         x=x,
