@@ -49,6 +49,10 @@ _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
 # VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1: opt-in 1D block-diagonal Post-Matmul Block
 # Scaling decode kernels (kernels/moe_tkg_mx_opt.py) when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
 _MXFP4_POST_SCALE = os.environ.get("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "0") == "1"
+# VLLM_NEURON_ERGO_MXFP4_CTE_OPT=1: opt-in adaptive weight-stationary multi-block
+# (B=128/256/512) MXFP4 prefill kernel with in-kernel compaction (kernels/moe_cte_mx_opt.py)
+# when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
+_MXFP4_CTE_OPT = os.environ.get("VLLM_NEURON_ERGO_MXFP4_CTE_OPT", "0") == "1"
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # Single-pass decode kernel for 33..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
@@ -252,6 +256,7 @@ class ErgoMoE(nn.Module):
         self.dtype = config.torch_dtype
         self.experts_mxfp4 = _EXPERTS_MXFP4
         self.mxfp4_post_scale = _MXFP4_POST_SCALE
+        self.mxfp4_cte_opt = _MXFP4_CTE_OPT
         self.load_stats: dict = {}
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
@@ -480,9 +485,25 @@ class ErgoMoE(nn.Module):
 
     def _routed_blocksparse_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
-        import vllm_neuron.functional as NF
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
+        if self.mxfp4_cte_opt:
+            from .kernels.moe_cte_mx_opt import ergo_moe_cte_mx_opt_kernel
+
+            out = wrap_nki(ergo_moe_cte_mx_opt_kernel)[2](
+                hidden_states=x,
+                comb=comb.contiguous(),
+                up_codes=self.up_codes,
+                up_sc=self.up_sc,
+                dn_codes=self.dn_codes,
+                dn_sc=self.dn_sc,
+                expert_norm=self.expert_norm,
+                eps=self.eps,
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
+
+        import vllm_neuron.functional as NF
         from .kernels.moe_cte_mx import ergo_moe_cte_mx_kernel
 
         aff, tok, blk, cond = NF.build_blockwise_mapping(
