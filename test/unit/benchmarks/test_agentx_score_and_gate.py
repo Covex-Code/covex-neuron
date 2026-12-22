@@ -1060,6 +1060,28 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
         self.assertTrue(ok, errs)
         self.assertTrue(any("TTFT" in w for w in warns), warns)
 
+    def test_28_preliminary_readme_and_chart_update_passes_with_fixed_fixture(self) -> None:
+        fixed = "## Benchmarks\n\n| Release | C1 | C4 | C8 | C16 | C24 | C32 |\n|---|---:|---:|---:|---:|---:|---:|\n| [Base](b.md) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |\n"
+        sc = score_mod.score(REPO_ROOT / "benchmarks/results/2026-12-20-ergo-dstack-c24/c24", 16, dict(DEFAULT_PRICES), "c24")
+        body = self.template.replace("Results file & sanitized exports: benchmarks/results/", "Results file & sanitized exports: benchmarks/results/2026-12-20-ergo-dstack-c24.json").replace("| C24 | | | | | | | |", score_mod.format_pr_markdown_row(sc, label="C24"))
+        head = fixed + "| [D-Stack](benchmarks/results/2026-12-20-ergo-dstack-c24.md) *(preliminary)* | — | — | — | — | **6.28** | — |\n"
+        self.assertTrue(gate_mod.validate_gate(REPO_ROOT, ["README.md", "docs/assets/ergo-agentx-curve-light.svg"], body, base_readme_text=fixed, head_readme_text=head)[0])
+
+    def test_29_preliminary_allows_regressions_and_rejects_unlabeled_or_mismatched_numbers(self) -> None:
+        fixed = "## Benchmarks\n\n| Release | C1 | C4 | C8 | C16 | C24 | C32 |\n|---|---:|---:|---:|---:|---:|---:|\n| [Prior *(preliminary)*](p.md) | — | — | — | — | **9.99** | — |\n"
+        sc = score_mod.score(REPO_ROOT / "benchmarks/results/2026-12-20-ergo-dstack-c24/c24", 16, dict(DEFAULT_PRICES), "c24")
+        body = self.template.replace("Results file & sanitized exports: benchmarks/results/", "Results file & sanitized exports: benchmarks/results/2026-12-20-ergo-dstack-c24.json").replace("| C24 | | | | | | | |", score_mod.format_pr_markdown_row(sc, label="C24"))
+        self.assertTrue(gate_mod.validate_gate(REPO_ROOT, ["README.md"], body, base_readme_text=fixed, head_readme_text=fixed + "| [Rerun *(unofficial)*](r.md) | — | — | — | — | 6.28 | — |\n")[0])
+        self.assertFalse(gate_mod.validate_gate(REPO_ROOT, ["README.md"], body, base_readme_text=fixed, head_readme_text=fixed + "| [Official](r.md#preliminary) | — | — | — | — | 6.28 | — |\n")[0])
+        self.assertFalse(gate_mod.validate_gate(REPO_ROOT, ["README.md"], body, base_readme_text=fixed, head_readme_text=fixed + "| [Fake *(preliminary)*](r.md) | — | — | — | — | 7.50 | — |\n")[0])
+
+    def test_30_preliminary_rejects_profiling_errors_or_short_runs(self) -> None:
+        sc_err = score_mod.score(REPO_ROOT / "benchmarks/results/2026-12-10-ergo-decode-buckets/c1", 16, dict(DEFAULT_PRICES), "c1")
+        body = self.template.replace("Results file & sanitized exports: benchmarks/results/", "Results file & sanitized exports: benchmarks/results/2026-12-10-ergo-decode-buckets.json").replace("| C1 | | | | | | | |", score_mod.format_pr_markdown_row(sc_err, label="C1"))
+        ok, errs, _ = gate_mod.validate_gate(REPO_ROOT, ["docs/assets/ergo-agentx-curve-light.svg"], body)
+        self.assertFalse(ok)
+        self.assertTrue(any("0 profiling errors" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

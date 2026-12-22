@@ -459,7 +459,6 @@ class ErgoMoE(nn.Module):
             )
             out = out[0] if isinstance(out, (tuple, list)) else out
             return out.float()
-
         from .kernels.moe_tkg_mx import ergo_moe_tkg_mx_kernel
 
         active = (comb != 0).any(dim=0)                                   # [El]
