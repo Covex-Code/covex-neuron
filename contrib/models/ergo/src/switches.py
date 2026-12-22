@@ -86,6 +86,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "OPROJ_FP32_OUT": _graph("0", "1", "attention.py"),
     _E + "MOE_COMPACT": _graph("0", "1", "moe.py"),
     _E + "MOE_ROWS_KERNEL": _graph("0", "1", "moe.py"),
+    _E + "DENSE4_AUTO_CROSSOVER": _graph("0", "1", "moe.py"),
     _E + "MOE_REFERENCE": _graph("0", "1", "moe.py"),
     _E + "EXPERTS_MXFP4": _graph("0", "1", "moe.py"),
     _E + "MXFP4_POST_SCALE": _graph("0", "1", "moe.py"),
@@ -102,6 +103,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
     _E + "TKG_DGE": _graph("auto", "hw2", "moe.py"),
     _E + "TKG_NBUF": _graph("6", "4", "moe.py"),
+    _E + "DENSE4_MIN_T": _graph("0", "16", "moe.py"),
     _E + "MOE_PREFILL_BLOCK": _graph("256", "auto", "moe.py"),
     _E + "EXPERT_FP8": _graph(
         "e5m2", "e4m3", "mxfp4.py",

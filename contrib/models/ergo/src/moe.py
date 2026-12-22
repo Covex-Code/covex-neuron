@@ -17,6 +17,7 @@ shared part (its RMSNorm needs the full sum) and adds the two.
 """
 
 import logging
+import math
 import os
 
 import torch
@@ -67,7 +68,70 @@ _PREFILL_B128_AUTO_MAX_T = 4096
 _TKG_DGE_MODES = ("auto", "hw", "hw2")
 _TKG_DGE_DEFAULT = "auto"
 _TKG_NBUF_DEFAULT = 6
+_DENSE4_MAX_T = 128
 from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows
+
+
+def dense4_min_t() -> int:
+    """Explicit minimum token count ``VLLM_NEURON_ERGO_DENSE4_MIN_T`` for the K3 static
+    dense-4 mid-T MoE kernel (``0`` = disabled by default; ``1..128`` enables K3 for
+    ``min_t <= T <= 128``)."""
+    raw = os.environ.get("VLLM_NEURON_ERGO_DENSE4_MIN_T", "").strip()
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_DENSE4_MIN_T must be an integer in 0..{_DENSE4_MAX_T}, got {raw!r}"
+        ) from None
+    if val < 0 or val > _DENSE4_MAX_T:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_DENSE4_MIN_T must be in 0..{_DENSE4_MAX_T}, got {val}"
+        )
+    return val
+
+
+def dense4_auto_crossover() -> bool:
+    """``VLLM_NEURON_ERGO_DENSE4_AUTO_CROSSOVER=1``: analytically choose the decode ``T``
+    crossover where ``E[max_r busy_experts(r)] >= E_local - 0.5`` (off by default)."""
+    return os.environ.get("VLLM_NEURON_ERGO_DENSE4_AUTO_CROSSOVER", "0").strip() == "1"
+
+
+def compute_expected_max_busy_experts(
+    T: int, num_experts: int = 256, top_k: int = 8, num_ranks: int = 64
+) -> float:
+    """Analytical expected straggler ``E[max_{r in 0..R-1} busy_experts(r)]`` under
+    uniform top-k routing across ``num_ranks`` EP ranks."""
+    el = num_experts // max(1, num_ranks)
+    if T <= 0 or el <= 0 or num_experts <= 0:
+        return 0.0
+    p_busy = 1.0 - (1.0 - min(top_k, num_experts) / float(num_experts)) ** T
+    pmf = [
+        math.comb(el, k) * (p_busy**k) * ((1.0 - p_busy) ** (el - k))
+        for k in range(el + 1)
+    ]
+    cdf = []
+    acc = 0.0
+    for p in pmf:
+        acc += p
+        cdf.append(min(1.0, acc))
+    return sum(1.0 - (cdf[k - 1] ** max(1, num_ranks)) for k in range(1, el + 1))
+
+
+def resolve_dense4_min_t(num_experts: int, top_k: int, world_size: int) -> int:
+    """Resolve active K3 dense-4 minimum ``T`` (``0`` when disabled)."""
+    explicit = dense4_min_t()
+    if explicit > 0:
+        return explicit
+    if not dense4_auto_crossover():
+        return 0
+    num_ranks = max(1, world_size)
+    el = num_experts // num_ranks
+    for t in range(1, _TKG_MAX_T + 1):
+        if compute_expected_max_busy_experts(t, num_experts, top_k, num_ranks) >= el - 0.5:
+            return t
+    return _TKG_MAX_T + 1
 
 logger = logging.getLogger(__name__)
 
@@ -447,6 +511,26 @@ class ErgoMoE(nn.Module):
 
         return self._routed_busy_experts(x, comb, ergo_moe_tkg_ctl_kernel)
 
+    def _routed_dense4(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Static Dense-4 mid-T NKI kernel (K3) covering ``1 <= T <= 128``. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg import ergo_moe_mid_t_kernel
+
+        out = wrap_nki(ergo_moe_mid_t_kernel)[2](
+            x=x.contiguous(),
+            up_weight=self.up_weight,
+            up_scale=self.up_scale,
+            down_weight=self.down_weight,
+            down_scale=self.down_scale,
+            expert_norm=self.expert_norm,
+            comb=comb.contiguous(),
+            eps=self.eps,
+            dge=tkg_dge_mode(),
+            nbuf=tkg_nbuf(),
+        )
+        return out[0] if isinstance(out, (tuple, list)) else out
+
     def _routed_tkg_rows(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """33..256 rows in one kernel call: each busy expert's weights are read once. fp32 ``[T, H]``."""
         from .kernels.moe_tkg_rows import ergo_moe_tkg_rows_kernel
@@ -723,6 +807,10 @@ class ErgoMoE(nn.Module):
             return self._routed_tkg_rows(x, comb)
         if path == "blocksparse":
             return self._routed_blocksparse(x, comb)
+        if path in ("tkg", "tkg_chunks"):
+            min_t = resolve_dense4_min_t(self.num_experts, self.top_k, self.tp_group.world_size)
+            if min_t > 0 and min_t <= x.shape[0] <= _DENSE4_MAX_T:
+                return self._routed_dense4(x, comb)
         if path == "tkg":
             return self._routed_tkg(x, comb)
         if path == "tkg_chunks":
