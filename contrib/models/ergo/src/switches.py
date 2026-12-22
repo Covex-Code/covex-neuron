@@ -82,6 +82,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "FUSED_NORM_GATE": _graph("0", "1", "model.py"),
     _E + "FUSED_POST_FFN": _graph("0", "1", "model.py"),
     _E + "FUSED_ROUTER": _graph("0", "1", "model.py"),
+    _E + "FUSED_SHARED_EXPERT": _graph("0", "1", "moe.py"),
     _E + "HIERARCHICAL_AR": _graph("0", "1", "comm.py"),
     _E + "PREFILL_QKV_PE_TRANSPOSE": _graph("0", "1", "attention.py"),
     _E + "OPROJ_FP32_OUT": _graph("0", "1", "attention.py"),

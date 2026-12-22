@@ -98,6 +98,12 @@ def dense4_auto_crossover() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_DENSE4_AUTO_CROSSOVER", "0").strip() == "1"
 
 
+def fused_shared_expert() -> bool:
+    """``VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT=1``: run the K1c fused LNC=2 shared-expert
+    NKI kernel (``kernels/shared_expert.py``) for ``1 <= T <= 128`` (off by default)."""
+    return os.environ.get("VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT", "0").strip() == "1"
+
+
 def compute_expected_max_busy_experts(
     T: int, num_experts: int = 256, top_k: int = 8, num_ranks: int = 64
 ) -> float:
@@ -777,6 +783,32 @@ class ErgoMoE(nn.Module):
 
     def forward_shared(self, x: torch.Tensor) -> torch.Tensor:
         """Shared expert partial sum: bf16 ``[T, H]``."""
+        n_shared = self.shared_up.shape[1]
+        if (
+            fused_shared_expert()
+            and not _REFERENCE
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= _DENSE4_MAX_T
+            and x.shape[1] % 256 == 0
+            and 1 <= n_shared <= 512
+            and n_shared % 128 == 0
+        ):
+            from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+            if can_run_kernel(x):
+                from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+                from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+                from .kernels.shared_expert import ergo_shared_expert_kernel
+
+                lnc = get_logical_nc_config()
+                out = wrap_nki(ergo_shared_expert_kernel)[lnc](
+                    x=x.contiguous(),
+                    shared_up=self.shared_up,
+                    shared_down=self.shared_down,
+                )
+                return out[0] if isinstance(out, (tuple, list)) else out
         return relu2(x @ self.shared_up) @ self.shared_down
 
     def forward_routed(self, x: torch.Tensor, token_mask=None, routing=None) -> torch.Tensor:
