@@ -18,17 +18,16 @@ Key optimizations over ``moe_cte_mx.ergo_moe_cte_mx_kernel`` (fixed ``block_size
      while hot straggler-rank experts (``257..2048`` tokens) amortize the 35.6 MB MXFP4
      weight load and dequant across 4 tiles (``2x`` fewer weight reloads than ``B=256``,
      ``4x`` fewer than fixed ``B=128``).
-   - ``B=128`` uses H-sharded epilogue (``hc=2048``, wide ``[128, 1024]`` DMAs, persistent
-     Up PSUM); ``B=256`` and ``B=512`` use B-sharded epilogue (wide ``[128, 1024]`` DMAs,
-     zero sum-of-squares cross-core exchange, persistent 8-bank Down PSUM).
-2. **VectorE + GpSimd ``apply_scale`` split (``gp_frac``) & ScalarE scale build:**
-   - Offloads a configurable fraction of ``FP8 x BF16 -> BF16`` weight scaling from the
-     saturated Vector Engine to the underutilized GpSimd Engine via
-     ``mx4_convert.apply_scale(..., vector_cols=...)``.
-3. **In-kernel ``nisa.nonzero_with_count`` compaction directly from ``comb [T, E]``:**
+   - ``B=128`` uses H-sharded epilogue (``hc=2048``, persistent Up PSUM, full-row gather);
+     ``B=256`` uses B-sharded epilogue with ``hc=2048`` (8 persistent Down PSUM banks,
+     full-row gather, zero sum-of-squares cross-core exchange); ``B=512`` uses B-sharded
+     epilogue with ``hc=1024`` (8 persistent Down PSUM banks, half-row streaming gather).
+2. **In-kernel ``nisa.nonzero_with_count`` compaction + flat top-level block loops:**
    - Removes ``build_blockwise_mapping`` (``find_nonzero_indices`` + ``_cumsum_matmul`` +
-     ``indexed_flatten``) on all 63 MoE layers, and reduces cross-core ``output`` barriers
-     to once per expert (all blocks of one expert operate on disjoint token rows).
+     ``indexed_flatten``) on all 63 MoE layers.
+   - Emits 3 flat top-level ``nl.fori_loop`` schedules (``B=512``, ``B=256``, ``B=128``)
+     instead of nested per-expert loops, avoiding skipped-loop and barrier overhead.
+3. **ScalarE scale build (``scalar_scale=True``) + double-buffered conversion (`nconv=2`).**
 """
 
 from __future__ import annotations
@@ -70,9 +69,9 @@ def cte_opt_sbuf_bytes(
     I: int,
     E: int,
     hc_b128: int = 2048,
-    hc_b256: int = 1024,
+    hc_b256: int = 2048,
     hc_b512: int = 1024,
-    nbuf: int = 2,
+    nbuf: int = 4,
     nconv: int = 2,
     up_g: int = UP_G,
     dn_g: int = DN_G,
@@ -81,41 +80,50 @@ def cte_opt_sbuf_bytes(
     """Upper-bound live SBUF bytes/partition of ``ergo_moe_cte_mx_opt_kernel`` (loop body)."""
     Ih = I // 2
     Hh = H // 2
-    max_nb = min(max_block_tiles, max(1, _div_ceil(T, P)))
-    if max_nb >= 4:
-        max_nb = 4
-    elif max_nb >= 2:
-        max_nb = 2
-    else:
-        max_nb = 1
+    max_t_tiles = max(1, _div_ceil(T, P))
+    use_b512 = (max_block_tiles >= 4) and (max_t_tiles >= 3)
+    use_b256 = (max_block_tiles >= 2) and (max_t_tiles >= 2)
+    max_nb = 4 if use_b512 else (2 if use_b256 else 1)
+
+    hc128 = hc_b128 if (H % hc_b128 == 0 and hc_b128 % (2 * CT_N) == 0) else 2 * CT_N
+    hc256 = hc_b256 if (H % hc_b256 == 0 and hc_b256 % (2 * CT_N) == 0) else 2 * CT_N
+    hc512 = hc_b512 if (H % hc_b512 == 0 and hc_b512 % (2 * CT_N) == 0) else 2 * CT_N
+
     _, _, ju, nsu = mx4.tiling(H)
     _, _, jd, _ = mx4.tiling(Ih)
     ug = min(up_g, ju)
     dg = min(dn_g, jd)
     H_su = H // nsu
 
-    hcs = [hc_b128]
-    if max_nb >= 2:
-        hcs.append(hc_b256)
-    if max_nb >= 4:
-        hcs.append(hc_b512)
+    hcs = [hc128]
+    if use_b256:
+        hcs.append(hc256)
+    if use_b512:
+        hcs.append(hc512)
     max_hc = max(hcs)
     W = max(ug * Ih, dg * max_hc)
 
+    # When use_b512 is active, fp32_pool is 2*H wide (64 KiB at H=8192), so B=256's
+    # y_part/y_recv (width hc256) fits inside the unused upper half of fp32_pool if H + 3*hc256 <= 2*H.
     fp32_pool_w = max(T, (max_nb // 2) * H if max_nb >= 2 else Hh, max_nb * Ih)
-    bf16_pool_w = max(max_nb * H_su, (max_nb + 1) * Ih)
+    b256_in_pool = use_b256 and (H + 3 * hc256 <= fp32_pool_w)
+    bf16_pool_w = max(
+        max_nb * H_su,
+        (2 * H) if use_b256 else H,
+        (max_nb + 1) * Ih,
+    )
     scale_w = max(Ih, max_hc)
     y_part_w = max(
-        hc_b128 // 2,
-        hc_b256 if max_nb >= 2 else 0,
-        hc_b512 if max_nb >= 4 else 0,
+        hc128 // 2,
+        0 if b256_in_pool else (hc256 if use_b256 else 0),
+        hc512 if use_b512 else 0,
     )
     ep_w = min(1024, Hh)
-    g_row_w = max(ep_w, hc_b128 // 2)
+    g_row_w = max(ep_w, hc128 // 2)
 
     return (
-        4 * fp32_pool_w                 # fp32_pool (w_nz / hpre / y_owned)
-        + 2 * bf16_pool_w               # bf16_pool (block_x_half / hT + h_tmp)
+        4 * fp32_pool_w                 # fp32_pool (w_nz / hpre / y_owned [+ B256 y_part/recv])
+        + 2 * bf16_pool_w               # bf16_pool (block_x / block_x_half / hT + h_tmp)
         + scale_w + 2 * scale_w         # s8 (u8) + sp (bf16), shared su/sd
         + nbuf * (W // 2)               # cb
         + nconv * (W + 2 * W)           # f8, wb
@@ -123,7 +131,7 @@ def cte_opt_sbuf_bytes(
         + 3 * 4 * y_part_w              # y_part[0], y_part[1], y_recv
         + 4 * g_row_w                   # g_row
         + 2 * P                         # shared identity matrix
-        + 4 * (max_nb * 3 + 16)         # tok_idx, aff, ss, scalars
+        + 4 * (max_nb * 3 + 20)         # tok_idx, aff, ss, worklist scalars
     )
 
 
@@ -195,9 +203,9 @@ def ergo_moe_cte_mx_opt_kernel(
     eps: float = 1e-6,
     gp_frac: float = 0.0,
     hc_b128: int = 2048,
-    hc_b256: int = 1024,
+    hc_b256: int = 2048,
     hc_b512: int = 1024,
-    nbuf: int = 2,
+    nbuf: int = 4,
     nconv: int = 2,
     up_g: int = UP_G,
     dn_g: int = DN_G,
@@ -217,7 +225,7 @@ def ergo_moe_cte_mx_opt_kernel(
         dn_sc: uint8 ``[E, I / 32, H]``.
         expert_norm: fp32 ``[E, H]``.
         eps: RMSNorm epsilon.
-        gp_frac: fraction of ``apply_scale`` columns offloaded from VectorE to GpSimd.
+        gp_frac: fraction of ``apply_scale`` columns offloaded to GpSimd (default 0.0 = 100% VE).
         hc_b128, hc_b256, hc_b512: down-proj column chunk width for B=128 / 256 / 512 blocks.
         nbuf: code DMA ring buffer count.
         nconv: decode/scale conversion pipeline depth.
@@ -241,7 +249,6 @@ def ergo_moe_cte_mx_opt_kernel(
     assert Ih % CT_N == 0
     assert max_block_tiles in (1, 2, 4)
 
-    # Cap block sizes to what T can ever require (keeps tiny/verify-T graphs compact).
     max_t_tiles = max(1, _div_ceil(T, P))
     use_b512 = (max_block_tiles >= 4) and (max_t_tiles >= 3)
     use_b256 = (max_block_tiles >= 2) and (max_t_tiles >= 2)
@@ -288,21 +295,36 @@ def ergo_moe_cte_mx_opt_kernel(
     T_pad = _div_ceil(T, row_align) * row_align
     n_tiles_per_e = T_pad // P
 
+    # Maximum possible entries in each flat worklist across E experts:
+    max_w512 = E * _div_ceil(max_t_tiles, 4) if use_b512 else 1
+    max_w256 = (E if use_b512 else E * _div_ceil(max_t_tiles, 2)) if use_b256 else 1
+    max_w128 = E if use_b256 else E * max_t_tiles
+
     output = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
-    # Per-core private HBM scratch: compact token lists [E, T_pad] (32 KiB for E=4, T=2048)
-    # and counts [E, 1]. Each core compacts comb independently -> zero sync needed.
-    tok_hbm = nl.ndarray((E, T_pad), dtype=nl.int32, buffer=nl.private_hbm)
-    cnt_hbm = nl.ndarray((E, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    tok_tiles = tok_hbm.reshape((E * n_tiles_per_e, P))
+    # Use shared_hbm indexed by core s (2 slices) so spill_save_bytes stays 0.000 MB and both
+    # cores run symmetric compaction with zero cross-core coordination.
+    tok_hbm = nl.ndarray((2, E, T_pad), dtype=nl.int32, buffer=nl.shared_hbm)
+    tok_tiles = tok_hbm[s].reshape((E * n_tiles_per_e, P))
+    w512_exp = nl.ndarray((2, max_w512, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    w512_row = nl.ndarray((2, max_w512, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    w256_exp = nl.ndarray((2, max_w256, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    w256_row = nl.ndarray((2, max_w256, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    w128_exp = nl.ndarray((2, max_w128, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    w128_row = nl.ndarray((2, max_w128, 1), dtype=nl.int32, buffer=nl.shared_hbm)
     comb_flat = comb.reshape((T * E, 1))
 
     # --- Shared same-dtype SBUF pools (disjoint lifetimes across prologue / Up / Down) ---
     fp32_pool_w = max(T, (max_nb // 2) * H if max_nb >= 2 else Hh, max_nb * Ih)
-    bf16_pool_w = max(max_nb * H_su, (max_nb + 1) * Ih)
+    b256_in_pool = use_b256 and (H + 3 * hc256 <= fp32_pool_w)
+    bf16_pool_w = max(
+        max_nb * H_su,
+        (2 * H) if use_b256 else H,
+        (max_nb + 1) * Ih,
+    )
     scale_w = max(Ih, max_hc)
     y_part_w = max(
         hc128 // 2,
-        hc256 if use_b256 else 0,
+        0 if b256_in_pool else (hc256 if use_b256 else 0),
         hc512 if use_b512 else 0,
     )
     ep_w = min(1024, Hh)
@@ -342,18 +364,59 @@ def ergo_moe_cte_mx_opt_kernel(
         nr = min(P, T - r0)
         nisa.dma_copy(dst=output[r0 : r0 + nr, s * Hh : (s + 1) * Hh], src=fp32_pool[0:nr, 0:Hh])
 
-    # --- Prologue 2: compact comb [T, E] into tok_hbm [E, T_pad] and cnt_hbm [E, 1] ---
+    # --- Prologue 2: compact comb [T, E] and build 3 flat worklists (B=512, B=256, B=128) ---
+    n512_tot = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    n256_tot = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    n128_tot = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.memset(n512_tot, value=0)
+    nisa.memset(n256_tot, value=0)
+    nisa.memset(n128_tot, value=0)
+
+    e_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    row_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    q_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    r_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    n512_e = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    n256_e = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    n128_e = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+
+    w512_exp_s = w512_exp[s]
+    w512_row_s = w512_row[s]
+    w256_exp_s = w256_exp[s]
+    w256_row_s = w256_row[s]
+    w128_exp_s = w128_exp[s]
+    w128_row_s = w128_row[s]
+
+    def _push_512(_j):
+        nisa.dma_copy(dst=w512_exp_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n512_tot, indirect_dim=0), src=e_sb)
+        nisa.dma_copy(dst=w512_row_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n512_tot, indirect_dim=0), src=row_sb)
+        nisa.tensor_scalar(dst=n512_tot, data=n512_tot, op0=nl.add, operand0=1)
+        nisa.tensor_scalar(dst=row_sb, data=row_sb, op0=nl.add, operand0=4)
+
+    def _push_256(_j):
+        nisa.dma_copy(dst=w256_exp_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n256_tot, indirect_dim=0), src=e_sb)
+        nisa.dma_copy(dst=w256_row_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n256_tot, indirect_dim=0), src=row_sb)
+        nisa.tensor_scalar(dst=n256_tot, data=n256_tot, op0=nl.add, operand0=1)
+        nisa.tensor_scalar(dst=row_sb, data=row_sb, op0=nl.add, operand0=2)
+
+    def _push_128(_j):
+        nisa.dma_copy(dst=w128_exp_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n128_tot, indirect_dim=0), src=e_sb)
+        nisa.dma_copy(dst=w128_row_s.ap(pattern=[[1, 1], [1, 1]], scalar_offset=n128_tot, indirect_dim=0), src=row_sb)
+        nisa.tensor_scalar(dst=n128_tot, data=n128_tot, op0=nl.add, operand0=1)
+        nisa.tensor_scalar(dst=row_sb, data=row_sb, op0=nl.add, operand0=1)
+
     pos_nz = nl.ndarray((P, T + 1), dtype=nl.int32, buffer=nl.sbuf)
     if T_pad > T:
         neg1 = nl.ndarray((1, T_pad - T), dtype=nl.int32, buffer=nl.sbuf)
         nisa.memset(dst=neg1, value=-1)
+
     for eg in range(0, E, P // LANES):
         n_grp = min(P // LANES, E - eg)
         w_nz = fp32_pool[0:P, 0:T]
         nisa.memset(dst=w_nz, value=0.0)
         for k in range(n_grp):
             e = eg + k
-            # Load comb[:, e] (fp32 or bf16 -> fp32 via DMA/copy) into partition k * 16.
             if comb.dtype == nl.float32:
                 nisa.dma_copy(
                     dst=w_nz[k * LANES : k * LANES + 1, 0:T],
@@ -366,38 +429,79 @@ def ergo_moe_cte_mx_opt_kernel(
         nisa.tensor_scalar(dst=w_nz, data=w_nz, op0=nl.not_equal, operand0=0.0)
         nisa.memset(dst=pos_nz, value=0)
         nisa.nonzero_with_count(dst=pos_nz, src=w_nz, index_offset=0, padding_val=-1)
+
         for k in range(n_grp):
             e = eg + k
-            nisa.dma_copy(dst=tok_hbm[e : e + 1, 0:T], src=pos_nz[k * LANES : k * LANES + 1, 0:T])
+            nisa.dma_copy(dst=tok_hbm[s, e : e + 1, 0:T], src=pos_nz[k * LANES : k * LANES + 1, 0:T])
             if T_pad > T:
-                nisa.dma_copy(dst=tok_hbm[e : e + 1, T:T_pad], src=neg1)
-            nisa.dma_copy(dst=cnt_hbm[e : e + 1, 0:1], src=pos_nz[k * LANES : k * LANES + 1, T : T + 1])
+                nisa.dma_copy(dst=tok_hbm[s, e : e + 1, T:T_pad], src=neg1)
 
-    # Ensure both cores finished zeroing output before any expert accumulates into it.
+            # Decompose cnt directly from SBUF pos_nz (zero HBM read) into flat worklists.
+            cnt_slice = pos_nz[k * LANES : k * LANES + 1, T : T + 1]
+            nisa.tensor_scalar(dst=nt_sb, data=cnt_slice, op0=nl.add, operand0=P - 1)
+            nisa.tensor_scalar(dst=nt_sb, data=nt_sb, op0=nl.right_shift, operand0=7)
+            nisa.memset(e_sb, value=e)
+            nisa.memset(row_sb, value=e * n_tiles_per_e)
+
+            if use_b512:
+                nisa.tensor_scalar(dst=q_sb, data=nt_sb, op0=nl.right_shift, operand0=2)
+                nisa.tensor_scalar(dst=r_sb, data=nt_sb, op0=nl.bitwise_and, operand0=3)
+                nisa.tensor_scalar(dst=n512_e, data=r_sb, op0=nl.equal, operand0=3)
+                nisa.tensor_tensor(dst=n512_e, data1=q_sb, data2=n512_e, op=nl.add)
+                nisa.tensor_scalar(dst=n256_e, data=r_sb, op0=nl.equal, operand0=2)
+                nisa.tensor_scalar(dst=n128_e, data=r_sb, op0=nl.equal, operand0=1)
+
+                r5 = nisa.register_alloc()
+                r2 = nisa.register_alloc()
+                r1 = nisa.register_alloc()
+                nisa.register_load(r5, n512_e[0:1, 0:1])
+                nisa.register_load(r2, n256_e[0:1, 0:1])
+                nisa.register_load(r1, n128_e[0:1, 0:1])
+                nl.fori_loop(0, r5, _push_512)
+                nl.fori_loop(0, r2, _push_256)
+                nl.fori_loop(0, r1, _push_128)
+            elif use_b256:
+                nisa.tensor_scalar(dst=n256_e, data=nt_sb, op0=nl.right_shift, operand0=1)
+                nisa.tensor_scalar(dst=n128_e, data=nt_sb, op0=nl.bitwise_and, operand0=1)
+                r2 = nisa.register_alloc()
+                r1 = nisa.register_alloc()
+                nisa.register_load(r2, n256_e[0:1, 0:1])
+                nisa.register_load(r1, n128_e[0:1, 0:1])
+                nl.fori_loop(0, r2, _push_256)
+                nl.fori_loop(0, r1, _push_128)
+            else:
+                r1 = nisa.register_alloc()
+                nisa.register_load(r1, nt_sb[0:1, 0:1])
+                nl.fori_loop(0, r1, _push_128)
+
+    # Ensure both cores finished zeroing output before any block accumulates into it.
     nisa.core_barrier(output, (0, 1))
 
-    # --- Loop control scalars ---
+    # --- Loop control scalars for the 3 flat top-level block loops ---
+    blk_i = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     cur = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     tile_row = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    q_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    r_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    n512_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    n256_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    n128_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.memset(cur, value=0)
 
-    def _run_block(nb: int, hc: int, b_sharded: bool):
-        """Process one block of ``nb * 128`` tokens for expert ``cur`` starting at ``tile_row``."""
+    def _run_block(nb: int, hc: int, b_sharded: bool, w_exp_t, w_row_t, use_pool_ypart: bool = False):
+        """Process one block of ``nb * 128`` tokens at flat worklist index ``blk_i``."""
         hc_half = hc // 2
         n_ct_half = hc_half // CT_N
         n_hc = H // hc
         assert nb * 2 * n_ct_half <= 8
         dn_vcols = _split_vcols(hc, gp_frac)
         persist_up_psum = (nb * nq) <= 6
+        full_x_gather = (nb * H) <= bf16_pool_w
 
-        # Gather token IDs for the nb tiles of this block.
+        nisa.dma_copy(
+            dst=cur.ap(pattern=[[1, 1], [1, 1]]),
+            src=w_exp_t.ap(pattern=[[1, 1], [1, 1]], scalar_offset=blk_i, indirect_dim=0),
+            oob_mode=nisa.oob_mode.error,
+        )
+        nisa.dma_copy(
+            dst=tile_row.ap(pattern=[[1, 1], [1, 1]]),
+            src=w_row_t.ap(pattern=[[1, 1], [1, 1]], scalar_offset=blk_i, indirect_dim=0),
+            oob_mode=nisa.oob_mode.error,
+        )
         for bt in range(nb):
             nisa.dma_copy(
                 dst=tok_idx[bt][0:P, 0:1],
@@ -411,6 +515,23 @@ def ergo_moe_cte_mx_opt_kernel(
             )
 
         # ---- Up projection: hpre[bt] in fp32_pool[0:P, bt*Ih:(bt+1)*Ih] ----
+        if full_x_gather:
+            # B=128 and B=256 fit full [nb, P, H] in bf16_pool: one wide gather per tile, no b-boundary stall.
+            for bt in range(nb):
+                bx_off = bt * H
+                bx_slice = bf16_pool[0:P, bx_off : bx_off + H]
+                nisa.memset(dst=bx_slice, value=0)
+                nisa.dma_copy(
+                    dst=bx_slice,
+                    src=hidden_states.ap(
+                        pattern=[[H, P], [1, H]],
+                        offset=0,
+                        vector_offset=tok_idx[bt],
+                        indirect_dim=0,
+                    ),
+                    oob_mode=nisa.oob_mode.skip,
+                )
+
         buf_i = 0
         if persist_up_psum:
             ps_up_all = [
@@ -419,21 +540,22 @@ def ergo_moe_cte_mx_opt_kernel(
             ]
 
         for b in range(NSU):
-            # Stream super-tile b's H_su columns of hidden_states into bf16_pool (zero extra HBM reads).
-            for bt in range(nb):
-                bx_off = bt * H_su
-                bx_slice = bf16_pool[0:P, bx_off : bx_off + H_su]
-                nisa.memset(dst=bx_slice, value=0)
-                nisa.dma_copy(
-                    dst=bx_slice,
-                    src=hidden_states.ap(
-                        pattern=[[H, P], [1, H_su]],
-                        offset=b * H_su,
-                        vector_offset=tok_idx[bt],
-                        indirect_dim=0,
-                    ),
-                    oob_mode=nisa.oob_mode.skip,
-                )
+            if not full_x_gather:
+                # B=512 streams super-tile b's H_su columns into bf16_pool (zero extra HBM bytes).
+                for bt in range(nb):
+                    bx_off = bt * H_su
+                    bx_slice = bf16_pool[0:P, bx_off : bx_off + H_su]
+                    nisa.memset(dst=bx_slice, value=0)
+                    nisa.dma_copy(
+                        dst=bx_slice,
+                        src=hidden_states.ap(
+                            pattern=[[H, P], [1, H_su]],
+                            offset=b * H_su,
+                            vector_offset=tok_idx[bt],
+                            indirect_dim=0,
+                        ),
+                        oob_mode=nisa.oob_mode.skip,
+                    )
 
             for r in range(RU):
                 nisa.dma_copy(
@@ -468,10 +590,10 @@ def ergo_moe_cte_mx_opt_kernel(
 
                 first_chunk = (b == 0) and (g == 0)
                 for bt in range(nb):
-                    bx_off = bt * H_su
+                    bx_base = (bt * H + b * H_su) if full_x_gather else (bt * H_su)
                     for jj in range(ug):
                         _transpose_perm_tile_local(
-                            xT_g[k][jj], bf16_pool, bf16_pool_w, bx_off, perm[k], ident,
+                            xT_g[k][jj], bf16_pool, bf16_pool_w, bx_base, perm[k], ident,
                             GU, RU, JU, g * ug + jj,
                         )
                     if persist_up_psum:
@@ -508,8 +630,7 @@ def ergo_moe_cte_mx_opt_kernel(
                         src=ps_up_all[bt][q],
                     )
 
-        # ---- Activation + transpose h -> hT inside bf16_pool (block_x_half is now dead) ----
-        # hT[bt] lives in bf16_pool[0:P, bt*Ih : (bt+1)*Ih]; h_tmp lives at max_nb*Ih.
+        # ---- Activation + transpose h -> hT inside bf16_pool (block_x is now dead) ----
         h_tmp_off = max_nb * Ih
         h_tmp = bf16_pool[0:P, h_tmp_off : h_tmp_off + Ih]
         for bt in range(nb):
@@ -526,6 +647,15 @@ def ergo_moe_cte_mx_opt_kernel(
                     )
 
         # ---- Down projection: hpre is now dead; fp32_pool holds y_owned ----
+        if use_pool_ypart:
+            yp0 = fp32_pool[0:P, H : H + hc]
+            yp1 = fp32_pool[0:P, H + hc : H + 2 * hc]
+            yrc = fp32_pool[0:P, H + 2 * hc : H + 3 * hc]
+        else:
+            yp0 = y_part[0][0:P, 0:hc] if b_sharded else y_part[0][0:P, 0:hc_half]
+            yp1 = y_part[1][0:P, 0:hc] if b_sharded else y_part[1][0:P, 0:hc_half]
+            yrc = y_recv[0:P, 0:hc] if b_sharded else y_recv[0:P, 0:hc_half]
+
         for hc_i in range(n_hc):
             c0 = hc_i * hc_half
             ps_lo = [
@@ -602,54 +732,54 @@ def ergo_moe_cte_mx_opt_kernel(
                     t0, t1 = bs, nbs + bs
                     for q in range(n_ct_half):
                         q_off = q * CT_N
-                        nisa.tensor_copy(dst=y_part[0][0:P, q_off : q_off + CT_N], src=ps_lo[t0][q])
-                        nisa.tensor_copy(dst=y_part[0][0:P, hc_half + q_off : hc_half + q_off + CT_N], src=ps_hi[t0][q])
-                        nisa.tensor_copy(dst=y_part[1][0:P, q_off : q_off + CT_N], src=ps_lo[t1][q])
-                        nisa.tensor_copy(dst=y_part[1][0:P, hc_half + q_off : hc_half + q_off + CT_N], src=ps_hi[t1][q])
+                        nisa.tensor_copy(dst=yp0[0:P, q_off : q_off + CT_N], src=ps_lo[t0][q])
+                        nisa.tensor_copy(dst=yp0[0:P, hc_half + q_off : hc_half + q_off + CT_N], src=ps_hi[t0][q])
+                        nisa.tensor_copy(dst=yp1[0:P, q_off : q_off + CT_N], src=ps_lo[t1][q])
+                        nisa.tensor_copy(dst=yp1[0:P, hc_half + q_off : hc_half + q_off + CT_N], src=ps_hi[t1][q])
+                    send_b = yp1 if s == 0 else yp0
+                    keep_b = yp0 if s == 0 else yp1
                     nisa.sendrecv(
-                        src=y_part[1 - s][0:P, 0:hc],
-                        dst=y_recv[0:P, 0:hc],
+                        src=send_b,
+                        dst=yrc,
                         send_to_rank=1 - s,
                         recv_from_rank=1 - s,
                         pipe_id=0,
                     )
-                    keep = y_part[s][0:P, 0:hc]
-                    nisa.tensor_tensor(dst=keep, data1=keep, data2=y_recv[0:P, 0:hc], op=nl.add)
+                    nisa.tensor_tensor(dst=keep_b, data1=keep_b, data2=yrc, op=nl.add)
                     y_base = bs * H
                     nisa.tensor_copy(
                         dst=fp32_pool[0:P, y_base + c0 : y_base + c0 + hc_half],
-                        src=keep[0:P, 0:hc_half],
+                        src=keep_b[0:P, 0:hc_half],
                     )
                     nisa.tensor_copy(
                         dst=fp32_pool[0:P, y_base + Hh + c0 : y_base + Hh + c0 + hc_half],
-                        src=keep[0:P, hc_half:hc],
+                        src=keep_b[0:P, hc_half:hc],
                     )
                     nisa.activation_reduce(
-                        dst=y_recv[0:P, 0:hc], op=nl.square, data=keep, reduce_op=nl.add, reduce_res=ss_tmp
+                        dst=yrc, op=nl.square, data=keep_b, reduce_op=nl.add, reduce_res=ss_tmp
                     )
                     if hc_i == 0:
                         nisa.tensor_copy(dst=ss[bs], src=ss_tmp)
                     else:
                         nisa.tensor_tensor(dst=ss[bs], data1=ss[bs], data2=ss_tmp, op=nl.add)
             else:
-                # H-sharded (B=128, nb=1): core 0 owns [0:Hh], core 1 owns [Hh:H].
                 for q in range(n_ct_half):
                     q_off = q * CT_N
-                    nisa.tensor_copy(dst=y_part[0][0:P, q_off : q_off + CT_N], src=ps_lo[0][q])
-                    nisa.tensor_copy(dst=y_part[1][0:P, q_off : q_off + CT_N], src=ps_hi[0][q])
-                send_buf = y_part[1][0:P, 0:hc_half] if s == 0 else y_part[0][0:P, 0:hc_half]
-                keep_buf = y_part[0][0:P, 0:hc_half] if s == 0 else y_part[1][0:P, 0:hc_half]
+                    nisa.tensor_copy(dst=yp0[0:P, q_off : q_off + CT_N], src=ps_lo[0][q])
+                    nisa.tensor_copy(dst=yp1[0:P, q_off : q_off + CT_N], src=ps_hi[0][q])
+                send_buf = yp1 if s == 0 else yp0
+                keep_buf = yp0 if s == 0 else yp1
                 nisa.sendrecv(
                     src=send_buf,
-                    dst=y_recv[0:P, 0:hc_half],
+                    dst=yrc,
                     send_to_rank=1 - s,
                     recv_from_rank=1 - s,
                     pipe_id=0,
                 )
                 y_dst = fp32_pool[0:P, c0 : c0 + hc_half]
-                nisa.tensor_tensor(dst=y_dst, data1=keep_buf, data2=y_recv[0:P, 0:hc_half], op=nl.add)
+                nisa.tensor_tensor(dst=y_dst, data1=keep_buf, data2=yrc, op=nl.add)
                 nisa.activation_reduce(
-                    dst=y_recv[0:P, 0:hc_half], op=nl.square, data=y_dst, reduce_op=nl.add, reduce_res=ss_tmp
+                    dst=yrc, op=nl.square, data=y_dst, reduce_op=nl.add, reduce_res=ss_tmp
                 )
                 if hc_i == 0:
                     nisa.tensor_copy(dst=ss[0], src=ss_tmp)
@@ -725,7 +855,6 @@ def ergo_moe_cte_mx_opt_kernel(
                         oob_mode=nisa.oob_mode.skip,
                     )
         else:
-            # H-sharded epilogue (B=128, nb=1)
             nisa.tensor_scalar(dst=addr, data=tok_idx[0], op0=nl.multiply, operand0=E)
             nisa.tensor_tensor(dst=addr, data1=addr, data2=v_expert, op=nl.add)
             nisa.tensor_scalar(dst=addr, data=addr, op0=nl.maximum, operand0=-1)
@@ -796,74 +925,35 @@ def ergo_moe_cte_mx_opt_kernel(
                     oob_mode=nisa.oob_mode.skip,
                 )
 
-        nisa.tensor_scalar(dst=tile_row, data=tile_row, op0=nl.add, operand0=nb)
+        nisa.core_barrier(output, (0, 1))
+        nisa.tensor_scalar(dst=blk_i, data=blk_i, op0=nl.add, operand0=1)
+        nisa.core_barrier(blk_i, (0, 1))
 
-    def _body_512(_i):
-        _run_block(4, hc512, True)
+    # --- Three flat top-level block loops (zero nested loops, zero skipped-expert barriers) ---
+    if use_b512:
+        def _body_512(_i):
+            _run_block(4, hc512, True, w512_exp_s, w512_row_s, use_pool_ypart=False)
 
-    def _body_256(_i):
-        _run_block(2, hc256, True)
+        nisa.memset(blk_i, value=0)
+        r_n512 = nisa.register_alloc()
+        nisa.register_load(r_n512, n512_tot[0:1, 0:1])
+        nl.fori_loop(0, r_n512, _body_512)
+
+    if use_b256:
+        def _body_256(_i):
+            _run_block(2, hc256, True, w256_exp_s, w256_row_s, use_pool_ypart=b256_in_pool)
+
+        nisa.memset(blk_i, value=0)
+        r_n256 = nisa.register_alloc()
+        nisa.register_load(r_n256, n256_tot[0:1, 0:1])
+        nl.fori_loop(0, r_n256, _body_256)
 
     def _body_128(_i):
-        _run_block(1, hc128, False)
+        _run_block(1, hc128, False, w128_exp_s, w128_row_s, use_pool_ypart=False)
 
-    # --- Expert-major loop over e = 0 .. E-1 ---
-    e_reg = nisa.register_alloc(E)
+    nisa.memset(blk_i, value=0)
+    r_n128 = nisa.register_alloc()
+    nisa.register_load(r_n128, n128_tot[0:1, 0:1])
+    nl.fori_loop(0, r_n128, _body_128)
 
-    def _expert_loop(_e):
-        nisa.dma_copy(
-            dst=cnt_sb.ap(pattern=[[1, 1], [1, 1]]),
-            src=cnt_hbm.ap(pattern=[[1, 1], [1, 1]], scalar_offset=cur, indirect_dim=0),
-            oob_mode=nisa.oob_mode.error,
-        )
-        # nt = ceil(cnt / 128) = (cnt + 127) >> 7 (two separate ops so int32 stays integer)
-        nisa.tensor_scalar(dst=nt_sb, data=cnt_sb, op0=nl.add, operand0=P - 1)
-        nisa.tensor_scalar(dst=nt_sb, data=nt_sb, op0=nl.right_shift, operand0=7)
-        # Starting tile row in tok_tiles = cur * n_tiles_per_e
-        nisa.tensor_scalar(dst=tile_row, data=cur, op0=nl.multiply, operand0=n_tiles_per_e)
-
-        if use_b512:
-            # Decompose nt into B=512 (4 tiles), B=256 (2 tiles), B=128 (1 tile):
-            #   q = nt >> 2, r = nt & 3
-            #   n512 = q + (r == 3), n256 = (r == 2), n128 = (r == 1)
-            nisa.tensor_scalar(dst=q_sb, data=nt_sb, op0=nl.right_shift, operand0=2)
-            nisa.tensor_scalar(dst=r_sb, data=nt_sb, op0=nl.bitwise_and, operand0=3)
-            nisa.tensor_scalar(dst=n512_sb, data=r_sb, op0=nl.equal, operand0=3)
-            nisa.tensor_tensor(dst=n512_sb, data1=q_sb, data2=n512_sb, op=nl.add)
-            nisa.tensor_scalar(dst=n256_sb, data=r_sb, op0=nl.equal, operand0=2)
-            nisa.tensor_scalar(dst=n128_sb, data=r_sb, op0=nl.equal, operand0=1)
-
-            r_512 = nisa.register_alloc()
-            r_256 = nisa.register_alloc()
-            r_128 = nisa.register_alloc()
-            nisa.register_load(r_512, n512_sb[0:1, 0:1])
-            nisa.register_load(r_256, n256_sb[0:1, 0:1])
-            nisa.register_load(r_128, n128_sb[0:1, 0:1])
-
-            nl.fori_loop(0, r_512, _body_512)
-            nl.fori_loop(0, r_256, _body_256)
-            nl.fori_loop(0, r_128, _body_128)
-        elif use_b256:
-            # Decompose nt into B=256 (2 tiles) and B=128 (1 tile).
-            nisa.tensor_scalar(dst=n256_sb, data=nt_sb, op0=nl.right_shift, operand0=1)
-            nisa.tensor_scalar(dst=n128_sb, data=nt_sb, op0=nl.bitwise_and, operand0=1)
-
-            r_256 = nisa.register_alloc()
-            r_128 = nisa.register_alloc()
-            nisa.register_load(r_256, n256_sb[0:1, 0:1])
-            nisa.register_load(r_128, n128_sb[0:1, 0:1])
-
-            nl.fori_loop(0, r_256, _body_256)
-            nl.fori_loop(0, r_128, _body_128)
-        else:
-            r_128 = nisa.register_alloc()
-            nisa.register_load(r_128, nt_sb[0:1, 0:1])
-            nl.fori_loop(0, r_128, _body_128)
-
-        # All blocks of expert `cur` have disjoint token IDs; barrier once between experts.
-        nisa.core_barrier(output, (0, 1))
-        nisa.tensor_scalar(dst=cur, data=cur, op0=nl.add, operand0=1)
-        nisa.core_barrier(cur, (0, 1))
-
-    nl.fori_loop(0, e_reg, _expert_loop)
     return output
