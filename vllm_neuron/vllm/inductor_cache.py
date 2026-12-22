@@ -298,6 +298,9 @@ def _model_graph_switches() -> dict[str, str]:
     ):
         if os.environ.get(name, "1") != "1":  # on by default
             switches[name] = "0"
+    mx4_verify_chunk = os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "").strip()
+    if mx4_verify_chunk not in ("", "0"):
+        switches["VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T"] = mx4_verify_chunk
     for name, default in (
         # the stored format of the routed expert weights: another parameter dtype
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),

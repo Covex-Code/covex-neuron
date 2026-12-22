@@ -49,6 +49,25 @@ _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
 # VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1: opt-in 1D block-diagonal Post-Matmul Block
 # Scaling decode kernels (kernels/moe_tkg_mx_opt.py) when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
 _MXFP4_POST_SCALE = os.environ.get("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "0") == "1"
+
+
+def _parse_mxfp4_verify_chunk_t(raw: str) -> int:
+    """Parse ``VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T``: ``0`` (off, 32-token chunks) or ``1|2|4|8`` (single-pass)."""
+    val = raw.strip()
+    if val in ("", "0"):
+        return 0
+    if val in ("1", "2", "4", "8"):
+        return int(val)
+    raise ValueError(
+        f"VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T must be 0 (off) or one of 1, 2, 4, 8; got {raw!r}"
+    )
+
+
+# VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T in {1, 2, 4, 8}: run 33..128 verify rows in a single
+# ergo_moe_tkg_mx_pm_fused_kernel pass (instead of 32-token chunks) when MXFP4_POST_SCALE=1.
+_MXFP4_VERIFY_CHUNK_T = _parse_mxfp4_verify_chunk_t(
+    os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "0")
+)
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # Single-pass decode kernel for 33..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
@@ -252,6 +271,7 @@ class ErgoMoE(nn.Module):
         self.dtype = config.torch_dtype
         self.experts_mxfp4 = _EXPERTS_MXFP4
         self.mxfp4_post_scale = _MXFP4_POST_SCALE
+        self.mxfp4_verify_chunk_t = _MXFP4_VERIFY_CHUNK_T
         self.load_stats: dict = {}
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
@@ -407,19 +427,48 @@ class ErgoMoE(nn.Module):
         )
         return out[0] if isinstance(out, (tuple, list)) else out
 
+    def _routed_tkg_mx_pm_fused(
+        self, x: torch.Tensor, comb: torch.Tensor, chunk_t: int
+    ) -> torch.Tensor:
+        """Token-selective 1D post-matmul block-scaling MXFP4 decode in one pass. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg_mx_opt import (
+            build_decode_chunks_torch,
+            ergo_moe_tkg_mx_pm_fused_kernel,
+        )
+
+        chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
+        out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
+            x=x,
+            chunk_exp=chunk_exp,
+            chunk_tok=chunk_tok,
+            chunk_aff=chunk_aff,
+            num_chunks=num_chunks,
+            up_codes=self.up_codes,
+            up_sc=self.up_sc,
+            dn_codes=self.dn_codes,
+            dn_sc=self.dn_sc,
+            expert_norm=self.expert_norm,
+            eps=self.eps,
+            dge="auto",
+            nbuf=4,
+            nconv=2,
+            scalar_scale=True,
+            tile_mode="1d",
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        return out.float()
+
     def _routed_tkg_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         T = x.shape[0]
         if self.mxfp4_post_scale:
-            from .kernels.moe_tkg_mx_opt import (
-                build_decode_chunks_torch,
-                ergo_moe_tkg_mx_pm_fused_kernel,
-                ergo_moe_tkg_mx_pm_kernel,
-            )
-
             if T in (1, 2, 4):
+                from .kernels.moe_tkg_mx_opt import ergo_moe_tkg_mx_pm_kernel
+
                 active = (comb != 0).any(dim=0)                                   # [El]
                 El = active.shape[0]
                 key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
@@ -438,27 +487,7 @@ class ErgoMoE(nn.Module):
                 return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
 
             chunk_t = 2 if T <= 8 else 4
-            chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
-            out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
-                x=x,
-                chunk_exp=chunk_exp,
-                chunk_tok=chunk_tok,
-                chunk_aff=chunk_aff,
-                num_chunks=num_chunks,
-                up_codes=self.up_codes,
-                up_sc=self.up_sc,
-                dn_codes=self.dn_codes,
-                dn_sc=self.dn_sc,
-                expert_norm=self.expert_norm,
-                eps=self.eps,
-                dge="auto",
-                nbuf=4,
-                nconv=2,
-                scalar_scale=True,
-                tile_mode="1d",
-            )
-            out = out[0] if isinstance(out, (tuple, list)) else out
-            return out.float()
+            return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=chunk_t)
         from .kernels.moe_tkg_mx import ergo_moe_tkg_mx_kernel
 
         active = (comb != 0).any(dim=0)                                   # [El]
@@ -589,13 +618,15 @@ class ErgoMoE(nn.Module):
 
         path = moe_path(x.shape[0], _REFERENCE)
         if self.experts_mxfp4:
-            if path == "blocksparse":
+            if path == "reference":
+                return self._routed_reference_mx(x, comb)
+            if x.shape[0] >= _PREFILL_MIN_T:
                 return self._routed_blocksparse_mx(x, comb)
-            if path == "tkg":
+            if x.shape[0] <= _TKG_MAX_T:
                 return self._routed_tkg_mx(x, comb)
-            if path == "tkg_chunks":
-                return self._routed_tkg_mx_chunks(x, comb)
-            return self._routed_reference_mx(x, comb)
+            if self.mxfp4_post_scale and self.mxfp4_verify_chunk_t:
+                return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=self.mxfp4_verify_chunk_t)
+            return self._routed_tkg_mx_chunks(x, comb)
         if path == "compacted":
             return self._routed_compacted(x, comb)
         if path == "tkg_rows":

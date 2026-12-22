@@ -356,7 +356,16 @@ def test_tkg_pm_keeps_far_blocks_bit_exact():
             assert np.array_equal(out[s, 1, t], want), (t, s)
 
 
-@pytest.mark.parametrize("T,Tm,H,I", [(1, 1, 2048, 2048), (32, 2, 8192, 4096), (32, 4, 8192, 4096)])
+@pytest.mark.parametrize(
+    "T,Tm,H,I",
+    [
+        (1, 1, 2048, 2048),
+        (32, 2, 8192, 4096),
+        (32, 4, 8192, 4096),
+        (64, 4, 2048, 2048),
+        (64, 8, 2048, 2048),
+    ],
+)
 def test_tkg_pm_fused_matches_reference(T, Tm, H, I):
     E = 4
     cu, su, cd, sd = _mx_experts(E, H, I, seed=200 + T + Tm)
@@ -368,11 +377,11 @@ def test_tkg_pm_fused_matches_reference(T, Tm, H, I):
     if T == 1:
         comb[0, 1], comb[0, 3] = 0.625, 0.375
     else:
-        for t in [0, 3, 5, 11, 19, 31]:
+        for t in [t0 for t0 in (0, 3, 5, 11, 19, 31, 33, 41, 47, 52, 58, 63) if t0 < T]:
             comb[t, 0] = 0.4
-        for t in [3, 14]:
+        for t in [t0 for t0 in (3, 14, 35, 44, 60) if t0 < T]:
             comb[t, 1] = 0.35
-        for t in [0, 7, 14, 29]:
+        for t in [t0 for t0 in (0, 7, 14, 29, 41, 55) if t0 < T]:
             comb[t, 3] = 0.25
     ce, ct, ca, nc = build_decode_chunks_torch(comb, chunk_t=Tm)
     out = np.asarray(
