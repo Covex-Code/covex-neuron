@@ -218,16 +218,22 @@ def expert_ffn(
 # ---------------------------------------------------------------------------
 
 
-def _ep_rows(slice_obj, rank: int, n: int) -> torch.Tensor:
-    return slice_obj[rank * n : (rank + 1) * n]
+def _ep_rows(slice_obj, rank: int, n: int, perm: list[int] | None = None) -> torch.Tensor:
+    base = rank * n
+    if perm is None:
+        return slice_obj[base : base + n]
+    # Slice one expert at a time so both PySafeSlice (safetensors) and torch.Tensor work identically.
+    return torch.stack([slice_obj[e : e + 1].squeeze(0) for e in perm[base : base + n]], dim=0)
 
 
-def _expert_fp8_loader(n_local: int, stats: dict, fmt: str) -> SafetensorsWeightLoader:
+def _expert_fp8_loader(
+    n_local: int, stats: dict, fmt: str, perm: list[int] | None = None
+) -> SafetensorsWeightLoader:
     """[blocks, scales] -> FP8 ``[n_local, in, out]`` (transposed for ``x @ W``)."""
 
     def transform(slices, rank):
-        blocks = _ep_rows(slices[0], rank, n_local)
-        scales = _ep_rows(slices[1], rank, n_local)
+        blocks = _ep_rows(slices[0], rank, n_local, perm)
+        scales = _ep_rows(slices[1], rank, n_local, perm)
         out = []
         for e in range(n_local):  # one expert at a time keeps host memory small
             w, _, n_clamped = mxfp4_to_fp8_rows(blocks[e], scales[e], fmt)
@@ -238,56 +244,66 @@ def _expert_fp8_loader(n_local: int, stats: dict, fmt: str) -> SafetensorsWeight
     return SafetensorsWeightLoader(transform=transform)
 
 
-def _expert_scale_loader(n_local: int, fmt: str) -> SafetensorsWeightLoader:
+def _expert_scale_loader(
+    n_local: int, fmt: str, perm: list[int] | None = None
+) -> SafetensorsWeightLoader:
     """scales -> fp32 ``[n_local, out]`` row scale ``2 ** (max(s) - max_shift - 127)``."""
 
     def transform(slices, rank):
-        s = _ep_rows(slices[0], rank, n_local).to(torch.int32)
+        s = _ep_rows(slices[0], rank, n_local, perm).to(torch.int32)
         S = s.amax(dim=-1) - max_shift(fmt)
         return torch.exp2((S - 127).to(torch.float32))
 
     return SafetensorsWeightLoader(transform=transform)
 
 
-def _expert_mx4_codes_loader(n_local: int, n_shards: int) -> SafetensorsWeightLoader:
+def _expert_mx4_codes_loader(
+    n_local: int, n_shards: int, perm: list[int] | None = None
+) -> SafetensorsWeightLoader:
     """[blocks] -> uint8 packed MXFP4 codes (``mx4.pack_expert_codes``), one expert at a time."""
 
     def transform(slices, rank):
         blocks = slices[0]
         base = rank * n_local
+        idxs = perm[base : base + n_local] if perm is not None else range(base, base + n_local)
         return torch.stack(
             [
-                mx4.pack_expert_codes(blocks[base + e : base + e + 1].squeeze(0), n_shards=n_shards)
-                for e in range(n_local)
+                mx4.pack_expert_codes(blocks[e : e + 1].squeeze(0), n_shards=n_shards)
+                for e in idxs
             ]
         )
 
     return SafetensorsWeightLoader(transform=transform)
 
 
-def _expert_mx4_scale_loader(n_local: int, n_shards: int) -> SafetensorsWeightLoader:
+def _expert_mx4_scale_loader(
+    n_local: int, n_shards: int, perm: list[int] | None = None
+) -> SafetensorsWeightLoader:
     """[blocks, scales] -> uint8 validated E8M0 scales (``mx4.pack_expert_scales``), one expert at a time."""
 
     def transform(slices, rank):
         blocks, scales = slices[0], slices[1]
         base = rank * n_local
+        idxs = perm[base : base + n_local] if perm is not None else range(base, base + n_local)
         return torch.stack(
             [
                 mx4.pack_expert_scales(
-                    blocks[base + e : base + e + 1].squeeze(0),
-                    scales[base + e : base + e + 1].squeeze(0),
+                    blocks[e : e + 1].squeeze(0),
+                    scales[e : e + 1].squeeze(0),
                     n_shards=n_shards,
                 )
-                for e in range(n_local)
+                for e in idxs
             ]
         )
 
     return SafetensorsWeightLoader(transform=transform)
 
 
-def _ep_loader(n_local: int, dtype: torch.dtype) -> SafetensorsWeightLoader:
+def _ep_loader(
+    n_local: int, dtype: torch.dtype, perm: list[int] | None = None
+) -> SafetensorsWeightLoader:
     return SafetensorsWeightLoader(
-        transform=lambda slices, rank: _ep_rows(slices[0], rank, n_local).to(dtype)
+        transform=lambda slices, rank: _ep_rows(slices[0], rank, n_local, perm).to(dtype)
     )
 
 
@@ -297,7 +313,7 @@ def _ep_loader(n_local: int, dtype: torch.dtype) -> SafetensorsWeightLoader:
 
 
 class ErgoMoE(nn.Module):
-    def __init__(self, config: ErgoConfig):
+    def __init__(self, config: ErgoConfig, layer_idx: int | None = None):
         super().__init__()
         self.tp_group = get_tp_group()
         tp = self.tp_group.world_size
@@ -305,6 +321,7 @@ class ErgoMoE(nn.Module):
         Is = config.shared_intermediate_size
         assert E % tp == 0, f"{E} experts do not split over {tp} cores"
         assert Is % tp == 0
+        self.layer_idx = layer_idx
         self.num_experts = E
         self.num_local = El = E // tp
         self.top_k = config.num_experts_per_tok
@@ -317,9 +334,32 @@ class ErgoMoE(nn.Module):
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
 
+        # Optional offline per-layer hot-expert rank-load-balancing permutation
+        # (VLLM_NEURON_ERGO_EXPERT_PERM_PATH; off by default, 100% bit-exact).
+        self.expert_perm: list[int] | None = None
+        from .expert_placement import expert_perm_path, load_layer_expert_permutation
+
+        perm_path = expert_perm_path()
+        if perm_path is not None:
+            self.expert_perm = load_layer_expert_permutation(perm_path, layer_idx, E)
+
         # Router: gate_kernel is stored (in, out) = [H, E].
         self.router_weight = nn.Parameter(torch.empty(H, E, dtype=self.dtype))
         self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
+        if self.expert_perm is not None:
+            perm_idx = list(self.expert_perm)
+            set_weight_loader(
+                self.router_weight,
+                SafetensorsWeightLoader(
+                    transform=lambda slices, _rank, _p=perm_idx: slices[0][:][:, _p].contiguous()
+                ),
+            )
+            set_weight_loader(
+                self.router_bias,
+                SafetensorsWeightLoader(
+                    transform=lambda slices, _rank, _p=perm_idx: slices[0][:][_p].contiguous()
+                ),
+            )
 
         # Routed experts, this core's slice.
         if self.experts_mxfp4:
@@ -340,24 +380,24 @@ class ErgoMoE(nn.Module):
                 torch.empty(El, I // mx4.MX_BLOCK, H, dtype=torch.uint8),
                 requires_grad=False,
             )
-            set_weight_loader(self.up_codes, _expert_mx4_codes_loader(El, n_shards=_MX_SHARDS))
-            set_weight_loader(self.up_sc, _expert_mx4_scale_loader(El, n_shards=_MX_SHARDS))
-            set_weight_loader(self.dn_codes, _expert_mx4_codes_loader(El, n_shards=1))
-            set_weight_loader(self.dn_sc, _expert_mx4_scale_loader(El, n_shards=1))
+            set_weight_loader(self.up_codes, _expert_mx4_codes_loader(El, n_shards=_MX_SHARDS, perm=self.expert_perm))
+            set_weight_loader(self.up_sc, _expert_mx4_scale_loader(El, n_shards=_MX_SHARDS, perm=self.expert_perm))
+            set_weight_loader(self.dn_codes, _expert_mx4_codes_loader(El, n_shards=1, perm=self.expert_perm))
+            set_weight_loader(self.dn_sc, _expert_mx4_scale_loader(El, n_shards=1, perm=self.expert_perm))
         else:
             self.up_weight = nn.Parameter(torch.empty(El, H, I, dtype=fp8))
             self.up_scale = nn.Parameter(torch.empty(El, I, dtype=torch.float32))
             self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
             self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
-            set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats, fmt))
-            set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats, fmt))
-            set_weight_loader(self.up_scale, _expert_scale_loader(El, fmt))
-            set_weight_loader(self.down_scale, _expert_scale_loader(El, fmt))
+            set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats, fmt, perm=self.expert_perm))
+            set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats, fmt, perm=self.expert_perm))
+            set_weight_loader(self.up_scale, _expert_scale_loader(El, fmt, perm=self.expert_perm))
+            set_weight_loader(self.down_scale, _expert_scale_loader(El, fmt, perm=self.expert_perm))
         # Pre-packed [El, 2, I] scale for prefill CTE kernel (slot 0 = 0, slot 1 = up_scale);
         # populated after weight load so prefill avoids 63x runtime 196 KB concatenates.
         self.register_buffer("up_scale_cte", None, persistent=False)
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
-        set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
+        set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32, perm=self.expert_perm))
 
         # Shared expert: stored (in, out); TP over the intermediate dim.
         n = Is // tp

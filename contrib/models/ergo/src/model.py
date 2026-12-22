@@ -342,7 +342,7 @@ class ErgoDecoderLayer(nn.Module):
         self.fp32_collectives = envs.VLLM_NEURON_ERGO_FP32_COLLECTIVES
         self.self_attn = ErgoAttention(config, layer_idx)
         self.dense = config.is_dense(layer_idx)
-        self.mlp = ErgoDenseMLP(config) if self.dense else ErgoMoE(config)
+        self.mlp = ErgoDenseMLP(config) if self.dense else ErgoMoE(config, layer_idx=layer_idx)
         self.input_layernorm = ErgoRMSNorm(H, eps)
         self.post_attention_layernorm = ErgoRMSNorm(H, eps)
         self.pre_feedforward_layernorm = ErgoRMSNorm(H, eps)
@@ -974,6 +974,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         )
         if _moe._EXPERTS_MXFP4:
             tag += "_mx4"
+        from .expert_placement import expert_perm_path, permutation_file_fingerprint
+
+        perm_path = expert_perm_path()
+        if perm_path is not None:
+            tag += f"_perm{permutation_file_fingerprint(perm_path)}"
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
 
     def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:

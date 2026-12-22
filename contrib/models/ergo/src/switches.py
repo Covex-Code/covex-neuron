@@ -135,6 +135,11 @@ SWITCHES: dict[str, Switch] = {
         evidence="A directory for the converted weights; the cache tag already carries the layer count, "
         "the layout version, the expert FP8 format and the embedding dtype (model.py).",
     ),
+    _E + "EXPERT_PERM_PATH": Switch(
+        "unset", "host", SETTINGS, read_in="expert_placement.py",
+        evidence="Load-time per-layer bijection on expert ownership (permutes router columns and EP expert "
+        "slices); graph shapes, dtypes and ops are unchanged, and the shard-cache tag hashes the file.",
+    ),
     # --- other VLLM_NEURON_* names that the Ergo source reads or names ---
     _P + "DECODE_OPT_LEVEL": _graph(
         "unset", "3", "decode_opt.py",
