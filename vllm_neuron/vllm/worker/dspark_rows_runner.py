@@ -42,6 +42,10 @@ class DSparkRowsRunnerMixin:
 
     # The layout of the step being prepared (None on every other step); read by the attention metadata builder.
     _rows_step: dspark_rows.RowLayout | None = None
+    _row_layout_cache: dict[tuple, dspark_rows.RowLayout] | None = None
+    _row_valid_mask_cache: dict[tuple, torch.Tensor] | None = None
+    _row_draft_src_cache: dict[tuple, torch.Tensor] | None = None
+    _rows_spec_dev_cache: dict[tuple, tuple[torch.Tensor, ...]] | None = None
 
     def _rows_graphs_cfg(self) -> tuple[int, ...]:
         """The listed verify row counts, or () when the switch is off (or the method is not DSpark)."""
@@ -100,7 +104,22 @@ class DSparkRowsRunnerMixin:
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "
                 f"than the largest of {dspark_rows.ENV}={bmap or graphs}"
             )
-        self._rows_step = dspark_rows.build_layout(drafts.tolist(), padded_num_reqs, graph)
+        drafts_list = drafts.tolist()
+        if envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            store = getattr(self, "_row_layout_cache", None)
+            if store is None:
+                store = self._row_layout_cache = {}
+            key = (padded_num_reqs, graph, tuple(drafts_list))
+            layout = store.get(key)
+            if layout is None:
+                if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                    store.clear()
+                layout = store[key] = dspark_rows.build_layout(
+                    drafts_list, padded_num_reqs, graph
+                )
+            self._rows_step = layout
+        else:
+            self._rows_step = dspark_rows.build_layout(drafts_list, padded_num_reqs, graph)
         return self._rows_step
 
     def _rows_pad_slot_mapping(self, layout: dspark_rows.RowLayout, null_block_id: int) -> int:
@@ -214,6 +233,58 @@ class DSparkRowsRunnerMixin:
         """Flat gather index ``[graph_rows]`` int64 into ``[padded_reqs, 1 + K]`` async draft future."""
         return torch.from_numpy(layout.draft_source_indices(self._rows_k())).to(device)
 
+    def _rows_draft_src_for(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
+        """Cached device ``row_draft_src`` for ``layout`` when ``VLLM_NEURON_SPEC_PREP_CACHE`` is on."""
+        if not envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            return self._rows_draft_src_tensor(layout, device)
+        store = getattr(self, "_row_draft_src_cache", None)
+        if store is None:
+            store = self._row_draft_src_cache = {}
+        key = (
+            str(device),
+            layout.graph_rows,
+            layout.padded_reqs,
+            self._rows_k(),
+            layout.num_draft.tobytes(),
+        )
+        tensor = store.get(key)
+        if tensor is None:
+            if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                store.clear()
+            tensor = store[key] = self._rows_draft_src_tensor(layout, device)
+        return tensor
+
+    def _rows_spec_device_tensors(
+        self, layout: dspark_rows.RowLayout, device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cached 5-tuple of distinct device tensors for ``SpecDecodeMetadata`` of a row-budget step.
+
+        Returns ``(cu_num_draft_tokens, cu_num_sampled_tokens, target_logits_indices,
+        bonus_logits_indices, logits_indices)`` on ``device``. Every element is a distinct
+        ``torch.Tensor`` object and a pure read-only function of ``layout``.
+        """
+        store = getattr(self, "_rows_spec_dev_cache", None)
+        if store is None:
+            store = self._rows_spec_dev_cache = {}
+        key = (
+            str(device),
+            layout.graph_rows,
+            layout.padded_reqs,
+            layout.num_draft.tobytes(),
+        )
+        entry = store.get(key)
+        if entry is None:
+            if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                store.clear()
+            entry = store[key] = (
+                torch.from_numpy(layout.cu_draft.astype(np.int64)).to(device),
+                torch.from_numpy(layout.cu_sampled.astype(np.int64)).to(device),
+                torch.from_numpy(layout.target.astype(np.int64)).to(device),
+                torch.from_numpy(layout.bonus.astype(np.int64)).to(device),
+                torch.arange(layout.graph_rows, dtype=torch.int64).to(device),
+            )
+        return entry
+
     def _rows_replicate_params(
         self, per_seq_params: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
     ) -> torch.Tensor | None:
@@ -221,7 +292,13 @@ class DSparkRowsRunnerMixin:
         layout = getattr(spec_decode_metadata, "rows_layout", None)
         if layout is None:
             return None
-        idx = torch.from_numpy(layout.row_req.astype(np.int64)).to(per_seq_params.device)
+        idx: torch.Tensor | None = None
+        if envs.VLLM_NEURON_SPEC_PREP_CACHE and self._rows_step is layout:
+            idx = self._rows_row_req_for(
+                layout.graph_rows, per_seq_params.device, group_id="sampling_params"
+            )
+        if idx is None:
+            idx = torch.from_numpy(layout.row_req.astype(np.int64)).to(per_seq_params.device)
         return per_seq_params.index_select(0, idx)
 
     def _rows_graph_pairs(self, buckets, max_num_seqs: int) -> list[tuple[int, int]]:

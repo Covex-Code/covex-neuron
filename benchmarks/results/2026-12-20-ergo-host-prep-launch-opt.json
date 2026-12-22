@@ -1,0 +1,172 @@
+{
+  "date": "2026-12-20",
+  "model": "Amazon-FMR/Ergo",
+  "draft_model": "Amazon-FMR/Ergo-dspark",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "Covex-Code/covex-neuron",
+  "base_main_commit_sha": "baefbb0",
+  "measured_commit_sha": "70156905ac3b77310d9b57126886a4cf2d70c753",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "python": "3.12.3",
+  "change": {
+    "summary": "Enable VLLM_NEURON_SWA_TABLE_ON_DEMAND under --async-scheduling and extend VLLM_NEURON_SPEC_PREP_CACHE to steady-state row-layout, SamplingParams, forward/draft launch, and DSpark ring_slots tensors",
+    "env_vars": [
+      "VLLM_NEURON_SWA_TABLE_ON_DEMAND=1",
+      "VLLM_NEURON_SPEC_PREP_CACHE=1"
+    ]
+  },
+  "same_instance_ab": true,
+  "identical_compiled_neffs": true,
+  "leg2_warm_restore_s": 345,
+  "status": "internal, unofficial; same-instance paired A/B on exact dstack-r21 switches, not a 6-point AgentX headline curve promotion",
+  "workloads": {
+    "c1_64k": {
+      "concurrency": 1,
+      "mean_prompt_tokens": 64036,
+      "errors": {"baseline": 0, "candidate": 0},
+      "steady_itl_ms": {
+        "p50": {"baseline": 116.95, "candidate": 116.28, "change_pct": -0.58},
+        "p90": {"baseline": 116.98, "candidate": 116.45, "change_pct": -0.45}
+      },
+      "host_trace_64_ranks": {
+        "prepare_ms_mean_p50": {"baseline": 5.78, "candidate": 2.75, "change_pct": -52.3},
+        "prepare_ms_max_p90": {"baseline": 22.73, "candidate": 4.43, "change_pct": -80.5},
+        "forward_ms_mean_p50": {"baseline": 13.28, "candidate": 10.91, "change_pct": -17.8},
+        "total_ms_mean_p50": {"baseline": 27.64, "candidate": 22.46, "change_pct": -18.7},
+        "total_ms_max_p50": {"baseline": 30.41, "candidate": 24.75, "change_pct": -18.6}
+      }
+    },
+    "c1_196k": {
+      "concurrency": 1,
+      "mean_prompt_tokens": 196036,
+      "errors": {"baseline": 0, "candidate": 0},
+      "steady_itl_ms": {
+        "p50": {"baseline": 122.75, "candidate": 120.06, "change_pct": -2.19},
+        "p90": {"baseline": 122.75, "candidate": 120.06, "change_pct": -2.19}
+      },
+      "host_trace_64_ranks": {
+        "prepare_ms_mean_p50": {"baseline": 5.98, "candidate": 2.79, "change_pct": -53.3},
+        "prepare_ms_max_p90": {"baseline": 28.51, "candidate": 4.49, "change_pct": -84.3},
+        "forward_ms_mean_p50": {"baseline": 13.38, "candidate": 11.08, "change_pct": -17.2},
+        "total_ms_mean_p50": {"baseline": 27.89, "candidate": 22.02, "change_pct": -21.0},
+        "total_ms_max_p50": {"baseline": 30.60, "candidate": 25.60, "change_pct": -16.3}
+      }
+    },
+    "c8_48k": {
+      "concurrency": 8,
+      "mean_prompt_tokens": 48036,
+      "errors": {"baseline": 0, "candidate": 0},
+      "steady_itl_ms": {
+        "p50": {"baseline": 192.31, "candidate": 191.64, "change_pct": -0.35},
+        "p90": {"baseline": 193.38, "candidate": 192.30, "change_pct": -0.56}
+      },
+      "host_trace_rank0_p50_ms": {
+        "prepare_ms": {"baseline": 20.17, "candidate": 3.56, "change_pct": -82.4},
+        "forward_ms": {"baseline": 12.07, "candidate": 7.57, "change_pct": -37.3},
+        "total_ms": {"baseline": 35.67, "candidate": 13.17, "change_pct": -63.1}
+      },
+      "host_trace_64_ranks": {
+        "prepare_ms_mean_p50": {"baseline": 20.00, "candidate": 3.91, "change_pct": -80.4},
+        "prepare_ms_max_p90": {"baseline": 26.76, "candidate": 4.95, "change_pct": -81.5},
+        "forward_ms_mean_p50": {"baseline": 13.43, "candidate": 10.04, "change_pct": -25.2},
+        "total_ms_mean_p50": {"baseline": 36.08, "candidate": 16.20, "change_pct": -55.1},
+        "total_ms_max_p50": {"baseline": 42.48, "candidate": 19.62, "change_pct": -53.8}
+      }
+    },
+    "c24_32k": {
+      "concurrency": 24,
+      "mean_prompt_tokens": 32036,
+      "errors": {"baseline": 0, "candidate": 0},
+      "steady_itl_ms": {
+        "p50": {"baseline": 211.51, "candidate": 211.19, "change_pct": -0.15},
+        "p90": {"baseline": 212.55, "candidate": 211.67, "change_pct": -0.41}
+      },
+      "host_trace_rank0_p50_ms": {
+        "prepare_ms": {"baseline": 21.26, "candidate": 5.19, "change_pct": -75.6},
+        "forward_ms": {"baseline": 10.97, "candidate": 11.00, "change_pct": 0.3},
+        "total_ms": {"baseline": 35.01, "candidate": 19.09, "change_pct": -45.5}
+      },
+      "host_trace_64_ranks": {
+        "prepare_ms_mean_p50": {"baseline": 20.93, "candidate": 5.11, "change_pct": -75.6},
+        "prepare_ms_max_p90": {"baseline": 29.00, "candidate": 6.19, "change_pct": -78.7},
+        "forward_ms_mean_p50": {"baseline": 13.71, "candidate": 11.61, "change_pct": -15.3},
+        "total_ms_mean_p50": {"baseline": 37.92, "candidate": 19.39, "change_pct": -48.9},
+        "total_ms_max_p50": {"baseline": 41.78, "candidate": 22.23, "change_pct": -46.8}
+      }
+    },
+    "c1_64k_post": {
+      "concurrency": 1,
+      "mean_prompt_tokens": 64036,
+      "errors": {"baseline": 0, "candidate": 0},
+      "steady_itl_ms": {
+        "p50": {"baseline": 117.75, "candidate": 116.61, "change_pct": -0.97},
+        "p90": {"baseline": 117.82, "candidate": 116.90, "change_pct": -0.78}
+      },
+      "host_trace_64_ranks": {
+        "prepare_ms_mean_p50": {"baseline": 6.39, "candidate": 2.78, "change_pct": -56.6},
+        "prepare_ms_max_p90": {"baseline": 23.69, "candidate": 4.44, "change_pct": -81.3},
+        "forward_ms_mean_p50": {"baseline": 14.04, "candidate": 10.98, "change_pct": -21.8},
+        "total_ms_mean_p50": {"baseline": 28.95, "candidate": 22.55, "change_pct": -22.1},
+        "total_ms_max_p50": {"baseline": 31.56, "candidate": 24.41, "change_pct": -22.7}
+      }
+    }
+  },
+  "transition_sync_decode_steps_rank0_p50_ms": {
+    "prepare_ms": {"baseline": 26.73, "candidate": 7.08, "change_pct": -73.5},
+    "forward_ms": {"baseline": 10.25, "candidate": 8.74, "change_pct": -14.7},
+    "total_ms": {"baseline": 227.72, "candidate": 207.47, "change_pct": -8.89},
+    "sample_count": {"baseline": 110, "candidate": 904}
+  },
+  "host_prep_verify_xeon_async": {
+    "ctx60k_c1": {"mean_ms": {"baseline": 4.98, "candidate": 0.85, "speedup": 5.9}, "h2d_mb": {"baseline": 3.41, "candidate": 0.01}},
+    "ctx60k_c8": {"mean_ms": {"baseline": 11.12, "candidate": 1.03, "speedup": 10.8}, "h2d_mb": {"baseline": 12.00, "candidate": 0.05}},
+    "ctx60k_c24": {"mean_ms": {"baseline": 11.19, "candidate": 1.12, "speedup": 10.0}, "h2d_mb": {"baseline": 12.69, "candidate": 0.10}},
+    "ctx200k_c1": {"mean_ms": {"baseline": 4.57, "candidate": 0.86, "speedup": 5.3}, "h2d_mb": {"baseline": 3.41, "candidate": 0.01}},
+    "ctx200k_c8": {"mean_ms": {"baseline": 10.43, "candidate": 1.04, "speedup": 10.0}, "h2d_mb": {"baseline": 12.01, "candidate": 0.05}},
+    "ctx200k_c24": {"mean_ms": {"baseline": 11.64, "candidate": 1.22, "speedup": 9.5}, "h2d_mb": {"baseline": 12.69, "candidate": 0.11}}
+  },
+  "accuracy": {
+    "short_greedy_12": {
+      "exact_match": 12,
+      "total": 12
+    },
+    "passkey_36k": {
+      "baseline": {"ok": 3, "total": 3, "pass": true},
+      "candidate": {"ok": 3, "total": 3, "pass": true}
+    },
+    "echo_28k": {
+      "baseline": {"exact": true, "chars": 1201},
+      "candidate": {"exact": true, "chars": 1201}
+    },
+    "mixed_sampling_check": {
+      "baseline": {"ok": 8, "total": 8, "errors": 0, "greedy_in_mixed_ok": true},
+      "candidate": {"ok": 8, "total": 8, "errors": 0, "greedy_in_mixed_ok": true}
+    },
+    "gsm8k_nothink_128_parity": {
+      "baseline": {"accuracy": 0.960938, "correct": 123, "total": 128, "errors": 0, "wall_s": 84.84},
+      "candidate": {"accuracy": 0.960938, "correct": 123, "total": 128, "errors": 0},
+      "pred_agreement": {"same_pred": 126, "total": 128, "both_correct": 122}
+    },
+    "gsm8k_nothink_full_1319": {
+      "candidate": {"accuracy": 0.942381, "correct": 1243, "total": 1319, "errors": 0, "wall_s": 833.44, "q_per_s": 1.583}
+    }
+  },
+  "unit_tests": {
+    "suites": 8,
+    "passed": 145,
+    "failed": 0,
+    "wall_s": 11.67
+  }
+}

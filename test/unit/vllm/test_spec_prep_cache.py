@@ -567,57 +567,151 @@ def test_on_demand_prefill_gets_the_table_as_it_is_now(monkeypatch, cache):
         twin.advance(rid, int(-twin.on.r.input_batch.num_computed_tokens_cpu[0]) % 256)
 
 
-def test_on_demand_active_with_async_spec_decode_and_correction_matches(monkeypatch):
-    """Async spec decode corrects slots via trimmed block_table_tensor + swa_kv_pos_offset,
-    so VLLM_NEURON_SWA_TABLE_ON_DEMAND=1 stays active and produces bit-exact corrected slots
-    even when full_block_table_tensor is filled with -1 and all K previous drafts are rejected.
-    """
+def test_on_demand_under_async_spec_decode_matches_full_table_correction(monkeypatch):
+    """Under async spec decode, on-demand SWA skips whole-table uploads and produces bit-exact
+    corrected positions and slot_mapping through correct_spec_decode_positions_and_slot_mapping."""
     from vllm_neuron.functional.spec_decode_correction import (
         correct_spec_decode_positions_and_slot_mapping,
     )
 
     monkeypatch.setattr(nmr.NeuronModelRunner, "_model_is_async_spec_decoded", lambda self: True)
-    r_on = make_runner()
-    monkeypatch.setenv(DEMAND, "1")
-    assert r_on._swa_table_on_demand() is True
-    sim_on = Sim(r_on)
-    sim_on.add(700)
-    r_on._save_block_table_to_device()
-    # SWA groups defer whole-table upload; global group still uploads.
-    for gi, t in enumerate(r_on.input_batch.block_table.block_tables):
-        if gi < N_SWA:
-            assert t.block_table.gpu is None
-        else:
-            assert t.block_table.gpu is not None
+    uploads: list[int] = []
+    real_upload = nmr.NeuronModelRunner._block_table_device_tensor
 
-    # Compare on-device position + slot_mapping correction between DEMAND=0 and DEMAND=1
-    # across every possible rejection count (0..K) at a block boundary with dropped old blocks.
+    def track(self, group_id, buffer):
+        uploads.append(group_id)
+        return real_upload(self, group_id, buffer)
+
     twin = DemandTwin(monkeypatch, cache=True)
-    r0 = twin.add(703)
-    r1 = twin.add(1024)
-    twin.advance(r0, 17)
-    twin.advance(r1, 33)
-    out_off, out_on = twin.step([K, 1])
-    pos_off, meta_off = out_off[1], out_off[3]
-    pos_on, meta_on = out_on[1], out_on[3]
-    req_idx = meta_on[SWA_LAYERS[0]]["verify_row_req"].to(torch.int64)
-    prev_draft = torch.full((SLOTS,), K, dtype=torch.int32)
+    twin.off.r.use_async_scheduling = True
+    twin.on.r.use_async_scheduling = True
+    rng = np.random.default_rng(19)
+    twin.add(900)
+    twin.add(300)
+    for t in range(80):
+        live = twin.live()
+        if t == 15:
+            twin.add(1600)
+        if t == 35 and len(live) > 2:
+            twin.remove(live[0])
+        live = twin.live()
+        drafts = fit(len(live), rng)
+        monkeypatch.setattr(nmr.NeuronModelRunner, "_block_table_device_tensor", real_upload)
+        monkeypatch.setenv(DEMAND, "0")
+        monkeypatch.setenv(ENV, "0")
+        out_off = twin.off.r._prepare_model_input(twin.off.sched(drafts))
 
-    for num_rej in range(K + 1):
+        uploads.clear()
+        monkeypatch.setattr(nmr.NeuronModelRunner, "_block_table_device_tensor", track)
+        monkeypatch.setenv(DEMAND, "1")
+        monkeypatch.setenv(ENV, "1")
+        out_on = twin.on.r._prepare_model_input(twin.on.sched(drafts))
+        assert set(uploads) <= {N_SWA}, f"step {t}: SWA full table uploaded under async: {uploads}"
+
+        # Pass both prepared steps through real on-device async correction with random rejections 0..K.
+        prev_drafts = torch.full((SLOTS,), K, dtype=torch.int32)
         prev_sampled = torch.full((SLOTS, K + 1), -1, dtype=torch.int32)
-        valid_n = (K + 1) - num_rej
-        prev_sampled[:, :valid_n] = 42
-        cpos_off, cmeta_off = correct_spec_decode_positions_and_slot_mapping(
-            pos_off, meta_off, prev_sampled, prev_draft, req_idx, vocab_size=262144
+        for s in range(SLOTS):
+            n_valid = int(rng.integers(1, K + 2))  # 1..K+1 -> num_rejected in 0..K
+            prev_sampled[s, :n_valid] = torch.arange(10, 10 + n_valid, dtype=torch.int32)
+        if out_on[4] is not None:
+            req_idx = torch.from_numpy(out_on[4].rows_layout.row_req.astype(np.int64))
+        else:
+            req_idx = torch.arange(SLOTS, dtype=torch.int64)
+        pos_off, meta_off = correct_spec_decode_positions_and_slot_mapping(
+            out_off[1].to(torch.int32), out_off[3], prev_sampled, prev_drafts, req_idx, vocab_size=262144
         )
-        cpos_on, cmeta_on = correct_spec_decode_positions_and_slot_mapping(
-            pos_on, meta_on, prev_sampled, prev_draft, req_idx, vocab_size=262144
+        pos_on, meta_on = correct_spec_decode_positions_and_slot_mapping(
+            out_on[1].to(torch.int32), out_on[3], prev_sampled, prev_drafts, req_idx, vocab_size=262144
         )
-        assert torch.equal(cpos_off, cpos_on)
-        for layer in cmeta_off:
+        assert torch.equal(pos_off, pos_on), f"step {t}: corrected positions differ"
+        for layer in meta_off:
             assert torch.equal(
-                cmeta_off[layer]["slot_mapping"], cmeta_on[layer]["slot_mapping"]
-            ), f"mismatch on {layer} with num_rej={num_rej}"
+                meta_off[layer]["slot_mapping"], meta_on[layer]["slot_mapping"]
+            ), f"step {t}: {layer} corrected slot_mapping differs"
+        for rid in live:
+            twin.advance(rid, int(rng.integers(1, K + 2)))
+
+
+def test_on_demand_under_async_falls_back_when_window_too_narrow_for_rollback(monkeypatch):
+    """If (num_swa_blocks - 1) * block_size < 2 * K under async spec decode, on-demand falls back to full upload."""
+    monkeypatch.setattr(nmr.NeuronModelRunner, "_model_is_async_spec_decoded", lambda self: True)
+    r = make_runner()
+    r.use_async_scheduling = True
+    # Force a tiny trimmed window (2 blocks * 16 = 32 -> (2 - 1) * 16 = 16) with K = 16 (2*K = 32 > 16).
+    monkeypatch.setattr(nmr.NeuronModelRunner, "_compute_swa_num_blocks", lambda self, sw, bs, b: 2)
+    r.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=16)
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "")
+    monkeypatch.setenv(DEMAND, "1")
+    sim = Sim(r)
+    sim.add(700)
+    out = r._prepare_model_input(sim.sched([0]))
+    table = out[3][SWA_LAYERS[0]]["full_block_table_tensor"]
+    assert bool((table != -1).any()), "narrow window under async spec decode must upload full SWA table"
+
+
+def test_swa_overflow_tail_matches_pad_reference_without_full_table_pad(monkeypatch):
+    """Near max_model_len (gather_index overflows table width), clamped gather + oob nulling is bit-exact."""
+    for on_demand in ("0", "1"):
+        for cache in ("0", "1"):
+            monkeypatch.setenv(DEMAND, on_demand)
+            monkeypatch.setenv(ENV, cache)
+            r = make_runner()
+            sim = Sim(r, seed=11)
+            rid = sim.add(MAX_LEN - 16)
+            # Push computed length to MAX_LEN - 1 so ctx_len + active_tail reaches past the last column.
+            idx = r.input_batch.req_id_to_index[rid]
+            r.input_batch.num_computed_tokens_cpu[idx] = MAX_LEN - 1
+            out = r._prepare_model_input(sim.sched([0]))
+            bt_got = out[3][SWA_LAYERS[0]]["block_table_tensor"]
+            off_got = out[3][SWA_LAYERS[0]]["swa_kv_pos_offset"]
+
+            # Direct np.pad reference on the raw host table.
+            raw = r.input_batch.block_table[0].block_table.np[:SLOTS]
+            num_swa = r._compute_swa_num_blocks(WINDOW, SBLOCK, SLOTS)
+            ctx_lens = r.input_batch.num_computed_tokens_cpu[:SLOTS]
+            start_blocks = np.clip((ctx_lens + K) // SBLOCK - num_swa + 1, 0, None)
+            gidx = start_blocks[:, None] + np.arange(num_swa, dtype=start_blocks.dtype)
+            overflow = int(gidx.max()) + 1 - raw.shape[1]
+            assert overflow > 0
+            padded = np.pad(raw, ((0, 0), (0, overflow)), constant_values=0)
+            ref = np.take_along_axis(padded, gidx, axis=1)
+            ref = np.where(ref == 0, -1, ref).astype(np.int32)
+            assert torch.equal(bt_got, torch.from_numpy(ref)), (on_demand, cache)
+            assert torch.equal(off_got, torch.from_numpy((start_blocks * SBLOCK).astype(np.int32)))
+
+
+def test_swa_on_demand_gathers_once_and_reuses_unchanged_offset(monkeypatch):
+    """On an on-demand SWA miss where block IDs change without shifting start_blocks,
+    np.take_along_axis runs once per group and swa_kv_pos_offset reuses its cached tensor."""
+    monkeypatch.setenv(DEMAND, "1")
+    monkeypatch.setenv(ENV, "1")
+    r = make_runner()
+    sim = Sim(r, seed=5)
+    sim.add(700)
+    first = r._prepare_model_input(sim.sched([2]))[3]
+    off0 = first[SWA_LAYERS[0]]["swa_kv_pos_offset"]
+    bt0 = first[SWA_LAYERS[0]]["block_table_tensor"]
+
+    # Mutate a block ID inside the active SWA window without changing num_computed_tokens (start_blocks unchanged).
+    start_blk = int(off0[0].item()) // SBLOCK
+    for g in range(N_SWA):
+        r.input_batch.block_table[g].block_table.np[0, start_blk + 2] = 77777
+
+    calls = 0
+    real_take = np.take_along_axis
+
+    def count_take(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_take(*args, **kwargs)
+
+    monkeypatch.setattr(np, "take_along_axis", count_take)
+    second = r._prepare_model_input(sim.sched([2]))[3]
+    assert calls == N_SWA, f"expected 1 take_along_axis per SWA group ({N_SWA}), got {calls}"
+    assert second[SWA_LAYERS[0]]["swa_kv_pos_offset"] is off0
+    assert second[SWA_LAYERS[0]]["block_table_tensor"] is not bt0
+    assert int(second[SWA_LAYERS[0]]["block_table_tensor"][0, 2].item()) == 77777
 
 
 def test_a_stale_window_fails_the_on_demand_comparison(monkeypatch):
@@ -632,3 +726,311 @@ def test_a_stale_window_fails_the_on_demand_comparison(monkeypatch):
     monkeypatch.setattr(nmr._SwaGroupState, "hits", stale)
     with pytest.raises(AssertionError):
         scenario(DemandTwin(monkeypatch))
+
+
+# -- full-step launch & draft caching (VLLM_NEURON_SPEC_PREP_CACHE) -------------------------------------------------
+
+
+def _collect_distinct_tensors(obj, path, seen, where):
+    if isinstance(obj, torch.Tensor):
+        assert id(obj) not in seen, f"{where}: duplicate tensor identity {path} is {seen[id(obj)]}"
+        seen[id(obj)] = path
+    elif isinstance(obj, dict):
+        # Layers in the same KV group intentionally share the per-group metadata dict.
+        visited_dicts = set()
+        for k, v in obj.items():
+            if isinstance(v, dict) and id(v) in visited_dicts:
+                continue
+            if isinstance(v, dict):
+                visited_dicts.add(id(v))
+            _collect_distinct_tensors(v, f"{path}.{k}", seen, where)
+    elif hasattr(obj, "__dataclass_fields__"):
+        for f in obj.__dataclass_fields__:
+            _collect_distinct_tensors(getattr(obj, f), f"{path}.{f}", seen, where)
+
+
+def _make_full_step_runner(async_spec: bool):
+    import contextlib
+    from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
+    from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer
+
+    r = make_runner()
+    r.use_async_scheduling = async_spec
+    r.on_device_sampling = True
+    r.is_eagle3_spec = False
+    r.is_dflash_spec = True
+    r.lora_manager = None
+    r._tensor_replacer = None
+    r._target_tensor_capture = None
+    r._draft_tensor_capture = None
+    r._debug_logits_dir = None
+    r._on_device_logits = None
+    r._current_inputs_embeds = None
+    r._current_is_token_ids = None
+    r._async_reorder_kwargs = None
+    r._rows_use_async_draft_source = False
+    r.rank_tensor = torch.tensor([0], dtype=torch.int32)
+    r.vllm_config.model_config = SimpleNamespace(model="ergo-test", enforce_eager=False)
+    r.async_execution_buffer = {}
+    r._snapshot_capture_context = lambda *a, **k: contextlib.nullcontext()
+
+    @async_speculative_decoding
+    class _SpyTarget:
+        config = SimpleNamespace(vocab_size=262144)
+
+        def __init__(self):
+            self.seen_raw_kwargs = None
+            self.seen_post_prologue = None
+
+        def forward(self, input_ids, positions=None, attn_metadata=None, spec_decode_metadata=None, sampling_positions=None, sampling_params=None, **kw):
+            self.seen_post_prologue = {
+                "input_ids": input_ids.clone(),
+                "positions": positions.clone(),
+                "sampling_positions": sampling_positions.clone(),
+                "sampling_params": sampling_params.clone(),
+                "draft_token_ids": spec_decode_metadata.draft_token_ids.clone(),
+                "cu_draft": spec_decode_metadata.cu_num_draft_tokens.clone(),
+                "cu_sampled": spec_decode_metadata.cu_num_sampled_tokens.clone(),
+                "target_idx": spec_decode_metadata.target_logits_indices.clone(),
+                "bonus_idx": spec_decode_metadata.bonus_logits_indices.clone(),
+                "logits_idx": spec_decode_metadata.logits_indices.clone(),
+                "swa0_slots": attn_metadata[SWA_LAYERS[0]]["slot_mapping"].clone(),
+                "glob_slots": attn_metadata["layers.g.0.attn"]["slot_mapping"].clone(),
+            }
+            bs = spec_decode_metadata.bonus_logits_indices.shape[0]
+            t = input_ids.shape[0]
+            sampled = torch.full((bs, K + 1), -1, dtype=torch.int32)
+            sampled[:, 0] = 42
+            sampled[:, 1] = 43
+            aux = torch.ones((t, 4), dtype=torch.bfloat16)
+            return sampled, aux, None
+
+    target = _SpyTarget()
+
+    def wrapped_target(**kw):
+        target.seen_raw_kwargs = dict(kw)
+        return target.forward(**kw)
+
+    wrapped_target._async_spec_decoded = async_spec
+    r.model = wrapped_target
+    r._spy_target = target
+
+    class _SpyDSpark(DSparkProposer):
+        def __init__(self):
+            self.num_speculative_tokens = K
+            self.num_slots = SLOTS
+            self.scratch_slot = SLOTS
+            self._slot_of = {}
+            self._free_slots = list(range(SLOTS))
+            self._ring_slots_cache = None
+            self.seen_draft_kwargs = None
+            self.model = SimpleNamespace(model=SimpleNamespace(free_slot=lambda slot: None))
+
+        def propose(
+            self,
+            target_token_ids,
+            target_positions,
+            target_hidden_states,
+            last_token_indices,
+            attn_metadata,
+            raw_sampled_token_ids,
+            prev_sampled_token_ids=None,
+            prev_num_draft_tokens=None,
+            req_indices_per_token=None,
+            cur_num_draft_tokens=None,
+            req_ids=None,
+            **kw,
+        ):
+            bs = last_token_indices.shape[0]
+            rs = self.ring_slots(req_ids, bs, target_hidden_states.device)
+            self.seen_draft_kwargs = {
+                "target_positions": target_positions,
+                "target_hidden_states": target_hidden_states,
+                "last_token_indices": last_token_indices,
+                "raw_sampled_token_ids": raw_sampled_token_ids,
+                "prev_sampled_token_ids": prev_sampled_token_ids,
+                "prev_num_draft_tokens": prev_num_draft_tokens,
+                "req_indices_per_token": req_indices_per_token,
+                "cur_num_draft_tokens": cur_num_draft_tokens,
+                "ring_slots": rs,
+            }
+            draft_all = torch.arange(1, bs * (K + 1) + 1, dtype=torch.int32).reshape(bs, K + 1)
+            return draft_all, draft_all[:, 1:].contiguous()
+
+    r.drafter = _SpyDSpark()
+    return r
+
+
+@pytest.mark.parametrize("async_spec", [False, True])
+def test_full_step_forward_and_draft_cache_bit_exact_and_distinct(monkeypatch, async_spec):
+    """Full-step twin test across greedy, stochastic (top_k/top_p/temp), batch changes, and
+    async draft gather: cached path produces bit-exact inputs/outputs with strictly distinct
+    tensor identities across all graph arguments and reuses steady-state device tensors."""
+    r_off = _make_full_step_runner(async_spec)
+    r_on = _make_full_step_runner(async_spec)
+    s_off = Sim(r_off, seed=13)
+    s_on = Sim(r_on, seed=13)
+
+    for s in (s_off, s_on):
+        s.add(700)
+        s.add(300)
+
+    def set_sampling(r, mode):
+        n = r.input_batch.num_reqs
+        if mode == "greedy":
+            r.input_batch.sampling_metadata = SimpleNamespace(
+                top_k=None, top_p=None, temperature=None, max_num_logprobs=None
+            )
+        elif mode == "stochastic_a":
+            r.input_batch.sampling_metadata = SimpleNamespace(
+                top_k=torch.tensor([50] * n, dtype=torch.int32),
+                top_p=torch.tensor([0.95] * n, dtype=torch.float32),
+                temperature=torch.tensor([1.0] * n, dtype=torch.float32),
+                max_num_logprobs=None,
+            )
+        else:
+            r.input_batch.sampling_metadata = SimpleNamespace(
+                top_k=None,
+                top_p=torch.tensor([0.8 + 0.05 * i for i in range(n)], dtype=torch.float32),
+                temperature=torch.tensor([0.6 + 0.1 * i for i in range(n)], dtype=torch.float32),
+                max_num_logprobs=None,
+            )
+
+    prev_drafts = None
+    prev_steady_sp = None
+    prev_steady_cu = None
+    prev_steady_rs = None
+    modes = ["greedy", "greedy", "stochastic_a", "stochastic_a", "stochastic_b", "stochastic_b"]
+
+    for step, mode in enumerate(modes):
+        if step == 4:
+            # Batch change: add a third request & replace sampling_metadata with fresh multi-element tensors.
+            for s, r in ((s_off, r_off), (s_on, r_on)):
+                s.add(500)
+                r._batch_sampling_version += 1
+        # Keep the same SamplingMetadata object on repeated modes (mirroring steady-state InputBatch).
+        if step == 0 or modes[step] != modes[step - 1] or step == 4:
+            set_sampling(r_off, mode)
+            set_sampling(r_on, mode)
+
+        drafts = [2] * r_off.input_batch.num_reqs
+        for r in (r_off, r_on):
+            if async_spec and step > 0:
+                bs = SLOTS
+                prev_samp = torch.full((bs, K + 1), -1, dtype=torch.int32)
+                prev_samp[:, :2] = 55  # 2 valid -> num_rejected = prev_d - 1
+                draft_fut = torch.arange(100, 100 + bs * (K + 1), dtype=torch.int32).reshape(bs, K + 1)
+                r.async_execution_buffer = {
+                    "futures_sampled_token_ids": prev_samp,
+                    "futures_draft_token_ids": draft_fut,
+                    "prev_req_ids_ordered": list(r.input_batch.req_ids),
+                    "prev_num_draft_tokens_list": list(prev_drafts),
+                }
+                r._rows_use_async_draft_source = step != 2  # exercise both False and True!
+            else:
+                r._rows_use_async_draft_source = False
+
+        results = []
+        for r, s, on in ((r_off, s_off, False), (r_on, s_on, True)):
+            monkeypatch.setenv(ENV, "1" if on else "0")
+            monkeypatch.setenv(DEMAND, "1" if on else "0")
+            sched = s.sched(drafts)
+            inp_ids, pos, log_idx, attn, spec_md, rot, mm = r._prepare_model_input(sched)
+            out_t, aux_h, last_acc = r._execute_model_forward(
+                inp_ids, pos, log_idx, attn, spec_md, logit_mask=None, rotary_position_ids=rot, mm_kwargs=mm
+            )
+            if on:
+                _collect_distinct_tensors(r._spy_target.seen_raw_kwargs, "target", {}, f"step {step} on={on}")
+            draft_out = r._propose_draft_token_ids(
+                scheduler_output=sched,
+                sampled_token_ids=out_t,
+                aux_hidden_states=aux_h,
+                spec_decode_metadata=spec_md,
+                input_ids=inp_ids,
+                positions=pos,
+                attn_metadata=attn,
+                logits_indices=log_idx,
+                raw_sampled_token_ids=out_t,
+            )
+            if on:
+                _collect_distinct_tensors(r.drafter.seen_draft_kwargs, "draft", {}, f"step {step} on={on}")
+            results.append((r._spy_target.seen_post_prologue, r.drafter.seen_draft_kwargs, out_t, last_acc, draft_out))
+
+        (t_off, d_off, o_off, la_off, dr_off), (t_on, d_on, o_on, la_on, dr_on) = results
+        assert_same(t_off, t_on, f"target step {step} ({mode})")
+        for k in d_off:
+            if d_off[k] is None:
+                assert d_on[k] is None, k
+            else:
+                assert d_off[k].dtype == d_on[k].dtype and d_off[k].shape == d_on[k].shape
+                assert d_off[k].stride() == d_on[k].stride()
+                assert torch.equal(d_off[k], d_on[k]), f"draft.{k} step {step}"
+        assert torch.equal(o_off, o_on) and torch.equal(la_off, la_on)
+        assert torch.equal(dr_off, dr_on)
+
+        # Verify steady-state reuse on repeated steps (1, 3, 5) and invalidation on changed steps (2, 4).
+        cur_sp = r_on._spy_target.seen_raw_kwargs["sampling_params"]
+        cur_cu = r_on._spy_target.seen_raw_kwargs["spec_decode_metadata"].cu_num_draft_tokens
+        cur_rs = r_on.drafter.seen_draft_kwargs["ring_slots"]
+        if step in (1, 3, 5):
+            assert cur_sp is prev_steady_sp, f"step {step}: sampling_params not reused"
+            assert cur_cu is prev_steady_cu, f"step {step}: spec_decode_metadata not reused"
+            assert cur_rs is prev_steady_rs, f"step {step}: ring_slots not reused"
+            assert (
+                r_on.drafter.seen_draft_kwargs["target_positions"]
+                is r_on._spy_target.seen_raw_kwargs["positions"]
+            ), f"step {step}: draft target_positions not reused from forward"
+        elif step in (2, 4):
+            assert cur_sp is not prev_steady_sp, f"step {step}: sampling_params failed to invalidate"
+        prev_steady_sp, prev_steady_cu, prev_steady_rs = cur_sp, cur_cu, cur_rs
+        prev_drafts = list(r_off._spy_target.seen_raw_kwargs["spec_decode_metadata"].num_draft_tokens)
+        for rid in list(r_off.input_batch.req_ids):
+            s_off.advance(rid, 2)
+            s_on.advance(rid, 2)
+
+    # Off runner must have left every new cache untouched.
+    assert r_off._sampling_params_cache is None
+    assert r_off._prev_num_draft_cache is None
+    assert r_off._cur_num_draft_cache is None
+    assert r_off._async_req_indices_cache is None
+    assert r_off._row_layout_cache is None
+    assert r_off._row_draft_src_cache is None
+    assert r_off._rows_spec_dev_cache is None
+    assert r_off.drafter._ring_slots_cache is None
+
+
+def test_stale_sampling_params_cache_fails_comparison(monkeypatch):
+    """Planted-fault negative test: ignoring sampling_metadata changes must be caught."""
+    r_off = _make_full_step_runner(async_spec=False)
+    r_on = _make_full_step_runner(async_spec=False)
+    for r in (r_off, r_on):
+        s = Sim(r, seed=2)
+        s.add(400)
+        r._sim = s
+    sm1 = SimpleNamespace(top_k=None, top_p=None, temperature=torch.tensor([0.5], dtype=torch.float32), max_num_logprobs=None)
+    sm2 = SimpleNamespace(top_k=None, top_p=None, temperature=torch.tensor([1.0], dtype=torch.float32), max_num_logprobs=None)
+    r_off.input_batch.sampling_metadata = sm1
+    r_on.input_batch.sampling_metadata = sm1
+
+    def run_both(on_sm):
+        r_off.input_batch.sampling_metadata = on_sm
+        r_on.input_batch.sampling_metadata = on_sm
+        outs = []
+        for r, on in ((r_off, False), (r_on, True)):
+            monkeypatch.setenv(ENV, "1" if on else "0")
+            sched = r._sim.sched([2])
+            inp, pos, li, attn, smd, rot, mm = r._prepare_model_input(sched)
+            r._execute_model_forward(inp, pos, li, attn, smd, logit_mask=None, rotary_position_ids=rot, mm_kwargs=mm)
+            outs.append(r._spy_target.seen_post_prologue["sampling_params"])
+        return outs
+
+    a, b = run_both(sm1)
+    assert torch.equal(a, b)
+    # Plant a stale cache bug: force cached batch_key to alias sm2 while holding sm1's tensor.
+    stale_key, stale_map = r_on._sampling_params_cache
+    r_on._sampling_params_cache = (
+        (stale_key[0], sm2, sm2.top_k, sm2.top_p, sm2.temperature, stale_key[5], stale_key[6], stale_key[7]),
+        stale_map,
+    )
+    a2, b2 = run_both(sm2)
+    assert not torch.equal(a2, b2), "planted stale sampling_params cache was not detected"

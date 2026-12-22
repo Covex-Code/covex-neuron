@@ -309,3 +309,216 @@ def ergo_moe_tkg_ctl_kernel(
     if fused:
         nisa.dma_copy(dst=out[0:T, s * Hh:(s + 1) * Hh], src=acc)
     return out
+
+
+@nki.jit(mode="trace")
+def ergo_moe_mid_t_kernel(
+    x,
+    up_weight,
+    up_scale,
+    down_weight,
+    down_scale,
+    expert_norm,
+    comb,
+    eps: float = 1e-6,
+    dge: str = "auto",
+    nbuf: int = 6,
+):
+    """Static "Dense-4" mid-T decode/verify MoE kernel (K3) covering ``1 <= T <= 128``.
+
+    Eliminates ``nl.fori_loop`` + indirect ``scalar_offset`` DGE overhead across all
+    ``E`` local experts once expected straggler load approaches ``E`` (e.g. ``T >= 16``
+    at ``TP=64, E_local=4``) and processes ``33..128`` verify rows in a single pass
+    without 32-token chunking:
+
+    * Supports both ``e5m2`` (default) and ``e4m3`` FP8 weights via ``expert_fp8_dtype``.
+    * Lossless BF16 activation x FP8 weight matmuls (no FP8 x FP8 / double-row).
+    * Splits ``T`` into ``NT = ceil(T / 32) <= 4`` strips of up to 32 rows; streams each
+      weight tile once from HBM and reuses it across all ``NT`` strips while staying
+      within Trn2's 8-bank PSUM limit.
+    * Uses LNC=2 half-H SBUF-to-SBUF ``nisa.sendrecv`` in the fused epilogue (zero HBM
+      scratch tensors), returning FP32 ``[T, H]`` directly.
+    """
+    T, H = x.shape
+    E, _, I = up_weight.shape
+    s = nl.program_id(axis=0)
+    n_shards = nl.num_programs(axes=0)
+    Ih = I // n_shards
+    Hh = H // n_shards
+    HT, IT = H // P, Ih // P
+    NQ = Ih // CT_N
+    HQ = H // CT_N
+    QB = P // CT
+    assert 1 <= T <= P and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0
+    assert H % n_shards == 0
+
+    f8 = expert_fp8_dtype(up_weight)
+    assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"
+    up_w = up_weight.view(f8)
+    dn_w = down_weight.view(f8)
+    mode = {"auto": nisa.dge_mode.unknown, "hw": nisa.dge_mode.hwdge, "hw2": nisa.dge_mode.hwdge}[dge]
+    engines = [nisa.engine.sync, nisa.engine.scalar] if dge == "hw2" else [nisa.engine.unknown] * 2
+
+    out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+
+    # Pre-transpose all NT = ceil(T / 32) token strips of x once before the static expert loop.
+    NT = (T + CT - 1) // CT
+    strip_bounds = [(nt * CT, min(CT, T - nt * CT)) for nt in range(NT)]
+    idents = [nl.shared_identity_matrix(tw, dtype=x.dtype) for _, tw in strip_bounds]
+
+    xT_strips = []
+    for nt, (t0, tw) in enumerate(strip_bounds):
+        x_strip = nl.ndarray((tw, H), dtype=x.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=x_strip, src=x[t0 : t0 + tw, 0:H])
+        xT_nt = nl.ndarray((P, HT, tw), dtype=x.dtype, buffer=nl.sbuf)
+        _transpose_tiles(xT_nt, x_strip, idents[nt], HT, tw)
+        xT_strips.append(xT_nt)
+
+    # Load full routing weights comb [T, E] once into SBUF.
+    comb_sb = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=comb_sb, src=comb)
+
+    # SBUF epilogue accumulators (zero HBM scratch).
+    acc = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(acc, value=0.0)
+    y_half = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    tmp_h = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    eps_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(eps_sb, value=float(eps))
+    ss_local = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    ss_peer = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    r_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    w_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+
+    n_groups = HQ // QB
+    max_groups_per_pass = max(1, 8 // NT)
+    wd_cols = min(H, max_groups_per_pass * QB * CT_N)
+    wu = [nl.ndarray((P, UP_G, Ih), dtype=f8, buffer=nl.sbuf) for _ in range(nbuf)]
+    wd = [nl.ndarray((P, wd_cols), dtype=f8, buffer=nl.sbuf) for _ in range(nbuf)]
+    max_tw = max(tw for _, tw in strip_bounds)
+    usb = nl.ndarray((max_tw, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    hT_strips = [nl.ndarray((P, IT, tw), dtype=x.dtype, buffer=nl.sbuf) for _, tw in strip_bounds]
+    y = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+
+    for e in range(E):
+        nisa.dma_copy(
+            dst=usb,
+            src=up_scale.ap(pattern=[[0, max_tw], [1, Ih]], offset=e * I + s * Ih),
+        )
+        ps_up = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(NT)]
+        for g in range(HT // UP_G):
+            buf = wu[g % nbuf]
+            nisa.dma_copy(
+                dst=buf,
+                src=up_w.ap(
+                    pattern=[[I, P], [P * I, UP_G], [1, Ih]],
+                    offset=e * H * I + g * UP_G * P * I + s * Ih,
+                ),
+                dge_mode=mode,
+                engine=engines[g % 2],
+            )
+            for jj in range(UP_G):
+                j = g * UP_G + jj
+                for q in range(NQ):
+                    w_slice = buf[0:P, jj, q * CT_N : (q + 1) * CT_N]
+                    for nt, (_, tw) in enumerate(strip_bounds):
+                        nisa.nc_matmul(
+                            dst=ps_up[nt][q * CT : q * CT + tw, 0:CT_N],
+                            stationary=xT_strips[nt][0:P, j, 0:tw],
+                            moving=w_slice,
+                            tile_position=(0, q * CT),
+                            tile_size=(P, CT),
+                        )
+
+        for nt, (_, tw) in enumerate(strip_bounds):
+            hpre_s = nl.ndarray((tw, Ih), dtype=nl.float32, buffer=nl.sbuf)
+            h_s = nl.ndarray((tw, Ih), dtype=x.dtype, buffer=nl.sbuf)
+            for q in range(NQ):
+                cols = slice(q * CT_N, (q + 1) * CT_N)
+                nisa.tensor_tensor(
+                    dst=hpre_s[0:tw, cols],
+                    data1=ps_up[nt][q * CT : q * CT + tw, 0:CT_N],
+                    data2=usb[0:tw, cols],
+                    op=nl.multiply,
+                )
+            nisa.activation(dst=hpre_s, op=nl.relu, data=hpre_s)
+            nisa.activation(dst=h_s, op=nl.square, data=hpre_s)
+            _transpose_tiles(hT_strips[nt], h_s, idents[nt], IT, tw)
+
+        # Down projection in 8-PSUM-bank-safe passes (1 pass for NT<=2, 2 passes for NT in {3,4})
+        for g0 in range(0, n_groups, max_groups_per_pass):
+            ng = min(max_groups_per_pass, n_groups - g0)
+            ps_dn = [
+                [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(ng)]
+                for _ in range(NT)
+            ]
+            col_start = g0 * QB * CT_N
+            col_width = ng * QB * CT_N
+            for it in range(IT):
+                buf = wd[it % nbuf]
+                nisa.dma_copy(
+                    dst=buf[0:P, 0:col_width],
+                    src=dn_w.ap(
+                        pattern=[[H, P], [1, col_width]],
+                        offset=(e * I + s * Ih + it * P) * H + col_start,
+                    ),
+                    dge_mode=mode,
+                    engine=engines[it % 2],
+                )
+                for k_local in range(ng * QB):
+                    q = k_local % QB
+                    gb = k_local // QB
+                    w_slice = buf[0:P, k_local * CT_N : (k_local + 1) * CT_N]
+                    for nt, (_, tw) in enumerate(strip_bounds):
+                        nisa.nc_matmul(
+                            dst=ps_dn[nt][gb][q * CT : q * CT + tw, 0:CT_N],
+                            stationary=hT_strips[nt][0:P, it, 0:tw],
+                            moving=w_slice,
+                            tile_position=(0, q * CT),
+                            tile_size=(P, CT),
+                        )
+            for nt, (t0, tw) in enumerate(strip_bounds):
+                for k_local in range(ng * QB):
+                    q = k_local % QB
+                    gb = k_local // QB
+                    c0 = col_start + k_local * CT_N
+                    nisa.tensor_copy(
+                        dst=y[t0 : t0 + tw, c0 : c0 + CT_N],
+                        src=ps_dn[nt][gb][q * CT : q * CT + tw, 0:CT_N],
+                    )
+
+        # Half-H LNC=2 SBUF sendrecv epilogue (zero HBM scratch)
+        if n_shards == 2:
+            nisa.sendrecv(
+                src=y[0:T, (1 - s) * Hh : (2 - s) * Hh],
+                dst=tmp_h[0:T, 0:Hh],
+                send_to_rank=(1 - s),
+                recv_from_rank=(1 - s),
+                pipe_id=0,
+            )
+            nisa.tensor_tensor(dst=y_half, data1=y[0:T, s * Hh : (s + 1) * Hh], data2=tmp_h, op=nl.add)
+        else:
+            nisa.tensor_copy(dst=y_half, src=y)
+        nisa.dma_copy(dst=tmp_h, src=down_scale.ap(pattern=[[0, T], [1, Hh]], offset=e * H + s * Hh))
+        nisa.tensor_tensor(dst=y_half, data1=y_half, data2=tmp_h, op=nl.multiply)
+        nisa.activation_reduce(dst=tmp_h, op=nl.square, data=y_half, reduce_op=nl.add, reduce_res=ss_local)
+        if n_shards == 2:
+            nisa.sendrecv(
+                src=ss_local,
+                dst=ss_peer,
+                send_to_rank=(1 - s),
+                recv_from_rank=(1 - s),
+                pipe_id=1,
+            )
+            nisa.tensor_tensor(dst=ss_local, data1=ss_local, data2=ss_peer, op=nl.add)
+        nisa.activation(dst=r_sb, op=nl.rsqrt, data=ss_local, scale=1.0 / H, bias=eps_sb)
+        nisa.tensor_copy(dst=w_sb, src=comb_sb[0:T, e : e + 1])
+        nisa.tensor_tensor(dst=r_sb, data1=r_sb, data2=w_sb, op=nl.multiply)
+        nisa.dma_copy(dst=tmp_h, src=expert_norm.ap(pattern=[[0, T], [1, Hh]], offset=e * H + s * Hh))
+        nisa.scalar_tensor_tensor(
+            dst=y_half, data=y_half, op0=nl.multiply, operand0=r_sb, op1=nl.multiply, operand1=tmp_h
+        )
+        nisa.tensor_tensor(dst=acc, data1=acc, data2=y_half, op=nl.add)
+
+    nisa.dma_copy(dst=out[0:T, s * Hh : (s + 1) * Hh], src=acc)
+    return out
