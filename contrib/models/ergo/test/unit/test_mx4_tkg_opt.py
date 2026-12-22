@@ -487,6 +487,18 @@ def test_tkg_mx_rows_and_e5m2_dense_match_reference_with_skew():
             _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy(), eps=1e-6
         )
     )
+    from ergo_neuron.mx4_exact import compute_e5m2_row_exponents
+
+    up_row_s = compute_e5m2_row_exponents(torch.from_numpy(args[1]))
+    dn_row_s = compute_e5m2_row_exponents(torch.from_numpy(args[3]).view(E, 2, -1, H))
+    out_e5_pre = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_e5m2_rows_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy(),
+            up_row_s=up_row_s.numpy(), dn_row_s=dn_row_s.numpy(), eps=1e-6,
+        )
+    )
+    assert np.array_equal(out_e5, out_e5_pre), "precomputed row_s path must be bit-identical to on-chip max"
+
     ref = _full_moe_ref(x, comb, cu, su, cd, sd, norm, eps=1e-6)
     err_1d = float(np.abs(out_1d - ref).max() / np.abs(ref).max())
     err_e5 = float(np.abs(out_e5 - ref).max() / np.abs(ref).max())
@@ -498,6 +510,66 @@ def test_tkg_mx_rows_and_e5m2_dense_match_reference_with_skew():
     if unrouted.any():
         assert np.array_equal(out_1d[unrouted], np.zeros_like(out_1d[unrouted]))
         assert np.array_equal(out_e5[unrouted], np.zeros_like(out_e5[unrouted]))
+
+
+def test_codeword_exact_bounds_and_signed_zero_preservation():
+    """Verify codeword-aware exact representability intervals, optimal interval stabbing,
+    and bit-exactness across all 16 signed E2M1 codes including +/-0.0 and +/-0.5."""
+    from ergo_neuron.mx4_exact import codeword_exact_interval, codeword_min_scale_bands
+
+    # Full code set {0.5..6.0} reproduces exact unified span 26 (normals-only) and 28 (subnormals).
+    lo_n, hi_n = codeword_exact_interval(120, {1, 2, 3, 4, 5, 6, 7}, fmt="e5m2", allow_subnormals=False)
+    assert (lo_n, hi_n) == (107, 133) and (hi_n - lo_n) == 26
+    lo_s, hi_s = codeword_exact_interval(120, {1, 2, 3, 4, 5, 6, 7}, fmt="e5m2", allow_subnormals=True)
+    assert (lo_s, hi_s) == (107, 135) and (hi_s - lo_s) == 28
+
+    # Restricted code set {1.0, 1.5, 2.0, 3.0} (codes 2..5) widens normal-only feasible span from 26 -> 28!
+    lo_r, hi_r = codeword_exact_interval(120, {2, 3, 4, 5}, fmt="e5m2", allow_subnormals=False)
+    assert (lo_r, hi_r) == (106, 134) and (hi_r - lo_r) == 28
+
+    # All-zero block (only +0 / -0 = codes 0, 8) requires no band constraint.
+    assert codeword_exact_interval(200, {0, 8}, fmt="e5m2") is None
+
+    # Pathological multi-band exponents {20, 48, 80} with restricted codes {2..5}: 20 and 48 fit in 1 band (span 28)!
+    bands_r = codeword_min_scale_bands([20, 48, 80], [{2, 3, 4, 5}, {2, 3, 4, 5}, {1, 7}], fmt="e5m2")
+    assert len(bands_r) == 2 and bands_r[0][1] == [0, 1] and bands_r[1][1] == [2]
+
+    # All-zero blocks (+0 and -0 codes) stay exact zero in e5m2_v3 even at Delta_e = 26!
+    E, H, I, T = 2, 2048, 2048, 32
+    cu = torch.zeros((E, I, H), dtype=torch.uint8)
+    cu[0, :, ::2] = 0   # +0.0
+    cu[0, :, 1::2] = 8  # -0.0
+    cu[1] = torch.arange(16, dtype=torch.uint8).repeat(I * H // 16).view(I, H)
+    su = torch.full((E, I, H // 32), 120, dtype=torch.uint8)
+    su[1, :, 0] = 100
+    su[1, :, 1] = 126  # exact normal-only span 26 across all 16 codes!
+    cd = cu.transpose(1, 2).contiguous()
+    sd = torch.full((E, H, I // 32), 120, dtype=torch.uint8)
+    sd[1, :, 0] = 100
+    sd[1, :, 1] = 126
+    up_c, up_s, dn_c, dn_s = pack_experts(cu, su, cd, sd)
+    from ergo_neuron.kernels.moe_tkg_mx_opt import ergo_moe_tkg_mx_e5m2_rows_kernel
+    from ergo_neuron.mx4_exact import compute_e5m2_row_exponents
+
+    up_row_s = compute_e5m2_row_exponents(up_s)
+    dn_row_s = compute_e5m2_row_exponents(dn_s.view(E, 2, -1, H))
+    x = (torch.randn(T, H) * 0.1).bfloat16()
+    norm = torch.ones((E, H), dtype=torch.float32)
+    comb = torch.zeros((T, E), dtype=torch.float32)
+    comb[:16, 0] = 1.0  # all +/-0 expert
+    comb[16:, 1] = 1.0  # all 16 codes at Delta_e = 26
+    ce, ct, ca, nc = build_decode_chunks_torch(comb, chunk_t=32)
+    out = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_e5m2_rows_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(),
+            up_c.numpy(), up_s.numpy(), dn_c.numpy(), dn_s.numpy(), norm.numpy(),
+            up_row_s=up_row_s.numpy(), dn_row_s=dn_row_s.numpy(), eps=1e-6,
+        )
+    )
+    assert np.array_equal(out[:16], np.zeros((16, H), dtype=np.float32)), "+/-0 expert must yield exact zero"
+    ref = _full_moe_ref(x, comb, cu, su, cd, sd, norm, eps=1e-6)
+    err = float(np.abs(out[16:] - ref[16:]).max() / np.abs(ref[16:]).max())
+    assert err < 1e-4, err
 
 
 def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
@@ -517,7 +589,7 @@ def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
 
     H, I, E = 8192, 4096, 4
     Ih, Iq = I // 2, I // 4
-    assert e5m2_rows_sbuf_bytes(32, H, Ih, nbuf=3, nconv=2) <= TKG_OPT_SBUF_BUDGET + 8 * 1024
+    assert e5m2_rows_sbuf_bytes(32, H, Ih, nbuf=4, nconv=2, precomputed_row_s=True) <= TKG_OPT_SBUF_BUDGET + 8 * 1024
 
     dec_in = dict(
         x=np.zeros((128, H), dtype=ml_dtypes.bfloat16),
@@ -531,7 +603,12 @@ def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
         dn_sc=np.zeros((E, I // 32, H), dtype=np.uint8),
         expert_norm=np.zeros((E, H), dtype=np.float32),
     )
-    cte_in = dict(
+    dec_in_pre = dict(
+        dec_in,
+        up_row_s=np.zeros((E, 2, Ih), dtype=np.uint8),
+        dn_row_s=np.zeros((E, 2, H), dtype=np.uint8),
+    )
+    cte_in_128 = dict(
         hidden_states=np.zeros((2048, H), dtype=ml_dtypes.bfloat16),
         expert_affinities_masked=np.zeros((2048 * E, 1), dtype=np.float32),
         up_codes=dec_in["up_codes"],
@@ -539,6 +616,13 @@ def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
         dn_codes=dec_in["dn_codes"],
         dn_sc=dec_in["dn_sc"],
         expert_norm=dec_in["expert_norm"],
+        token_position_to_id=np.zeros((32 * 128,), dtype=np.int32),
+        block_to_expert=np.zeros((32,), dtype=np.int32),
+        conditions=np.ones((32,), dtype=np.int32),
+        block_size=128,
+    )
+    cte_in_256 = dict(
+        cte_in_128,
         token_position_to_id=np.zeros((16 * 256,), dtype=np.int32),
         block_to_expert=np.zeros((16,), dtype=np.int32),
         conditions=np.ones((16,), dtype=np.int32),
@@ -546,9 +630,11 @@ def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
     )
     frontend = fe.resolve_frontend_cls()()
     for name, fn, kwargs in [
-        ("e5m2_gpsimd", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in, "nbuf": 3, "nconv": 2, "scale_engine": "gpsimd"}),
+        ("e5m2_v3_pre", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in_pre, "nbuf": 4, "nconv": 2, "scale_engine": "split", "vector_frac": 0.3125}),
+        ("e5m2_v3_onchip", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in, "nbuf": 4, "nconv": 2, "scale_engine": "split", "vector_frac": 0.3125}),
         ("rows_1d", ergo_moe_tkg_mx_rows_kernel.func, {**dec_in, "nbuf": 3, "nconv": 2, "scalar_scale": True}),
-        ("cte_mx", ergo_moe_cte_mx_kernel.func, cte_in),
+        ("cte_mx_128", ergo_moe_cte_mx_kernel.func, cte_in_128),
+        ("cte_mx_256", ergo_moe_cte_mx_kernel.func, cte_in_256),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"test_nki_{name}_") as wd:
             opts = drv.CompileOptions(target="trn2", lnc=2, artifacts_dir=wd, nki_alloc_fallback=False)

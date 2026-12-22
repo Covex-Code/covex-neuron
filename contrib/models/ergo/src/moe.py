@@ -62,6 +62,7 @@ _MX_TKG_MAX_T = 32
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
+_PREFILL_BLOCK_MX = 128
 from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,10 @@ class ErgoMoE(nn.Module):
         # Pre-packed [El, 2, I] scale for prefill CTE kernel (slot 0 = 0, slot 1 = up_scale);
         # populated after weight load so prefill avoids 63x runtime 196 KB concatenates.
         self.register_buffer("up_scale_cte", None, persistent=False)
+        # Precomputed uint8 E5M2 anchor exponents (S_row = max(e_max - 13, 2)) for native MXFP4
+        # decode/verify (~5 MB total across 63 layers; skips on-chip column-max reductions).
+        self.register_buffer("up_row_s", None, persistent=False)
+        self.register_buffer("dn_row_s", None, persistent=False)
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
         set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
 
@@ -334,15 +339,27 @@ class ErgoMoE(nn.Module):
     def materialize_cte_scales(self) -> None:
         """Build the pre-packed ``[El, 2, I]`` scale buffer for prefill CTE once after weight load."""
         if self.experts_mxfp4:
-            from .mx4_exact import row_exact_e5m2_eligible
+            from .mx4_exact import compute_e5m2_row_exponents, row_exact_e5m2_eligible
 
-            self._mx_e5m2_eligible = (
-                self.up_sc.device.type == "meta"
-                or (
+            if self.up_sc.device.type == "meta":
+                self._mx_e5m2_eligible = True
+                self.up_row_s = torch.empty(
+                    self.up_sc.shape[0], self.up_sc.shape[1], self.up_sc.shape[3],
+                    dtype=torch.uint8, device=self.up_sc.device,
+                )
+                self.dn_row_s = torch.empty(
+                    self.dn_sc.shape[0], _MX_SHARDS, self.dn_sc.shape[2],
+                    dtype=torch.uint8, device=self.dn_sc.device,
+                )
+            else:
+                self._mx_e5m2_eligible = (
                     row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
                     and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
                 )
-            )
+                self.up_row_s = compute_e5m2_row_exponents(self.up_sc)
+                self.dn_row_s = compute_e5m2_row_exponents(
+                    self.dn_sc.view(self.num_local, _MX_SHARDS, -1, self.dn_sc.shape[-1])
+                )
             return
         self.up_scale_cte = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1).contiguous()
 
@@ -485,11 +502,14 @@ class ErgoMoE(nn.Module):
                         dn_codes=self.dn_codes,
                         dn_sc=self.dn_sc,
                         expert_norm=self.expert_norm,
+                        up_row_s=self.up_row_s,
+                        dn_row_s=self.dn_row_s,
                         eps=self.eps,
                         dge="auto",
-                        nbuf=3,
+                        nbuf=4,
                         nconv=2,
-                        scale_engine="gpsimd",
+                        scale_engine="split",
+                        vector_frac=0.3125,
                     )
                 else:
                     out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
@@ -565,7 +585,7 @@ class ErgoMoE(nn.Module):
             expert_affinities=comb,
             num_local_experts=self.num_local,
             num_experts_per_token=self.top_k,
-            block_size=_PREFILL_BLOCK,
+            block_size=_PREFILL_BLOCK_MX,
             moe_group=self.tp_group,
             tp_degree=1,
         )
@@ -580,7 +600,7 @@ class ErgoMoE(nn.Module):
             token_position_to_id=tok,
             block_to_expert=blk,
             conditions=cond,
-            block_size=_PREFILL_BLOCK,
+            block_size=_PREFILL_BLOCK_MX,
             eps=self.eps,
         )
         out = out[0] if isinstance(out, (tuple, list)) else out

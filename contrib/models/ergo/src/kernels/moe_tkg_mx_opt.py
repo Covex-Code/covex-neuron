@@ -986,7 +986,7 @@ def ergo_moe_tkg_mx_rows_kernel(
     assert block_t in (16, 32) and block_t % Tm == 0
     nsub = block_t // Tm
 
-    E, n_sh, _, Iq = up_codes.shape
+    _E, n_sh, _, Iq = up_codes.shape
     Ih = 2 * Iq
     Hh = H // 2
     Hh_half = Hh // 2
@@ -1421,51 +1421,114 @@ def _prepare_e5m2_scales(
         )
 
 
-def _expand_4blk_scale_tile(rel_sc_bf, sc_tile, g: int, p_blk: int, width: int, base_col_off: int = 0):
-    """Expand the 4 MXFP4 block scales for 128-row K-tile ``g`` into ``sc_tile [128, width]``."""
-    b0 = 4 * g
-    fold = b0 // p_blk
-    row_in_fold = b0 % p_blk
-    q_src = row_in_fold // 32
-    off = row_in_fold % 32
-    c0 = base_col_off + fold * width
-    q_len = min(32, p_blk)
-    for r in range(4):
-        nisa.nc_stream_shuffle(
-            src=rel_sc_bf[q_src * 32 : q_src * 32 + q_len, c0 : c0 + width],
-            dst=sc_tile[r * 32 : (r + 1) * 32, 0:width],
-            shuffle_mask=[off + r] * 32,
+def _transpose_perm_batched(dst, src, ident, K: int, T: int, perm_buf):
+    """``dst[p, b * J + j, t] = src[t, mx4.row_of(K, b, j, p)]`` using double-buffered ``[2, T, P]`` scratch."""
+    Gs, R, J, NS = mx4.tiling(K)
+    n = NS * J
+    TS = T + (T * 2) % 4 // 2
+    per_bank = min(n, 1024 // TS)
+    for j0 in range(0, n, per_bank):
+        nb = min(per_bank, n - j0)
+        tp = nl.ndarray((P, nb, TS), dtype=src.dtype, buffer=nl.psum)
+        for jj in range(nb):
+            t_idx = j0 + jj
+            b = t_idx // J
+            j = t_idx % J
+            pb = perm_buf[jj % 2]
+            for r in range(R):
+                nisa.tensor_copy(
+                    dst=pb[0:T, r * Gs : (r + 1) * Gs],
+                    src=src.ap(pattern=[[K, T], [mx4.MX_BLOCK, Gs]], offset=mx4.MX_BLOCK * Gs * b + J * r + j),
+                )
+            nisa.nc_matmul(dst=tp[0:P, jj, 0:T], stationary=pb[0:T, 0:P], moving=ident, is_transpose=True)
+        nisa.tensor_copy(dst=dst[0:P, j0 : j0 + nb, 0:T], src=tp[0:P, 0:nb, 0:T])
+
+
+def _build_rel_tile_from_row_s(
+    sc_u8_blk,
+    sc_f32,
+    s_bcast,
+    rel_dst,
+    Gs: int,
+    R: int,
+    width: int,
+    src_col_off: int = 0,
+    dst_col_off: int = 0,
+):
+    """Build ``rel_dst[0:P, dst_col_off : dst_col_off + width]`` BF16 ``2**(sc - S_row + 6)``
+    in ``mx4`` super-tile partition order (replicating ``Gs`` block rows ``R`` times into ``P``)."""
+    nisa.tensor_copy(dst=sc_f32[0:Gs, 0:width], src=sc_u8_blk[0:Gs, src_col_off : src_col_off + width])
+    nisa.tensor_tensor(
+        dst=sc_f32[0:Gs, 0:width],
+        data1=sc_f32[0:Gs, 0:width],
+        data2=s_bcast[0:Gs, 0:width],
+        op=nl.subtract,
+    )
+    d16 = rel_dst.ap(
+        pattern=[[cv._per_part(rel_dst), Gs], [1, width]],
+        offset=dst_col_off,
+        dtype=nl.uint16,
+    )
+    # BF16 bits of 2**(k) are (k + 127) << 7; here k = sc - S_row + 6 -> (sc - S_row) * 128 + 133 * 128.
+    nisa.tensor_scalar(
+        dst=d16,
+        data=sc_f32[0:Gs, 0:width],
+        op0=nl.multiply,
+        operand0=128.0,
+        op1=nl.add,
+        operand1=133.0 * 128.0,
+        engine=nisa.engine.scalar,
+    )
+    for r in range(1, R):
+        nisa.tensor_copy(
+            dst=rel_dst[r * Gs : (r + 1) * Gs, dst_col_off : dst_col_off + width],
+            src=rel_dst[0:Gs, dst_col_off : dst_col_off + width],
         )
+
+
+def _row_s_to_fp32_scale(s_row_f32, row_sc_dst, width: int, row_part_off: int = 0):
+    """Convert integer ``S_row`` in ``s_row_f32 [1, width]`` to exact FP32 ``2**(S_row - 127)``."""
+    row_u32 = row_sc_dst[row_part_off : row_part_off + 1, 0:width].ap(
+        pattern=[[cv._per_part(row_sc_dst), 1], [1, width]], offset=0, dtype=nl.uint32
+    )
+    nisa.tensor_scalar(
+        dst=row_u32,
+        data=s_row_f32[0:1, 0:width],
+        op0=nl.multiply,
+        operand0=8388608.0,  # 2**23, bit-exact FP32 exponent field
+        engine=nisa.engine.scalar,
+    )
 
 
 def e5m2_rows_sbuf_bytes(
     block_t: int,
     H: int,
     Ih: int,
-    nbuf: int = 3,
+    nbuf: int = 4,
     nconv: int = 2,
     up_g: int = 4,
+    precomputed_row_s: bool = False,
 ) -> int:
     """Conservative SBUF bytes/partition estimate (zero-overlap sum) for ``ergo_moe_tkg_mx_e5m2_rows_kernel``."""
     Hh = H // 2
-    NB_U = H // P
-    NB_D = Ih // P
+    _GU, _, JU, NSU = mx4.tiling(H)
+    _GD, _, JD, NSD = mx4.tiling(Ih)
+    NB_U = NSU * JU
+    NB_D = NSD * JD
     W = max(up_g * Ih, H)
-    n_fold_u = max(1, (H // BLK) // min(P, H // BLK))
-    n_fold_d = max(1, (Ih // BLK) // min(P, Ih // BLK))
-    rel_w = max(n_fold_u * Ih, n_fold_d * H)
-    u8_w = max(n_fold_u, n_fold_d) * Ih
+    u8_w = Ih if precomputed_row_s else max(NSU, NSD) * Ih
     total = 0
     total += H * 2  # x_sub [block_t, H] bf16
+    total += 2 * P * 2  # perm_buf [2 x (block_t, P)] bf16
     total += NB_U * block_t * 2  # xT [P, NB_U, block_t] bf16
     total += nbuf * (W // 2)  # cb uint8
     total += nconv * W  # f8_e4 fp8
-    total += nconv * Ih  # w_e5 [P, Ih] fp8 (stripe-pipelined, 4x smaller than W!)
-    total += u8_w * 1 + Ih * 4 * 2 + rel_w * 2 + Ih * 2  # sc_u8, sc_f32, sc_tmp, rel_sc, sc_tile
-    total += Ih * 4 * 2  # e_max_row, tmp_row
-    total += Ih * 4 * 2  # row_sc_u [1, Ih], row_sc_d [n_stripes_d * 32, Ih] (quadrant-aligned)
+    total += nconv * Ih  # w_e5 [P, Ih] fp8 (stripe-pipelined)
+    total += u8_w * 1 + Ih * 4 * 2 + H * 2  # sc_u8, sc_f32, sc_tmp, rel_sc [P, H] (NO sc_tile!)
+    total += Ih * 4 if precomputed_row_s else Ih * 4 * 2  # e_max_row (+ tmp_row if on-chip max)
+    total += Ih * 4 * 2  # row_sc_u, row_sc_d
     total += Ih * 4 + Ih * 2 + NB_D * block_t * 2  # hpre, h, hT
-    total += 3 * Hh * 4 + 2 * CT_N * 4  # y_own, y_oth, y_recv, g_row [1, CT_N], g_tile [block_t, CT_N]
+    total += 3 * Hh * 4 + 2 * CT_N * 4  # y_own, y_oth, y_recv, g_row, g_tile
     return total
 
 
@@ -1481,68 +1544,74 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     dn_codes,
     dn_sc,
     expert_norm,
+    up_row_s=None,
+    dn_row_s=None,
     eps: float = 1e-6,
     dge: str = "auto",
-    nbuf: int = 3,
+    nbuf: int = 4,
     nconv: int = 2,
     up_g: int = 4,
     scale_engine: str = "split",
-    vector_frac: float = 0.25,
+    vector_frac: float = 0.3125,
 ):
-    """On-chip Exact E5M2 Dense MXFP4 MoE kernel (native 4-bit HBM -> dense 128 x BLOCK_T PE).
+    """On-chip Exact E5M2 Dense MXFP4 MoE kernel v3 (native 4-bit HBM -> dense 128 x BLOCK_T PE).
 
-    Keeps the exact untouched ``pack_experts()`` native 4-bit MXFP4 HBM storage (0 zeroed
-    blocks, 9.59 GiB/core, W4A16 BF16 activations, exact FP32 accumulation), and recodes
-    each weight tile on-chip into exact ``float8_e5m2`` relative to a per-output-column
-    power-of-two exponent ``S_row = max(e_max - 13, 2)``.
-
-    Zero-spill SBUF layout (<= 184 KiB/partition at full H=8192, I=4096, BLOCK_T=32):
-    shares one ``rel_sc`` buffer across up/down, computes scale reductions and E5M2
-    recoding in ``Ih``-column stripes with double-buffered ``w_e5 [P, Ih]`` overlapped
-    across Vector + GpSimd engines, and folds ``row_sc_u/d`` to ``[Q, CT_N]`` so NKI's
-    fast SBUF allocator succeeds with zero HBM spill.
+    Key hardware optimizations over v2:
+    1. **mx4 super-tile interleaved DMA layout**: reads ``up_codes`` / ``dn_codes`` directly in
+       ``mx4.row_of`` partition order so one ``rel_sc`` tile aligns 1-to-1 with all 128 partitions
+       across all 32 Up tiles and 16 Down tiles, eliminating all 512 ``_expand_4blk_scale_tile``
+       ``STREAM_SHUFFLE`` instructions and freeing ``sc_tile`` (4 KiB SBUF).
+    2. **Optional precomputed static row exponents (``up_row_s`` / ``dn_row_s``)**: when provided
+       (5 MB total across 63 layers, untouched native 4-bit HBM weights), skips on-chip
+       ``_col_max_e8m0`` reductions (eliminating 60 more ``STREAM_SHUFFLE`` + 60 ``maximum`` ops
+       per expert chunk). Falls back to exact on-chip max when omitted.
+    3. **Balanced VectorE / GpSimd scale recoding (``vector_frac = 0.3125``)**: balances
+       VectorE (``0.375`` decode + ``0.3125`` scale = ``0.6875``) with GpSimd (``0.6875`` scale),
+       cutting conversion wall time by ~31% vs GpSimd-only while staying zero-spill in SBUF.
     """
     T, H = x.shape
     _, block_t = chunk_tok.shape
     assert block_t in (1, 2, 4, 8, 16, 32)
 
-    E, n_sh, _, Iq = up_codes.shape
+    _E, n_sh, _, Iq = up_codes.shape
     Ih = 2 * Iq
     Hh = H // 2
     s = nl.program_id(axis=0)
     NQ = Ih // CT_N
     HQ = H // CT_N
-    NB_U = H // P
-    NB_D = Ih // P
+    GU, RU, JU, NSU = mx4.tiling(H)
+    GD, RD, JD, NSD = mx4.tiling(Ih)
+    NB_U = NSU * JU
+    NB_D = NSD * JD
     N_BG = HQ // QB
     N_BLK_U = H // BLK
     N_BLK_D = Ih // BLK
     n_stripes_d = H // Ih
+    up_g_eff = min(up_g, JU)
     assert n_sh == 2 and nl.num_programs(axes=0) == 2
-    assert NQ <= QB and HQ % QB == 0 and NB_U % up_g == 0 and H % Ih == 0 and Ih % CT_N == 0
+    assert NQ <= QB and HQ % QB == 0 and JU % up_g_eff == 0 and H % Ih == 0 and Ih % CT_N == 0
     assert n_stripes_d <= 4, f"n_stripes_d={n_stripes_d} exceeds 4 SBUF quadrants"
-    assert e5m2_rows_sbuf_bytes(block_t, H, Ih, nbuf, nconv, up_g) <= SBUF_BUDGET + 8 * 1024
+    use_pre_u = up_row_s is not None
+    use_pre_d = dn_row_s is not None
+    assert e5m2_rows_sbuf_bytes(
+        block_t, H, Ih, nbuf, nconv, up_g_eff, precomputed_row_s=(use_pre_u and use_pre_d)
+    ) <= SBUF_BUDGET + 8 * 1024
 
-    p_blk_u = min(P, N_BLK_U)
-    n_fold_u = N_BLK_U // p_blk_u
-    p_blk_d = min(P, N_BLK_D)
-    n_fold_d = N_BLK_D // p_blk_d
-    P_SC = max(32, p_blk_u, p_blk_d)
-
+    P_SC = max(32, GU, GD)
     bf = nl.bfloat16
-    W = max(up_g * Ih, H)
+    W = max(up_g_eff * Ih, H)
     out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
     mode = {"auto": nisa.dge_mode.unknown, "hw": nisa.dge_mode.hwdge, "hw2": nisa.dge_mode.hwdge}[dge]
     engines = [nisa.engine.sync, nisa.engine.scalar] if dge == "hw2" else [nisa.engine.unknown] * 2
 
-    def _apply_e5m2_scale(dst_e5, src_e4, sc_tile_bf, src_col_off: int, n_cols: int):
+    def _apply_e5m2_scale(dst_e5, src_e4, sc_bf, src_col_off: int, n_cols: int, sc_col_off: int = 0):
         if scale_engine == "split":
             vc = int(n_cols * vector_frac) // 16 * 16
             if vc > 0:
                 nisa.tensor_tensor(
                     dst=dst_e5[0:P, 0:vc],
                     data1=src_e4[0:P, src_col_off : src_col_off + vc],
-                    data2=sc_tile_bf[0:P, 0:vc],
+                    data2=sc_bf[0:P, sc_col_off : sc_col_off + vc],
                     op=nl.multiply,
                     engine=nisa.engine.vector,
                 )
@@ -1550,7 +1619,7 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
                 nisa.tensor_tensor(
                     dst=dst_e5[0:P, vc:n_cols],
                     data1=src_e4[0:P, src_col_off + vc : src_col_off + n_cols],
-                    data2=sc_tile_bf[0:P, vc:n_cols],
+                    data2=sc_bf[0:P, sc_col_off + vc : sc_col_off + n_cols],
                     op=nl.multiply,
                     engine=nisa.engine.gpsimd,
                 )
@@ -1559,17 +1628,10 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
             nisa.tensor_tensor(
                 dst=dst_e5[0:P, 0:n_cols],
                 data1=src_e4[0:P, src_col_off : src_col_off + n_cols],
-                data2=sc_tile_bf[0:P, 0:n_cols],
+                data2=sc_bf[0:P, sc_col_off : sc_col_off + n_cols],
                 op=nl.multiply,
                 engine=eng,
             )
-
-    def _broadcast_row_q(src_2d, row_idx: int, n_rows_src: int, dst_tile):
-        nisa.nc_stream_shuffle(
-            src=src_2d[0:n_rows_src, 0:CT_N],
-            dst=dst_tile[0:block_t, 0:CT_N],
-            shuffle_mask=[row_idx] * 32,
-        )
 
     cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=cnt_sb, src=num_chunks)
@@ -1582,6 +1644,7 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     tok_idx = nl.ndarray((block_t, 1), dtype=nl.int32, buffer=nl.sbuf)
     aff_sb = nl.ndarray((block_t, 1), dtype=nl.float32, buffer=nl.sbuf)
     x_sub = nl.ndarray((block_t, H), dtype=bf, buffer=nl.sbuf)
+    perm_buf = [nl.ndarray((block_t, P), dtype=bf, buffer=nl.sbuf) for _ in range(2)]
     ident = nl.shared_identity_matrix(block_t, dtype=bf)
     xT = nl.ndarray((P, NB_U, block_t), dtype=bf, buffer=nl.sbuf)
 
@@ -1589,17 +1652,18 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
     f8_e4 = [nl.ndarray((P, W), dtype=nl.float8_e4m3, buffer=nl.sbuf) for _ in range(nconv)]
     w_e5 = [nl.ndarray((P, Ih), dtype=nl.float8_e5m2, buffer=nl.sbuf) for _ in range(nconv)]
 
-    # Compact shared on-chip scale work buffers (width = Ih = 2048; single shared rel_sc).
-    sc_u8 = nl.ndarray((P_SC, max(n_fold_u, n_fold_d) * Ih), dtype=nl.uint8, buffer=nl.sbuf)
+    # Compact shared on-chip scale work buffers; rel_sc holds [P, H] in mx4 partition order (NO sc_tile!).
+    sc_u8_w = Ih if (use_pre_u and use_pre_d) else max(NSU, NSD) * Ih
+    sc_u8 = nl.ndarray((P_SC, sc_u8_w), dtype=nl.uint8, buffer=nl.sbuf)
     sc_f32 = nl.ndarray((P_SC, Ih), dtype=nl.float32, buffer=nl.sbuf)
     sc_tmp = nl.ndarray((P_SC, Ih), dtype=nl.float32, buffer=nl.sbuf)
-    rel_sc = nl.ndarray((P_SC, max(n_fold_u * Ih, n_fold_d * H)), dtype=bf, buffer=nl.sbuf)
-    sc_tile = nl.ndarray((P, Ih), dtype=bf, buffer=nl.sbuf)
+    rel_sc = nl.ndarray((P, H), dtype=bf, buffer=nl.sbuf)
 
+    row_s_u8 = nl.ndarray((1, Ih), dtype=nl.uint8, buffer=nl.sbuf) if (use_pre_u or use_pre_d) else None
     row_sc_u = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
     row_sc_d = nl.ndarray((n_stripes_d * 32, Ih), dtype=nl.float32, buffer=nl.sbuf)
     e_max_row = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
-    tmp_row = nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
+    tmp_row = None if (use_pre_u and use_pre_d) else nl.ndarray((1, Ih), dtype=nl.float32, buffer=nl.sbuf)
 
     hpre = nl.ndarray((block_t, Ih), dtype=nl.float32, buffer=nl.sbuf)
     h = nl.ndarray((block_t, Ih), dtype=bf, buffer=nl.sbuf)
@@ -1645,56 +1709,96 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
             src=x.ap(pattern=[[H, block_t], [1, H]], vector_offset=tok_idx, indirect_dim=0),
             oob_mode=nisa.oob_mode.skip,
         )
-        _transpose_tiles(xT, x_sub, ident, NB_U, block_t)
+        _transpose_perm_batched(xT, x_sub, ident, H, block_t, perm_buf)
 
         dma_n = 0
         conv_k = 0
-        # ---- Up projection: load up_sc once, build exact E5M2 relative scales, 100%-dense matmuls
-        for f in range(n_fold_u):
+        # ---- Up projection: mx4 super-tile layout -> 0 per-tile STREAM_SHUFFLEs
+        if use_pre_u:
             nisa.dma_copy(
-                dst=sc_u8[0:p_blk_u, f * Ih : (f + 1) * Ih],
-                src=up_sc.ap(
-                    pattern=[[Ih, p_blk_u], [1, Ih]],
-                    offset=(s * N_BLK_U + f * p_blk_u) * Ih,
+                dst=row_s_u8[0:1, 0:Ih],
+                src=up_row_s.ap(
+                    pattern=[[Ih, 1], [1, Ih]],
+                    offset=s * Ih,
                     scalar_offset=cur,
                     indirect_dim=0,
                 ),
                 dge_mode=mode,
             )
-        _prepare_e5m2_scales(
-            sc_u8, sc_f32, sc_tmp, rel_sc, row_sc_u, e_max_row, tmp_row, N_BLK_U, Ih, rel_col_off=0, row_part_off=0
-        )
-
-        ps_u = nl.ndarray((NQ * CT, CT_N), dtype=nl.float32, buffer=nl.psum)
-        for g in range(NB_U):
-            jj = g % up_g
-            if jj == 0:
-                c = cb[dma_n % nbuf]
-                conv_k = dma_n % nconv
-                dma_n += 1
+            nisa.tensor_copy(dst=e_max_row[0:1, 0:Ih], src=row_s_u8[0:1, 0:Ih])
+            _row_s_to_fp32_scale(e_max_row, row_sc_u, Ih, row_part_off=0)
+            _broadcast_row0(e_max_row[0:1, 0:Ih], sc_tmp[0:GU, 0:Ih])
+        else:
+            for b in range(NSU):
                 nisa.dma_copy(
-                    dst=c.ap(pattern=[[W // 2, P], [Iq, up_g], [1, Iq]], offset=0),
-                    src=up_codes.ap(
-                        pattern=[[Iq, P], [P * Iq, up_g], [1, Iq]],
-                        offset=(s * H + g * P) * Iq,
+                    dst=sc_u8[0:GU, b * Ih : (b + 1) * Ih],
+                    src=up_sc.ap(
+                        pattern=[[Ih, GU], [1, Ih]],
+                        offset=(s * N_BLK_U + GU * b) * Ih,
                         scalar_offset=cur,
                         indirect_dim=0,
                     ),
                     dge_mode=mode,
-                    engine=engines[dma_n % 2],
                 )
-                cv.decode(f8_e4[conv_k], c, Ih, rows=up_g)
-            wk = g % nconv
-            _expand_4blk_scale_tile(rel_sc, sc_tile, g, p_blk_u, Ih, base_col_off=0)
-            _apply_e5m2_scale(w_e5[wk], f8_e4[conv_k], sc_tile, jj * Ih, Ih)
-            for q in range(NQ):
-                nisa.nc_matmul(
-                    dst=ps_u[q * CT : q * CT + block_t, 0:CT_N],
-                    stationary=xT[0:P, g, 0:block_t],
-                    moving=w_e5[wk][0:P, q * CT_N : (q + 1) * CT_N],
-                    tile_position=(0, q * CT),
-                    tile_size=(P, CT),
+            nisa.tensor_copy(dst=sc_tmp[0:GU, 0:Ih], src=sc_u8[0:GU, 0:Ih])
+            for b in range(1, NSU):
+                nisa.tensor_copy(dst=sc_f32[0:GU, 0:Ih], src=sc_u8[0:GU, b * Ih : (b + 1) * Ih])
+                nisa.tensor_tensor(
+                    dst=sc_tmp[0:GU, 0:Ih], data1=sc_tmp[0:GU, 0:Ih], data2=sc_f32[0:GU, 0:Ih], op=nl.maximum
                 )
+            _col_max_e8m0(sc_tmp[0:GU, 0:Ih], sc_f32[0:GU, 0:Ih], e_max_row, tmp_row, GU, Ih)
+            nisa.tensor_scalar(dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.subtract, operand0=13.0)
+            nisa.tensor_scalar(dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.maximum, operand0=2.0)
+            _row_s_to_fp32_scale(e_max_row, row_sc_u, Ih, row_part_off=0)
+            _broadcast_row0(e_max_row[0:1, 0:Ih], sc_tmp[0:GU, 0:Ih])
+
+        ps_u = nl.ndarray((NQ * CT, CT_N), dtype=nl.float32, buffer=nl.psum)
+        for b in range(NSU):
+            if use_pre_u:
+                nisa.dma_copy(
+                    dst=sc_u8[0:GU, 0:Ih],
+                    src=up_sc.ap(
+                        pattern=[[Ih, GU], [1, Ih]],
+                        offset=(s * N_BLK_U + GU * b) * Ih,
+                        scalar_offset=cur,
+                        indirect_dim=0,
+                    ),
+                    dge_mode=mode,
+                )
+                _build_rel_tile_from_row_s(sc_u8, sc_f32, sc_tmp, rel_sc, GU, RU, Ih, src_col_off=0, dst_col_off=0)
+            else:
+                _build_rel_tile_from_row_s(
+                    sc_u8, sc_f32, sc_tmp, rel_sc, GU, RU, Ih, src_col_off=b * Ih, dst_col_off=0
+                )
+            for g in range(JU // up_g_eff):
+                c = cb[dma_n % nbuf]
+                conv_k = dma_n % nconv
+                dma_n += 1
+                for r in range(RU):
+                    nisa.dma_copy(
+                        dst=c.ap(pattern=[[W // 2, GU], [Iq, up_g_eff], [1, Iq]], offset=r * GU * (W // 2)),
+                        src=up_codes.ap(
+                            pattern=[[32 * Iq, GU], [Iq, up_g_eff], [1, Iq]],
+                            offset=(s * H + 32 * GU * b + JU * r + g * up_g_eff) * Iq,
+                            scalar_offset=cur,
+                            indirect_dim=0,
+                        ),
+                        dge_mode=mode,
+                        engine=engines[dma_n % 2],
+                    )
+                cv.decode(f8_e4[conv_k], c, Ih, rows=up_g_eff)
+                for jj in range(up_g_eff):
+                    t_idx = b * JU + g * up_g_eff + jj
+                    wk = jj % nconv
+                    _apply_e5m2_scale(w_e5[wk], f8_e4[conv_k], rel_sc, jj * Ih, Ih, sc_col_off=0)
+                    for q in range(NQ):
+                        nisa.nc_matmul(
+                            dst=ps_u[q * CT : q * CT + block_t, 0:CT_N],
+                            stationary=xT[0:P, t_idx, 0:block_t],
+                            moving=w_e5[wk][0:P, q * CT_N : (q + 1) * CT_N],
+                            tile_position=(0, q * CT),
+                            tile_size=(P, CT),
+                        )
 
         for q in range(NQ):
             nisa.tensor_copy(
@@ -1710,68 +1814,187 @@ def ergo_moe_tkg_mx_e5m2_rows_kernel(
             )
         nisa.activation(dst=hpre, op=nl.relu, data=hpre)
         nisa.activation(dst=h, op=nl.square, data=hpre)
-        _transpose_tiles(hT, h, ident, NB_D, block_t)
+        _transpose_perm_batched(hT, h, ident, Ih, block_t, perm_buf)
 
-        # ---- Down projection: process dn_sc in Ih-wide stripes -> rel_sc [p_blk_d, n_fold_d * H]
-        for st in range(n_stripes_d):
-            sc0 = st * Ih
-            for f in range(n_fold_d):
+        # ---- Down projection: mx4 super-tile layout -> 0 per-tile STREAM_SHUFFLEs
+        ps_d = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(N_BG)]
+        if NSD == 1:
+            for st in range(n_stripes_d):
+                sc0 = st * Ih
                 nisa.dma_copy(
-                    dst=sc_u8[0:p_blk_d, f * Ih : (f + 1) * Ih],
+                    dst=sc_u8[0:GD, 0:Ih],
                     src=dn_sc.ap(
-                        pattern=[[H, p_blk_d], [1, Ih]],
-                        offset=(s * N_BLK_D + f * p_blk_d) * H + sc0,
+                        pattern=[[H, GD], [1, Ih]],
+                        offset=(s * N_BLK_D) * H + sc0,
                         scalar_offset=cur,
                         indirect_dim=0,
                     ),
                     dge_mode=mode,
                 )
-            _prepare_e5m2_scales(
-                sc_u8,
-                sc_f32,
-                sc_tmp,
-                rel_sc,
-                row_sc_d,
-                e_max_row,
-                tmp_row,
-                N_BLK_D,
-                Ih,
-                rel_col_off=st * n_fold_d * Ih,
-                row_part_off=st * 32,
-            )
-
-        ps_d = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(N_BG)]
-        for g in range(NB_D):
-            c = cb[dma_n % nbuf]
-            k = dma_n % nconv
-            dma_n += 1
-            nisa.dma_copy(
-                dst=c[0:P, 0:Hh],
-                src=dn_codes.ap(
-                    pattern=[[Hh, P], [1, Hh]],
-                    offset=(s * Ih + g * P) * Hh,
-                    scalar_offset=cur,
-                    indirect_dim=0,
-                ),
-                dge_mode=mode,
-                engine=engines[dma_n % 2],
-            )
-            cv.decode(f8_e4[k], c, H, rows=1)
-            for st in range(n_stripes_d):
-                wk = st % nconv
-                _expand_4blk_scale_tile(rel_sc, sc_tile, g, p_blk_d, Ih, base_col_off=st * n_fold_d * Ih)
-                _apply_e5m2_scale(w_e5[wk], f8_e4[k], sc_tile, st * Ih, Ih)
-                for q_loc in range(NQ):
-                    kk = st * NQ + q_loc
-                    bg = kk // QB
-                    q = kk % QB
-                    nisa.nc_matmul(
-                        dst=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
-                        stationary=hT[0:P, g, 0:block_t],
-                        moving=w_e5[wk][0:P, q_loc * CT_N : (q_loc + 1) * CT_N],
-                        tile_position=(0, q * CT),
-                        tile_size=(P, CT),
+                if use_pre_d:
+                    nisa.dma_copy(
+                        dst=row_s_u8[0:1, 0:Ih],
+                        src=dn_row_s.ap(
+                            pattern=[[H, 1], [1, Ih]],
+                            offset=s * H + sc0,
+                            scalar_offset=cur,
+                            indirect_dim=0,
+                        ),
+                        dge_mode=mode,
                     )
+                    nisa.tensor_copy(dst=e_max_row[0:1, 0:Ih], src=row_s_u8[0:1, 0:Ih])
+                else:
+                    nisa.tensor_copy(dst=sc_tmp[0:GD, 0:Ih], src=sc_u8[0:GD, 0:Ih])
+                    _col_max_e8m0(sc_tmp[0:GD, 0:Ih], sc_f32[0:GD, 0:Ih], e_max_row, tmp_row, GD, Ih)
+                    nisa.tensor_scalar(
+                        dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.subtract, operand0=13.0
+                    )
+                    nisa.tensor_scalar(
+                        dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.maximum, operand0=2.0
+                    )
+                _row_s_to_fp32_scale(e_max_row, row_sc_d, Ih, row_part_off=st * 32)
+                _broadcast_row0(e_max_row[0:1, 0:Ih], sc_tmp[0:GD, 0:Ih])
+                _build_rel_tile_from_row_s(sc_u8, sc_f32, sc_tmp, rel_sc, GD, RD, Ih, src_col_off=0, dst_col_off=sc0)
+
+            for j in range(JD):
+                c = cb[dma_n % nbuf]
+                k = dma_n % nconv
+                dma_n += 1
+                for r in range(RD):
+                    nisa.dma_copy(
+                        dst=c[r * GD : (r + 1) * GD, 0:Hh],
+                        src=dn_codes.ap(
+                            pattern=[[32 * Hh, GD], [1, Hh]],
+                            offset=(s * Ih + JD * r + j) * Hh,
+                            scalar_offset=cur,
+                            indirect_dim=0,
+                        ),
+                        dge_mode=mode,
+                        engine=engines[dma_n % 2],
+                    )
+                cv.decode(f8_e4[k], c, H, rows=1)
+                for st in range(n_stripes_d):
+                    wk = st % nconv
+                    _apply_e5m2_scale(w_e5[wk], f8_e4[k], rel_sc, st * Ih, Ih, sc_col_off=st * Ih)
+                    for q_loc in range(NQ):
+                        kk = st * NQ + q_loc
+                        bg = kk // QB
+                        q = kk % QB
+                        nisa.nc_matmul(
+                            dst=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
+                            stationary=hT[0:P, j, 0:block_t],
+                            moving=w_e5[wk][0:P, q_loc * CT_N : (q_loc + 1) * CT_N],
+                            tile_position=(0, q * CT),
+                            tile_size=(P, CT),
+                        )
+        else:
+            # General NSD > 1 path (for Ih > 4096): compute S_row once per stripe, then loop super-tiles.
+            for st in range(n_stripes_d):
+                sc0 = st * Ih
+                if use_pre_d:
+                    nisa.dma_copy(
+                        dst=row_s_u8[0:1, 0:Ih],
+                        src=dn_row_s.ap(
+                            pattern=[[H, 1], [1, Ih]],
+                            offset=s * H + sc0,
+                            scalar_offset=cur,
+                            indirect_dim=0,
+                        ),
+                        dge_mode=mode,
+                    )
+                    nisa.tensor_copy(dst=e_max_row[0:1, 0:Ih], src=row_s_u8[0:1, 0:Ih])
+                else:
+                    for b in range(NSD):
+                        nisa.dma_copy(
+                            dst=sc_u8[0:GD, b * Ih : (b + 1) * Ih],
+                            src=dn_sc.ap(
+                                pattern=[[H, GD], [1, Ih]],
+                                offset=(s * N_BLK_D + GD * b) * H + sc0,
+                                scalar_offset=cur,
+                                indirect_dim=0,
+                            ),
+                            dge_mode=mode,
+                        )
+                    nisa.tensor_copy(dst=sc_tmp[0:GD, 0:Ih], src=sc_u8[0:GD, 0:Ih])
+                    for b in range(1, NSD):
+                        nisa.tensor_copy(dst=sc_f32[0:GD, 0:Ih], src=sc_u8[0:GD, b * Ih : (b + 1) * Ih])
+                        nisa.tensor_tensor(
+                            dst=sc_tmp[0:GD, 0:Ih], data1=sc_tmp[0:GD, 0:Ih], data2=sc_f32[0:GD, 0:Ih], op=nl.maximum
+                        )
+                    _col_max_e8m0(sc_tmp[0:GD, 0:Ih], sc_f32[0:GD, 0:Ih], e_max_row, tmp_row, GD, Ih)
+                    nisa.tensor_scalar(
+                        dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.subtract, operand0=13.0
+                    )
+                    nisa.tensor_scalar(
+                        dst=e_max_row[0:1, 0:Ih], data=e_max_row[0:1, 0:Ih], op0=nl.maximum, operand0=2.0
+                    )
+                _row_s_to_fp32_scale(e_max_row, row_sc_d, Ih, row_part_off=st * 32)
+            for b in range(NSD):
+                for st in range(n_stripes_d):
+                    sc0 = st * Ih
+                    nisa.dma_copy(
+                        dst=sc_u8[0:GD, 0:Ih],
+                        src=dn_sc.ap(
+                            pattern=[[H, GD], [1, Ih]],
+                            offset=(s * N_BLK_D + GD * b) * H + sc0,
+                            scalar_offset=cur,
+                            indirect_dim=0,
+                        ),
+                        dge_mode=mode,
+                    )
+                    # Recover integer S_row from row_sc_d bits (row_u32 >> 23) or reload dn_row_s.
+                    if use_pre_d:
+                        nisa.dma_copy(
+                            dst=row_s_u8[0:1, 0:Ih],
+                            src=dn_row_s.ap(
+                                pattern=[[H, 1], [1, Ih]],
+                                offset=s * H + sc0,
+                                scalar_offset=cur,
+                                indirect_dim=0,
+                            ),
+                            dge_mode=mode,
+                        )
+                        nisa.tensor_copy(dst=e_max_row[0:1, 0:Ih], src=row_s_u8[0:1, 0:Ih])
+                    else:
+                        row_u32 = row_sc_d[st * 32 : st * 32 + 1, 0:Ih].ap(
+                            pattern=[[cv._per_part(row_sc_d), 1], [1, Ih]], offset=0, dtype=nl.uint32
+                        )
+                        nisa.tensor_scalar(
+                            dst=e_max_row[0:1, 0:Ih], data=row_u32, op0=nl.right_shift, operand0=23
+                        )
+                    _broadcast_row0(e_max_row[0:1, 0:Ih], sc_tmp[0:GD, 0:Ih])
+                    _build_rel_tile_from_row_s(sc_u8, sc_f32, sc_tmp, rel_sc, GD, RD, Ih, src_col_off=0, dst_col_off=sc0)
+                for j in range(JD):
+                    c = cb[dma_n % nbuf]
+                    k = dma_n % nconv
+                    dma_n += 1
+                    for r in range(RD):
+                        nisa.dma_copy(
+                            dst=c[r * GD : (r + 1) * GD, 0:Hh],
+                            src=dn_codes.ap(
+                                pattern=[[32 * Hh, GD], [1, Hh]],
+                                offset=(s * Ih + 32 * GD * b + JD * r + j) * Hh,
+                                scalar_offset=cur,
+                                indirect_dim=0,
+                            ),
+                            dge_mode=mode,
+                            engine=engines[dma_n % 2],
+                        )
+                    cv.decode(f8_e4[k], c, H, rows=1)
+                    for st in range(n_stripes_d):
+                        wk = st % nconv
+                        _apply_e5m2_scale(w_e5[wk], f8_e4[k], rel_sc, st * Ih, Ih, sc_col_off=st * Ih)
+                        for q_loc in range(NQ):
+                            kk = st * NQ + q_loc
+                            bg = kk // QB
+                            q = kk % QB
+                            nisa.nc_matmul(
+                                dst=ps_d[bg][q * CT : q * CT + block_t, 0:CT_N],
+                                stationary=hT[0:P, b * JD + j, 0:block_t],
+                                moving=w_e5[wk][0:P, q_loc * CT_N : (q_loc + 1) * CT_N],
+                                tile_position=(0, q * CT),
+                                tile_size=(P, CT),
+                            )
 
         # ---- Fused epilogue: recover per-column FP32 scale BEFORE cross-core sendrecv
         half_q = HQ // 2

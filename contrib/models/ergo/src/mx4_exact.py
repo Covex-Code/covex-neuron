@@ -31,20 +31,115 @@ class CarrierProfile:
     anchor: int
     max_span_normal: int
     max_span_subnormal: int
+    e_min_normal: int
+    e_max_normal: int
+    # Minimum subnormal exponent for exact m=1.0 and m=1.5 (m=1.5 needs 1 extra mantissa bit).
+    e_min_sub_10: int
+    e_min_sub_15: int
+    max_mantissa_at_emax: float = 1.5  # legacy_e4m3 caps at 240 (1.875*2^7 -> 6.0 fits at 2^5=192)
     min_outer_exp: int = 2  # avoids FP32 subnormal outer scale 2^(S - 127)
 
 
 CARRIERS: dict[str, CarrierProfile] = {
-    "legacy_e4m3": CarrierProfile("legacy_e4m3", anchor=5, max_span_normal=10, max_span_subnormal=13),
-    "e4m3fn": CarrierProfile("e4m3fn", anchor=6, max_span_normal=11, max_span_subnormal=14),
-    "e5m2": CarrierProfile("e5m2", anchor=13, max_span_normal=26, max_span_subnormal=28),
+    # Trn2 legacy E4M3: bias=7, normal E in [-6, 7] (max 240 = 1.875 * 2^7); subnormal E_min=-9 (m=1.0), -8 (m=1.5).
+    "legacy_e4m3": CarrierProfile("legacy_e4m3", 5, 10, 13, -6, 7, -9, -8),
+    # OCP E4M3FN: bias=7, normal E in [-6, 8] (448 = 1.75 * 2^8 -> both 4.0 and 6.0 fit at E=8); subnormal -9 / -8.
+    "e4m3fn": CarrierProfile("e4m3fn", 6, 11, 14, -6, 8, -9, -8),
+    # IEEE / Trn2 E5M2: bias=15, normal E in [-14, 15] (57344 = 1.75 * 2^15); subnormal -16 (m=1.0), -15 (m=1.5).
+    "e5m2": CarrierProfile("e5m2", 13, 26, 28, -14, 15, -16, -15),
 }
+
+# Unbiased exponent p(code & 7) and whether mantissa is 1.5 (True) vs 1.0 (False) for nonzero E2M1 codes 1..7.
+_E2M1_EXP = {1: -1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 2, 7: 2}
+_E2M1_HALF = {1: False, 2: False, 3: True, 4: False, 5: True, 6: False, 7: True}
 
 
 def exact_span_bound(fmt: str = "e5m2", allow_subnormals: bool = False) -> int:
     """Tight unified ``Delta_e`` bound over all 16 signed E2M1 codes."""
     prof = CARRIERS[fmt.lower()]
     return prof.max_span_subnormal if allow_subnormals else prof.max_span_normal
+
+
+def compute_e5m2_row_exponents(scales_k_n: torch.Tensor) -> torch.Tensor:
+    """Compute per-output-column integer anchor exponent ``S_row = max(e_max - 13, 2)`` (uint8).
+
+    Args:
+        scales_k_n: uint8 UE8M0 block scales ``[..., K/32, N]``.
+
+    Returns:
+        uint8 tensor ``[..., N]`` of exact E5M2 anchor exponents ``S_row``.
+    """
+    prof = CARRIERS["e5m2"]
+    s_row = (scales_k_n.to(torch.int32).amax(dim=-2) - prof.anchor).clamp(min=prof.min_outer_exp)
+    return s_row.to(torch.uint8).contiguous()
+
+
+def codeword_exact_interval(
+    block_exp: int,
+    nonzero_mag_codes: set[int] | list[int] | tuple[int, ...],
+    fmt: str = "e5m2",
+    allow_subnormals: bool = False,
+) -> tuple[int, int] | None:
+    """Exact feasible outer-exponent interval ``[r_lo, r_hi]`` for one MXFP4 block.
+
+    Given UE8M0 block exponent ``e`` and the set of active nonzero magnitude codes
+    ``m in {1..7}`` (representing ``{0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}``), an outer
+    scale ``2^(r - 127)`` represents every weight in the block value-exactly in ``fmt``
+    iff ``r_lo <= r <= r_hi``. Returns ``None`` for an all-zero block (always exact).
+    """
+    mags = [int(c) & 7 for c in nonzero_mag_codes if (int(c) & 7) != 0]
+    if not mags:
+        return None
+    prof = CARRIERS[fmt.lower()]
+    r_lo = prof.min_outer_exp
+    r_hi = 254
+    for m in mags:
+        p = _E2M1_EXP[m]
+        e_min = (prof.e_min_sub_15 if _E2M1_HALF[m] else prof.e_min_sub_10) if allow_subnormals else prof.e_min_normal
+        r_lo = max(r_lo, int(block_exp) + p - prof.e_max_normal)
+        r_hi = min(r_hi, int(block_exp) + p - e_min)
+    return (r_lo, r_hi)
+
+
+def codeword_min_scale_bands(
+    block_exponents: list[int] | tuple[int, ...],
+    block_mag_codes: list[set[int] | list[int] | tuple[int, ...]],
+    fmt: str = "e5m2",
+    allow_subnormals: bool = False,
+) -> list[tuple[int, list[int]]]:
+    """Provably minimum-band interval-stabbing partition using per-block active codewords.
+
+    Generalizes ``min_scale_bands`` to exploit blocks whose active codes are a strict
+    subset of ``{0.5..6.0}`` (widening their feasible outer-exponent interval ``[L_i, U_i]``).
+    Greedy stabbing at the minimum right endpoint ``min(U_i)`` yields the minimum number of
+    shared-scale bands with **0 newly zeroed blocks**.
+    """
+    intervals: list[tuple[int, int, int]] = []  # (U_i, L_i, idx)
+    for idx, (e, mags) in enumerate(zip(block_exponents, block_mag_codes)):
+        iv = codeword_exact_interval(e, mags, fmt=fmt, allow_subnormals=allow_subnormals)
+        if iv is None:
+            continue
+        r_lo, r_hi = iv
+        if r_lo > r_hi:
+            raise ValueError(f"Block {idx} (exp={e}) has no exact outer exponent in {fmt}: [{r_lo}, {r_hi}]")
+        intervals.append((r_hi, r_lo, idx))
+    if not intervals:
+        return []
+    intervals.sort(key=lambda t: (t[0], t[1], t[2]))
+    bands: list[tuple[int, list[int]]] = []
+    remaining = intervals
+    while remaining:
+        stab = remaining[0][0]
+        covered: list[int] = []
+        nxt: list[tuple[int, int, int]] = []
+        for r_hi, r_lo, idx in remaining:
+            if r_lo <= stab <= r_hi:
+                covered.append(idx)
+            else:
+                nxt.append((r_hi, r_lo, idx))
+        bands.append((stab, sorted(covered)))
+        remaining = nxt
+    return bands
 
 
 def row_exact_e5m2_eligible(
