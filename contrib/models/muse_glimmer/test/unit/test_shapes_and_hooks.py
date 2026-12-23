@@ -4,10 +4,12 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from vllm import ModelRegistry
 
 from muse_glimmer_neuron import ARCH, shapes
 from muse_glimmer_neuron.factory import MuseGlimmerForConditionalGeneration
+from muse_glimmer_neuron.model_bf16 import MuseGlimmerForCausalLM
 from vllm_neuron.model.neuron_config import EncoderNeuronConfig
 from vllm_neuron.model.registry import get_models
 
@@ -77,11 +79,25 @@ def test_merge_factor_and_encoder_budget():
     assert cls.get_max_encoder_embed_budget(_hf_config(), _encoder_config()) == 520
 
 
-def test_encoder_blocks_per_request():
-    # 520 embeddings (the video, the largest item) in cache blocks of
-    # encoder_attention_block_size / merge factor = 256 tokens.
-    cls = MuseGlimmerForConditionalGeneration
-    assert cls.get_max_encoder_blocks_per_request(_hf_config(), _encoder_config()) == 3
+def test_encoder_synthetic_inputs_include_cache_write_indices():
+    # vLLM Neuron 0.32 no longer injects write_block_ids into the encoder
+    # inputs: build_encoder_synthetic_inputs must supply it, in the same block
+    # layout that embed_multimodal writes.
+    model = MuseGlimmerForCausalLM.__new__(MuseGlimmerForCausalLM)
+    model.visual = SimpleNamespace(
+        tower=SimpleNamespace(
+            patch_embedder=SimpleNamespace(
+                patch_embedding=SimpleNamespace(in_features=3)
+            )
+        )
+    )
+    model._vision_meta = {b: {} for b in BUCKETS}
+    enc = _encoder_config()
+    for bucket, expected_blocks in ((1024, 1), (1564, 2), (1632, 2), (2080, 3)):
+        kw = model.build_encoder_synthetic_inputs(bucket, enc, torch.device("cpu"))
+        assert kw["write_block_ids"].shape == (expected_blocks,)
+        assert kw["write_block_ids"].dtype == torch.int64
+        assert kw["pixel_values"].shape == (bucket, 3)
 
 
 def test_rejects_unknown_quantization():
