@@ -1,0 +1,317 @@
+{
+  "date": "2026-12-23",
+  "model": "Amazon-FMR/Ergo",
+  "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "candidate_commit_sha": "d86c80cdd1bfa9e5023f024d8f48e0a87ca1d2fd",
+  "baseline_commit_sha": "d86c80cdd1bfa9e5023f024d8f48e0a87ca1d2fd",
+  "commit_note": "Full-server same-instance A/B measured at d86c80c (feat/ergo-mxfp4-cte-opt, VLLM_NEURON_ERGO_EXPERTS_MXFP4=1, VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1, VLLM_NEURON_ERGO_MXFP4_CTE_OPT=1 vs 0); subsequent PR commits merge origin/main (f6ea701) and add benchmark reports and sanitized exports with zero kernel/dispatch changes.",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "change": {
+    "env_var": "VLLM_NEURON_ERGO_MXFP4_CTE_OPT",
+    "requires": "VLLM_NEURON_ERGO_EXPERTS_MXFP4=1",
+    "default": "0",
+    "baseline": "0 (SA-2 moe_cte_mx.py fixed block_size=256 + external NF.build_blockwise_mapping)",
+    "candidate": "1 (moe_cte_mx_opt.py adaptive weight-stationary multi-block B=128/256/512 + in-kernel nisa.nonzero_with_count compaction + 3 flat top-level nl.fori_loop schedules + ScalarE scale build; 0 zeroed blocks, exact FP32 accumulation, 0 B SBUF spill)"
+  },
+  "same_instance_ab": {
+    "prefill": true,
+    "c24": true,
+    "c16": false,
+    "c32": false,
+    "note": "Same-instance A/B on 3-pass uncached prefill (2K-131K) and 1-hour C24 (CTE_OPT=1 vs 0, both stacked on MXFP4=1 + POST_SCALE=1); C16 and C32 measured on the same CTE_OPT=1 server."
+  },
+  "baseline_references": {
+    "post_scale_ref": "benchmarks/results/2026-12-21-ergo-mxfp4-tkg-postscale.json",
+    "sa2_ref": "benchmarks/results/2026-12-19-ergo-sa2-mxfp4.json",
+    "sa3_prefill_ref": "benchmarks/results/2026-12-18-ergo-sa3-fp32-prefill.json"
+  },
+  "memory_per_logical_core_gib": {
+    "model_weights": 9.59,
+    "kv_cache_budget": 10.09,
+    "gpu_memory_utilization": 0.82,
+    "kv_gmu_budget_cap_fraction": 0.60
+  },
+  "kv_cache_tokens": {
+    "cand": 8727505,
+    "base": 8727505
+  },
+  "startup_s": {
+    "cand_cold_empty_cache": 4057,
+    "cand_warm_cache": 2615,
+    "base_warm_shared_cache": 2466
+  },
+  "zeroed_blocks": 0,
+  "status": "internal, unofficial; opt-in MXFP4 prefill kernel optimization (same-instance prefill + C24 A/B and zero-error C16/C24/C32 sweep, not a 6-point headline curve promotion)",
+  "server_command": "NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400 VLLM_SERVER_DEV_MODE=1 VLLM_NEURON_ERGO_EXPERTS_MXFP4=1 VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1 VLLM_NEURON_ERGO_MXFP4_CTE_OPT=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.60 vllm serve /nvme/ergo --tokenizer /nvme/ergo-tok --served-model-name ergo --tensor-parallel-size 64 --decode-context-parallel-size 8 --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 --enable-chunked-prefill --enable-prefix-caching --kv-cache-dtype auto --gpu-memory-utilization 0.82 --additional-config '{\"neuron_config\": {\"on_device_sampling_config\": {}, \"num_batched_tokens_buckets\": [2048], \"kv_segment_size_buckets\": [2048], \"num_seqs_buckets\": [1, 2, 4, 8, 16, 32], \"decode_context_length_buckets\": [65536, 262144], \"kv_cache_overcommit\": true}}' --port 8000",
+  "workload": "AgentX (semianalysis_cc_traces_weka_062126, agentx-harness 1.0.12 with pyarrow==26.0.1, 512K max context, --warmup-requests-per-lane 1) + 3-pass 5-rep uncached prefill (2K-131K) + full greedy accuracy suite + Trn2 SDK 2.34 kernel-only sweeps",
+  "scorer": "benchmarks/agentx/score.py (--chips 16)",
+  "sanitized_records": {
+    "c16": "2026-12-23-ergo-mxfp4-cte-opt/c16/profile_export.jsonl",
+    "c24": "2026-12-23-ergo-mxfp4-cte-opt/c24/profile_export.jsonl",
+    "c32": "2026-12-23-ergo-mxfp4-cte-opt/c32/profile_export.jsonl",
+    "base_c24": "2026-12-23-ergo-mxfp4-cte-opt/base_c24/profile_export.jsonl"
+  },
+  "points": {
+    "base_c24": {
+      "concurrency": 24,
+      "post_scale": 1,
+      "cte_opt": 0,
+      "duration_s": 3626.0,
+      "profiling_requests_ok": 531,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 16,
+      "warmup_requests_error": 35,
+      "peak_concurrent_requests": 29,
+      "requests_per_min": 8.787,
+      "mean_input_tokens": 103730,
+      "mean_output_tokens": 530,
+      "p90_interactivity_tok_s_per_user": 2.967,
+      "mean_interactivity_tok_s_per_user": 3.73,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 2.599,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 4.04,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 3.127,
+      "itl_p50_ms": 233.33,
+      "itl_p90_ms": 337.029,
+      "ttft_p50_s": 1.92,
+      "ttft_p90_s": 9.32,
+      "e2e_p50_s": 61.28,
+      "e2e_p90_s": 330.0,
+      "output_tok_s_per_chip": 4.85,
+      "total_tok_s_per_chip": 954.3,
+      "total_tokens_per_usd_millions": {
+        "sa": 5.923,
+        "aws_capacity_block": 1.537
+      },
+      "prefix_cache_hit_rate_pct_last": 88.9,
+      "kv_cache_usage_pct_median": 34.3,
+      "kv_cache_usage_pct_peak": 46.5,
+      "pure_decode_step_median_ms": 172.4,
+      "pure_decode_step_windows": 38
+    },
+    "c16": {
+      "concurrency": 16,
+      "post_scale": 1,
+      "cte_opt": 1,
+      "duration_s": 3623.9,
+      "profiling_requests_ok": 456,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 10,
+      "warmup_requests_error": 25,
+      "peak_concurrent_requests": 22,
+      "requests_per_min": 7.55,
+      "mean_input_tokens": 109185,
+      "mean_output_tokens": 527,
+      "p90_interactivity_tok_s_per_user": 3.807,
+      "mean_interactivity_tok_s_per_user": 4.62,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 3.272,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 5.124,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 4.061,
+      "itl_p50_ms": 184.11,
+      "itl_p90_ms": 262.687,
+      "ttft_p50_s": 1.74,
+      "ttft_p90_s": 7.89,
+      "e2e_p50_s": 51.37,
+      "e2e_p90_s": 252.27,
+      "output_tok_s_per_chip": 4.143,
+      "total_tok_s_per_chip": 862.8,
+      "total_tokens_per_usd_millions": {
+        "sa": 5.355,
+        "aws_capacity_block": 1.39
+      },
+      "prefix_cache_hit_rate_pct_last": 89.3,
+      "kv_cache_usage_pct_median": 24.6,
+      "kv_cache_usage_pct_peak": 33.5,
+      "pure_decode_step_median_ms": 161.3,
+      "pure_decode_step_windows": 15
+    },
+    "c24": {
+      "concurrency": 24,
+      "post_scale": 1,
+      "cte_opt": 1,
+      "duration_s": 3625.0,
+      "profiling_requests_ok": 560,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 19,
+      "warmup_requests_error": 32,
+      "peak_concurrent_requests": 29,
+      "requests_per_min": 9.269,
+      "mean_input_tokens": 104500,
+      "mean_output_tokens": 550,
+      "p90_interactivity_tok_s_per_user": 3.293,
+      "mean_interactivity_tok_s_per_user": 4.0,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 2.971,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 4.202,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 3.363,
+      "itl_p50_ms": 225.86,
+      "itl_p90_ms": 303.689,
+      "ttft_p50_s": 1.75,
+      "ttft_p90_s": 8.9,
+      "e2e_p50_s": 58.97,
+      "e2e_p90_s": 332.39,
+      "output_tok_s_per_chip": 5.314,
+      "total_tok_s_per_chip": 1014.3,
+      "total_tokens_per_usd_millions": {
+        "sa": 6.296,
+        "aws_capacity_block": 1.634
+      },
+      "prefix_cache_hit_rate_pct_last": 89.1,
+      "kv_cache_usage_pct_median": 34.2,
+      "kv_cache_usage_pct_peak": 46.9,
+      "pure_decode_step_median_ms": 169.5,
+      "pure_decode_step_windows": 42
+    },
+    "c32": {
+      "concurrency": 32,
+      "post_scale": 1,
+      "cte_opt": 1,
+      "duration_s": 3629.5,
+      "profiling_requests_ok": 546,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 20,
+      "warmup_requests_error": 47,
+      "peak_concurrent_requests": 38,
+      "requests_per_min": 9.026,
+      "mean_input_tokens": 111846,
+      "mean_output_tokens": 496,
+      "p90_interactivity_tok_s_per_user": 2.104,
+      "mean_interactivity_tok_s_per_user": 3.04,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.123,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 2.58,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 1.491,
+      "itl_p50_ms": 280.89,
+      "itl_p90_ms": 475.317,
+      "ttft_p50_s": 19.34,
+      "ttft_p90_s": 74.43,
+      "e2e_p50_s": 114.38,
+      "e2e_p90_s": 420.34,
+      "output_tok_s_per_chip": 4.659,
+      "total_tok_s_per_chip": 1056.2,
+      "total_tokens_per_usd_millions": {
+        "sa": 6.556,
+        "aws_capacity_block": 1.701
+      },
+      "prefix_cache_hit_rate_pct_last": 85.8,
+      "kv_cache_usage_pct_median": 43.0,
+      "kv_cache_usage_pct_peak": 51.6,
+      "pure_decode_step_median_ms": 188.8,
+      "pure_decode_step_windows": 21
+    }
+  },
+  "prefill_same_instance_3pass_median_s": {
+    "2048": {
+      "base": 0.7169,
+      "cand": 0.6059,
+      "base_passes": [0.721, 0.7169, 0.7163],
+      "cand_passes": [0.6059, 0.6121, 0.605],
+      "change_pct": -15.48
+    },
+    "8192": {
+      "base": 2.7619,
+      "cand": 2.3182,
+      "base_passes": [2.7684, 2.7619, 2.7575],
+      "cand_passes": [2.3167, 2.3207, 2.3182],
+      "change_pct": -16.07
+    },
+    "32768": {
+      "base": 10.979,
+      "cand": 9.2319,
+      "base_passes": [10.9829, 10.9727, 10.979],
+      "cand_passes": [9.2295, 9.2319, 9.2383],
+      "change_pct": -15.91
+    },
+    "131072": {
+      "base": 45.7063,
+      "cand": 38.7396,
+      "base_passes": [45.7063, 45.709, 45.6965],
+      "cand_passes": [38.7287, 38.7461, 38.7396],
+      "change_pct": -15.24
+    }
+  },
+  "prefill_errors": 0,
+  "accuracy": {
+    "gsm8k_nothink": {
+      "accuracy": 0.9378,
+      "correct": 1237,
+      "total": 1319,
+      "truncated": 0,
+      "errors": 0,
+      "minutes": 21.1
+    },
+    "needle": {
+      "ok": 12,
+      "total": 12,
+      "pass": true,
+      "repeat_identical": true
+    },
+    "echo": {
+      "pass": true,
+      "echo_30K": 1.0,
+      "echo_128K": 1.0
+    },
+    "tokenizer": {
+      "pass": true,
+      "texts": 307,
+      "mismatches_vs_tokenizer_json": 0
+    },
+    "smoke": {
+      "ok": 11,
+      "total": 12
+    },
+    "consistency": {
+      "n": 32,
+      "identical_seq_vs_batch": 9,
+      "identical_batch_cold_vs_warm": 25,
+      "errors": 0
+    }
+  },
+  "kernel_only_sdk234": {
+    "sbuf_register_spill_bytes": 0,
+    "checks_passed": "24/24",
+    "base_B256_T2048_uni_us": 2614.5,
+    "v31_nb4_T2048_uni_us": 2180.6,
+    "v31_nb4_T2048_uni_rel_err": 2.01e-5,
+    "base_B256_T2048_med_skew_us": 2632.8,
+    "v31_nb4_T2048_med_skew_us": 2638.5,
+    "v31_nb4_T2048_med_skew_rel_err": 2.40e-5,
+    "base_B256_T2048_straggler_us": 3892.8,
+    "v31_nb4_T2048_straggler_us": 3303.5,
+    "v31_nb4_T2048_straggler_rel_err": 1.50e-5,
+    "base_B256_T2048_hot_1k_us": 5168.6,
+    "v31_nb4_T2048_hot_1k_us": 4416.1,
+    "v31_nb4_T2048_hot_1k_rel_err": 3.50e-5,
+    "base_B256_T2048_super_hot_us": 6439.0,
+    "v31_nb4_T2048_super_hot_us": 5062.7,
+    "v31_nb4_T2048_super_hot_rel_err": 2.80e-5,
+    "base_B256_T2048_all_us": 20648.5,
+    "v31_nb4_T2048_all_us": 15667.3,
+    "v31_nb4_T2048_all_rel_err": 2.67e-5,
+    "v31_nb4_T2048_mixed_edge_us": 2810.0,
+    "v31_nb4_T2048_mixed_edge_rel_err": 2.82e-5,
+    "v31_nb4_T2048_far_us": 4139.3,
+    "v31_nb4_T2048_far_rel_err": 2.45e-7,
+    "v31_nb4_T2048_far_nonzero_frac": 0.9987,
+    "v31_nb4_T2048_eps_both_us": 7980.2,
+    "v31_nb4_T2048_sa3_diff_rel_err": 1.04e-4,
+    "v31_nb4_T2048_sa3_kept_frac": 0.9999,
+    "base_B256_T256_v_real_us": 2500.7,
+    "v31_nb4_T256_v_real_us": 1984.0,
+    "v31_nb4_T256_v_real_rel_err": 1.62e-5,
+    "base_B256_T256_v_skew_us": 2511.3,
+    "v31_nb4_T256_v_skew_us": 1989.8,
+    "v31_nb4_T256_v_skew_rel_err": 3.52e-5
+  }
+}
