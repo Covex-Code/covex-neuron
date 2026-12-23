@@ -94,6 +94,8 @@ HOST_ONLY_SWITCHES: set[str] = {
 def _scan_ergo_switches(src_root: pathlib.Path) -> dict[str, str]:
     found: dict[str, str] = {}
     for path in sorted(src_root.rglob("*.py")):
+        if path.name == "switches.py":
+            continue
         for name in SWITCH_RE.findall(path.read_text(encoding="utf-8")):
             found.setdefault(name, path.relative_to(src_root).as_posix())
     return found
@@ -104,7 +106,7 @@ class TestInductorCacheModelSwitches(unittest.TestCase):
         return {
             k: v
             for k, v in os.environ.items()
-            if k not in GRAPH_SWITCHES and k not in HOST_ONLY_SWITCHES
+            if not k.startswith("VLLM_NEURON_")
         }
 
     def _build_inputs(self, extra_env: dict[str, str] | None = None) -> dict[str, object]:
@@ -178,7 +180,13 @@ class TestInductorCacheModelSwitches(unittest.TestCase):
 
     def test_every_ergo_source_switch_is_classified(self) -> None:
         found = _scan_ergo_switches(ERGO_SRC)
-        known = set(GRAPH_SWITCHES) | HOST_ONLY_SWITCHES
+        switches_py = ERGO_SRC / "switches.py"
+        registered: set[str] = set()
+        if switches_py.is_file():
+            ns: dict[str, object] = {}
+            exec(compile(switches_py.read_text(encoding="utf-8"), str(switches_py), "exec"), ns)
+            registered = set(ns.get("SWITCHES", {}))
+        known = set(GRAPH_SWITCHES) | HOST_ONLY_SWITCHES | registered
         unlisted = [
             f"{n} (in {loc})" for n, loc in sorted(found.items()) if n not in known
         ]

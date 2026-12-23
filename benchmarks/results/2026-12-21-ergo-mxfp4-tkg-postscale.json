@@ -1,0 +1,257 @@
+{
+  "date": "2026-12-21",
+  "model": "Amazon-FMR/Ergo",
+  "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "candidate_commit_sha": "55561e63cc89f34a6f7f5c743baefd49e232b7e6",
+  "baseline_commit_sha": "55561e63cc89f34a6f7f5c743baefd49e232b7e6",
+  "commit_note": "Full-server A/B measured at 55561e6 (feat/ergo-mxfp4-tkg-postscale, VLLM_NEURON_ERGO_EXPERTS_MXFP4=1, POST_SCALE=1 vs 0); subsequent PR commits merge main / PR #42, register VLLM_NEURON_ERGO_MXFP4_POST_SCALE in switches.py and inductor_cache.py, and apply the silicon-verified T=16 chunk_t=4 threshold (2 if T <= 8 else 4; identical at T in {1, 2, 4, 8, 32}).",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "driver": "2.32.6.0",
+  "change": {
+    "env_var": "VLLM_NEURON_ERGO_MXFP4_POST_SCALE",
+    "requires": "VLLM_NEURON_ERGO_EXPERTS_MXFP4=1",
+    "default": "0",
+    "baseline": "0 (SA-2 moe_tkg_mx.py pre-matmul per-element E8M0 weight dequant)",
+    "candidate": "1 (moe_tkg_mx_opt.py 1D block-diagonal Post-Matmul Block Scaling decode; drop-in pm1d for T in {1,2,4}, fused token-selective pmf1d with chunk_t=2 for T=8 and chunk_t=4 for T in {16,32}; 0 zeroed blocks, FP32 accumulation)"
+  },
+  "same_instance_ab": {
+    "c1": true,
+    "prefill": true,
+    "c24": false,
+    "c24_note": "Same-instance base C24 was skipped at 418/450 min after baseline compile-cache miss triggered a 3,816 s cold compile; C24 is compared against PR #42 separate-instance baseline (2026-12-19-ergo-sa2-mxfp4.json). Same-instance base C1 matched 2026-12-19 C1 within 0.15% (52.21 vs 52.29 ms ITL p50)."
+  },
+  "baseline_references": {
+    "sa2_c24_ref": "benchmarks/results/2026-12-19-ergo-sa2-mxfp4.json",
+    "dstack_c24_ref": "benchmarks/results/2026-12-20-ergo-dstack-c24.json",
+    "main_032_c24_ref": "benchmarks/results/2026-12-12-ergo-decode-interleave.json"
+  },
+  "memory_per_logical_core_gib": {
+    "model_weights": 9.59,
+    "kv_cache_budget": 10.09,
+    "gpu_memory_utilization": 0.82,
+    "kv_gmu_budget_cap_fraction": 0.60
+  },
+  "kv_cache_tokens": {
+    "cand": 8727505,
+    "base": 8727505
+  },
+  "startup_s": {
+    "cand_cold_empty_cache": 4192,
+    "base_cold_empty_cache": 3816
+  },
+  "zeroed_blocks": 0,
+  "status": "internal, unofficial; opt-in MXFP4 decode kernel optimization (C1 same-instance A/B + C24 1h validation, not a 6-point headline curve promotion)",
+  "server_command": "NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=14400 VLLM_SERVER_DEV_MODE=1 VLLM_NEURON_ERGO_EXPERTS_MXFP4=1 VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.60 vllm serve /nvme/ergo --tokenizer /nvme/ergo-tok --served-model-name ergo --tensor-parallel-size 64 --decode-context-parallel-size 8 --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 --enable-chunked-prefill --enable-prefix-caching --kv-cache-dtype auto --gpu-memory-utilization 0.82 --additional-config '{\"neuron_config\": {\"on_device_sampling_config\": {}, \"num_batched_tokens_buckets\": [2048], \"kv_segment_size_buckets\": [2048], \"num_seqs_buckets\": [1, 2, 4, 8, 16, 32], \"decode_context_length_buckets\": [65536, 262144], \"kv_cache_overcommit\": true}}' --port 8000",
+  "workload": "AgentX (semianalysis_cc_traces_weka_062126, agentx-harness 1.0.12, 512K max context, --warmup-requests-per-lane 1) + 5-rep uncached prefill (2K-131K) + full greedy accuracy suite + Trn2 SDK 2.34 kernel-only sweeps",
+  "scorer": "benchmarks/agentx/score.py (--chips 16)",
+  "sanitized_records": {
+    "c1": "2026-12-21-ergo-mxfp4-tkg-postscale/c1/profile_export.jsonl",
+    "base_c1": "2026-12-21-ergo-mxfp4-tkg-postscale/base_c1/profile_export.jsonl",
+    "c24": "2026-12-21-ergo-mxfp4-tkg-postscale/c24/profile_export.jsonl"
+  },
+  "points": {
+    "base_c1": {
+      "concurrency": 1,
+      "post_scale": 0,
+      "duration_s": 3628.0,
+      "profiling_requests_ok": 74,
+      "profiling_requests_error": 1,
+      "warmup_requests_ok": 0,
+      "warmup_requests_error": 2,
+      "peak_concurrent_requests": 1,
+      "requests_per_min": 1.224,
+      "mean_input_tokens": 246514,
+      "mean_output_tokens": 782,
+      "p90_interactivity_tok_s_per_user": 18.734,
+      "mean_interactivity_tok_s_per_user": 20.21,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 13.283,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 17.527,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 14.593,
+      "itl_p50_ms": 52.21,
+      "itl_p90_ms": 53.38,
+      "ttft_p50_s": 1.77,
+      "ttft_p90_s": 2.89,
+      "e2e_p50_s": 15.56,
+      "e2e_p90_s": 131.81,
+      "output_tok_s_per_chip": 0.997,
+      "total_tok_s_per_chip": 315.3,
+      "total_tokens_per_usd_millions": {
+        "sa": 1.957,
+        "aws_capacity_block": 0.508
+      },
+      "prefix_cache_hit_rate_pct_last": 95.6,
+      "kv_cache_usage_pct_median": 3.2,
+      "kv_cache_usage_pct_peak": 3.9
+    },
+    "c1": {
+      "concurrency": 1,
+      "post_scale": 1,
+      "duration_s": 3564.1,
+      "profiling_requests_ok": 105,
+      "profiling_requests_error": 1,
+      "warmup_requests_ok": 0,
+      "warmup_requests_error": 2,
+      "peak_concurrent_requests": 4,
+      "requests_per_min": 1.768,
+      "mean_input_tokens": 203894,
+      "mean_output_tokens": 818,
+      "p90_interactivity_tok_s_per_user": 28.165,
+      "mean_interactivity_tok_s_per_user": 28.48,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 11.401,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 25.344,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 18.917,
+      "itl_p50_ms": 34.33,
+      "itl_p90_ms": 35.505,
+      "ttft_p50_s": 1.85,
+      "ttft_p90_s": 4.15,
+      "e2e_p50_s": 14.34,
+      "e2e_p90_s": 99.7,
+      "output_tok_s_per_chip": 1.506,
+      "total_tok_s_per_chip": 376.9,
+      "total_tokens_per_usd_millions": {
+        "sa": 2.34,
+        "aws_capacity_block": 0.607
+      },
+      "prefix_cache_hit_rate_pct_last": 94.8,
+      "kv_cache_usage_pct_median": 1.4,
+      "kv_cache_usage_pct_peak": 4.5,
+      "matched_first_74_turns": {
+        "session_turn_mismatches": 0,
+        "base_itl_p50_ms": 52.21,
+        "cand_itl_p50_ms": 34.07,
+        "base_itl_p90_ms": 53.38,
+        "cand_itl_p90_ms": 35.37,
+        "base_ttft_p90_s": 2.89,
+        "cand_ttft_p90_s": 2.84,
+        "base_e2e_p90_s": 131.81,
+        "cand_e2e_p90_s": 88.05,
+        "base_e2e_norm_p10_tok_s_per_user": 13.283,
+        "cand_e2e_norm_p10_tok_s_per_user": 17.413
+      },
+      "note": "Full-window TTFT p90 (4.15 vs 2.89 s) and P90 E2E-norm (11.401 vs 13.283) reflect cand finishing +41.9% more turns and reaching the trace's 4-way parallel subagent burst after turn 74 (peak_concurrent_requests=4 vs 1). On exact matched turns 1..74, cand beats base on every metric. Single profiling error on both arms is the same 381,375-token empty-content trace prompt (session 36, turn 121)."
+    },
+    "c24": {
+      "concurrency": 24,
+      "post_scale": 1,
+      "duration_s": 3628.6,
+      "profiling_requests_ok": 553,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 14,
+      "warmup_requests_error": 37,
+      "peak_concurrent_requests": 28,
+      "requests_per_min": 9.144,
+      "mean_input_tokens": 104373,
+      "mean_output_tokens": 535,
+      "p90_interactivity_tok_s_per_user": 3.236,
+      "mean_interactivity_tok_s_per_user": 3.96,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 2.762,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 4.232,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 3.292,
+      "itl_p50_ms": 224.14,
+      "itl_p90_ms": 308.978,
+      "ttft_p50_s": 1.82,
+      "ttft_p90_s": 10.01,
+      "e2e_p50_s": 59.95,
+      "e2e_p90_s": 322.82,
+      "output_tok_s_per_chip": 5.094,
+      "total_tok_s_per_chip": 999.3,
+      "total_tokens_per_usd_millions": {
+        "sa": 6.202,
+        "aws_capacity_block": 1.61
+      },
+      "prefix_cache_hit_rate_pct_last": 89.0,
+      "kv_cache_usage_pct_median": 34.1,
+      "kv_cache_usage_pct_peak": 47.0,
+      "pure_decode_step_median_ms": 166.7,
+      "pure_decode_step_windows": 49
+    }
+  },
+  "prefill_same_instance_5rep_median_s": {
+    "2048": {"base": 0.6969, "cand_pre_acc": 0.6909, "cand_post_acc": 0.6960, "change_pct": -0.13},
+    "8192": {"base": 2.6687, "cand_pre_acc": 2.6604, "cand_post_acc": 2.6617, "change_pct": -0.26},
+    "32768": {"base": 10.5911, "cand_pre_acc": 10.5897, "cand_post_acc": 10.5874, "change_pct": -0.03},
+    "131072": {"base": 44.1233, "cand_pre_acc": 44.1138, "cand_post_acc": 44.1240, "change_pct": 0.00}
+  },
+  "prefill_errors": 0,
+  "accuracy": {
+    "gsm8k_nothink": {
+      "accuracy": 0.9378,
+      "correct": 1237,
+      "total": 1319,
+      "truncated": 0,
+      "errors": 0,
+      "minutes": 21.2
+    },
+    "needle": {
+      "ok": 12,
+      "total": 12,
+      "pass": true,
+      "repeat_identical": true
+    },
+    "echo": {
+      "pass": true,
+      "echo_30K": 1.0,
+      "echo_128K": 1.0
+    },
+    "tokenizer": {
+      "pass": true,
+      "texts": 307,
+      "mismatches_vs_tokenizer_json": 0
+    },
+    "smoke": {
+      "ok": 11,
+      "total": 12
+    },
+    "consistency": {
+      "n": 32,
+      "identical_seq_vs_batch": 7,
+      "identical_batch_cold_vs_warm": 29,
+      "errors": 0
+    }
+  },
+  "kernel_only_sdk234": {
+    "spill_MB": 0.0,
+    "tkg_pm1d_T1_sc_c1_us": 189.7,
+    "tkg_pm1d_T1_sc_c4_us": 703.1,
+    "tkg_pm1d_T1_sc_us_per_exp": 170.78,
+    "tkg_pm1d_T1_sc_far_c4_rel_err": 0.0,
+    "tkg_pm1d_T1_sc_far_c4_nonzero_frac": 0.9986,
+    "tkg_base_T8_c4_us": 1567.6,
+    "tkg_pm1d_T8_sc_c4_us": 1514.15,
+    "tkg_pmf1d_T8_Tm2_real_us": 947.15,
+    "tkg_pmf1d_T8_Tm2_skew_t8_us": 1180.4,
+    "tkg_pmf1d_T8_Tm2_us_per_chunk": 230.81,
+    "tkg_pmf1d_T8_Tm4_real_us": 1157.95,
+    "tkg_pmf1d_T16_Tm4_real_us": 1164.9,
+    "tkg_pmf1d_T16_Tm4_skew_t16_us": 1454.4,
+    "tkg_pmf1d_T16_Tm4_us_per_chunk": 284.51,
+    "tkg_pmf1d_T16_Tm8_real_us": 1645.4,
+    "tkg_pmf1d_T16_Tm8_skew_t16_us": 1649.7,
+    "tkg_base_T32_c4_us": 1568.55,
+    "tkg_pmf1d_T32_Tm4_real_us": 1174.95,
+    "tkg_pmf1d_T32_Tm4_skew_code_us": 2033.7,
+    "tkg_pmf1d_T32_Tm4_skew_gsm_us": 2038.55,
+    "tkg_pmf1d_T32_Tm4_skew_ext_us": 2325.8,
+    "tkg_pmf1d_T32_Tm4_us_per_chunk": 285.45,
+    "tkg_pmf1d_T32_Tm8_real_us": 1647.65,
+    "tkg_pmf1d_T32_Tm8_skew_code_us": 2056.95,
+    "tkg_pmf1d_T32_Tm8_skew_gsm_us": 2061.55,
+    "tkg_pmf1d_T32_Tm8_skew_ext_us": 2063.3,
+    "tkg_pmf1d_T32_Tm8_far_c4_rel_err": 2.444e-7,
+    "tkg_pmf1d_T32_Tm8_far_c4_nonzero_frac": 0.9987
+  }
+}

@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit, wiring, and NKI simulator tests for Post-Matmul Block Scaling MXFP4 decode
+kernels (``kernels/moe_tkg_mx_opt.py``, ``VLLM_NEURON_ERGO_MXFP4_POST_SCALE``).
+
+Works both inside a full vLLM/Neuron environment and standalone with
+``pytest --noconftest``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import types
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+import torch
+
+from ergo_neuron import mx4
+from ergo_neuron.mxfp4 import mxfp4_to_fp8_rows
+
+
+def _ensure_stubs():
+    def _missing(name: str) -> bool:
+        try:
+            return name not in sys.modules and importlib.util.find_spec(name) is None
+        except (ModuleNotFoundError, ValueError):
+            return name not in sys.modules
+
+    def _pkg(name: str) -> types.ModuleType:
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            sub = ".".join(parts[:i])
+            if sub not in sys.modules:
+                mod = types.ModuleType(sub)
+                mod.__path__ = []
+                sys.modules[sub] = mod
+                if i > 1:
+                    setattr(sys.modules[".".join(parts[: i - 1])], parts[i - 1], mod)
+        return sys.modules[name]
+
+    if _missing("vllm"):
+        ps = _pkg("vllm.distributed.parallel_state")
+        ps.get_tp_group = lambda: None
+        ps.get_dcp_group = lambda: None
+
+    if _missing("vllm_neuron"):
+        wl = _pkg("vllm_neuron.utils.weight_loader")
+
+        @dataclass
+        class _SafetensorsWeightLoader:
+            transform: object = None
+            spec: object = None
+
+            def load(self, slices, rank):
+                return (self.transform(slices, rank) if self.transform else slices[0][:]).contiguous()
+
+        wl.SafetensorsWeightLoader = _SafetensorsWeightLoader
+        wl.set_weight_loader = lambda p, loader: setattr(p, "_weight_loader", loader)
+        wl.get_weight_loader = lambda p: getattr(p, "_weight_loader", _SafetensorsWeightLoader())
+        wl.sharding_weight_loader = lambda **kw: _SafetensorsWeightLoader()
+        nps = _pkg("vllm_neuron.parallel.neuron_parallel_state")
+        nps.shard_select = lambda t, dim, group: t.chunk(group.world_size, dim=dim)[group.rank_in_group]
+        _pkg("vllm_neuron.model.neuron_config").NeuronConfig = object
+    if _missing("transformers"):
+        _pkg("transformers").PretrainedConfig = type("PretrainedConfig", (), {})
+
+
+_ensure_stubs()
+
+from ergo_neuron import moe as ergo_moe  # noqa: E402
+from ergo_neuron.config import ErgoConfig  # noqa: E402
+
+nki = pytest.importorskip("nki")
+ml_dtypes = pytest.importorskip("ml_dtypes")
+os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+
+from ergo_neuron.kernels.moe_tkg_mx import pack_experts  # noqa: E402
+from ergo_neuron.kernels.moe_tkg_mx_opt import (  # noqa: E402
+    SBUF_BUDGET as TKG_OPT_SBUF_BUDGET,
+    build_decode_chunks_torch,
+    ergo_moe_tkg_mx_pm_fused_kernel,
+    ergo_moe_tkg_mx_pm_kernel,
+    pm_sbuf_bytes,
+)
+
+
+class _FakeGroup:
+    def __init__(self, world_size: int = 1, rank: int = 0):
+        self.world_size = world_size
+        self.rank_in_group = rank
+
+
+def _bf16(t: torch.Tensor) -> np.ndarray:
+    return t.float().numpy().astype(ml_dtypes.bfloat16)
+
+
+def _to_blocks(codes: torch.Tensor) -> torch.Tensor:
+    return (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+
+
+def _random_mxfp4(n: int, k: int, seed: int = 0, outliers: bool = True):
+    g = torch.Generator().manual_seed(seed)
+    codes = torch.randint(0, 16, (n, k), generator=g, dtype=torch.uint8)
+    nb = k // mx4.MX_BLOCK
+    sc = (120 + torch.randint(-3, 3, (n, nb), generator=g)).to(torch.uint8)
+    blk = codes.view(n, nb, mx4.MX_BLOCK)
+    blk[torch.rand(n, nb, generator=g) < 0.01] = 0
+    if outliers:
+        far = torch.rand(n, nb, generator=g) < 0.02
+        drop = torch.randint(14, 31, (n, nb), generator=g)
+        sc = torch.where(far, (sc.int() - drop).clamp(min=mx4.SCALE_MIN), sc.int()).to(torch.uint8)
+    return codes, sc
+
+
+def _mx_experts(E: int, H: int, I: int, seed: int = 0, outliers: bool = True):
+    up = [_random_mxfp4(I, H, seed + 2 * e, outliers=False) for e in range(E)]
+    dn = [_random_mxfp4(H, I, seed + 2 * e + 1, outliers=outliers) for e in range(E)]
+    cu, su = (torch.stack(t) for t in zip(*up))
+    cd, sd = (torch.stack(t) for t in zip(*dn))
+    return cu, su.clamp(118, 121), cd, sd
+
+
+def _exact_tokens(T: int, H: int, seed: int = 9) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randint(-2, 3, (T, H), generator=g).float() / 16).bfloat16()
+
+
+def _tkg_ref(x, e, cu, su, cd, sd):
+    wu = mx4.dequant_kn(cu[e], su[e]).double()
+    wd = mx4.dequant_kn(cd[e], sd[e]).double()
+    Ih = wu.shape[1] // 2
+    out = []
+    for s in range(2):
+        c = slice(s * Ih, (s + 1) * Ih)
+        h = torch.relu((x.double() @ wu[:, c]).float()).square().bfloat16().double()
+        out.append(h @ wd[c])
+    return torch.stack(out).numpy()
+
+
+def _full_moe_ref(x, comb, cu, su, cd, sd, norm, eps=1e-6):
+    T, H = x.shape
+    out = torch.zeros(T, H, dtype=torch.float64)
+    for e in range(cu.shape[0]):
+        if not (comb[:, e] != 0).any():
+            continue
+        wu = mx4.dequant_kn(cu[e], su[e]).double()
+        wd = mx4.dequant_kn(cd[e], sd[e]).double()
+        h = torch.relu((x.double() @ wu).float()).square().bfloat16().double()
+        y = h @ wd
+        y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps)
+        out = out + y * norm[e].double() * comb[:, e : e + 1].double()
+    return out.numpy()
+
+
+# --------------------------------------------------------------------------- SBUF & chunk packing
+
+
+def test_tkg_pm_sbuf_budgets():
+    for T in (1, 2, 4, 8):
+        for fused in (False, True):
+            assert pm_sbuf_bytes(T, 8192, 2048, 4, nbuf=4, nconv=2, fused=fused) <= TKG_OPT_SBUF_BUDGET
+
+
+def test_build_decode_chunks_dropless_and_empty():
+    # Empty routing -> 0 active chunks
+    ce, ct, ca, nc = build_decode_chunks_torch(torch.zeros(32, 4), chunk_t=4)
+    assert int(nc) == 0 and ce.shape == (32, 1) and ct.shape == (32, 4) and ca.shape == (32, 4)
+
+    # Pathological: all 32 tokens route to expert 2 -> 8 full chunks, 0 tokens dropped
+    comb = torch.zeros(32, 4, dtype=torch.float32)
+    comb[:, 2] = torch.linspace(0.1, 1.0, 32)
+    ce, ct, ca, nc = build_decode_chunks_torch(comb, chunk_t=4)
+    assert int(nc) == 8
+    seen = set()
+    for i in range(int(nc)):
+        assert int(ce[i, 0]) == 2
+        for j in range(4):
+            t = int(ct[i, j])
+            assert t >= 0 and t not in seen
+            seen.add(t)
+            assert abs(float(ca[i, j]) - float(comb[t, 2])) < 1e-6
+    assert len(seen) == 32
+
+    # Odd T not divisible by chunk_t
+    comb_odd = torch.zeros(5, 4, dtype=torch.float32)
+    comb_odd[0, 1], comb_odd[3, 1], comb_odd[4, 1] = 0.2, 0.3, 0.5
+    ce, ct, ca, nc = build_decode_chunks_torch(comb_odd, chunk_t=2)
+    assert int(nc) == 2
+    valid_toks = sorted(int(ct[i, j]) for i in range(2) for j in range(2) if int(ct[i, j]) >= 0)
+    assert valid_toks == [0, 3, 4]
+
+
+# --------------------------------------------------------------------------- moe.py dispatch wiring
+
+
+def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
+    H, I, E = 2048, 2048, 4
+    cfg = ErgoConfig(
+        hidden_size=H,
+        num_experts=E,
+        moe_intermediate_size=I,
+        shared_intermediate_size=I,
+        num_experts_per_tok=2,
+        rms_norm_eps=1e-6,
+    )
+    monkeypatch.setattr(ergo_moe, "get_tp_group", lambda: _FakeGroup(1, 0))
+    monkeypatch.setattr(ergo_moe, "_EXPERTS_MXFP4", True)
+    monkeypatch.setattr(ergo_moe, "_MXFP4_POST_SCALE", False)
+    layer = ergo_moe.ErgoMoE(cfg)
+    assert layer.mxfp4_post_scale is False
+
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=77)
+    up_c, up_s, dn_c, dn_s = pack_experts(cu, su, cd, sd)
+    with torch.no_grad():
+        layer.up_codes.copy_(up_c)
+        layer.up_sc.copy_(up_s)
+        layer.dn_codes.copy_(dn_c)
+        layer.dn_sc.copy_(dn_s)
+        layer.expert_norm.copy_(0.5 + torch.rand(E, H, generator=torch.Generator().manual_seed(78)))
+
+    called: list[tuple[str, dict]] = []
+
+    def _fake_wrap_nki(fn):
+        fname = getattr(fn, "__name__", getattr(getattr(fn, "func", None), "__name__", str(fn)))
+
+        class _Runner:
+            def __getitem__(self, _grid):
+                def _call(**kw):
+                    called.append((fname, kw))
+                    np_kw = {}
+                    for k, v in kw.items():
+                        if isinstance(v, torch.Tensor):
+                            t = v.detach()
+                            np_kw[k] = _bf16(t) if t.dtype == torch.bfloat16 else t.numpy()
+                        else:
+                            np_kw[k] = v
+                    return torch.from_numpy(np.asarray(nki.simulate(fn)(**np_kw)))
+
+                return _call
+
+        return _Runner()
+
+    fake_hop = types.ModuleType("libtorch_neuronx_lite.nki.nki_hop")
+    fake_hop.wrap_nki = _fake_wrap_nki
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite", types.ModuleType("libtorch_neuronx_lite"))
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki", types.ModuleType("libtorch_neuronx_lite.nki"))
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki.nki_hop", fake_hop)
+
+    # Default off -> stock ergo_moe_tkg_mx_kernel
+    norm_d = layer.expert_norm.detach()
+    x1 = _exact_tokens(1, H, seed=81)
+    comb1 = torch.tensor([[0.0, 0.6, 0.0, 0.4]], dtype=torch.float32)
+    y_off = layer._routed_tkg_mx(x1, comb1).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_kernel"
+    ref1 = _full_moe_ref(x1, comb1, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_off.numpy() - ref1).max() / np.abs(ref1).max()) < 1e-5
+
+    # Flag on, T=1 -> drop-in ergo_moe_tkg_mx_pm_kernel
+    layer.mxfp4_post_scale = True
+    y_on1 = layer._routed_tkg_mx(x1, comb1).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_kernel"
+    assert float(np.abs(y_on1.numpy() - ref1).max() / np.abs(ref1).max()) < 1e-5
+
+    # Flag on, T=8 -> fused Tm=2
+    x8 = _exact_tokens(8, H, seed=82)
+    comb8 = torch.zeros(8, E, dtype=torch.float32)
+    comb8[0, 0], comb8[3, 0], comb8[5, 2], comb8[7, 3] = 0.5, 0.5, 0.7, 0.3
+    y_on8 = layer._routed_tkg_mx(x8, comb8).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_fused_kernel"
+    assert called[-1][1]["chunk_tok"].shape[1] == 2
+    ref8 = _full_moe_ref(x8, comb8, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_on8.numpy() - ref8).max() / np.abs(ref8).max()) < 1e-5
+
+    # Flag on, T=16 -> fused Tm=4 (silicon probe: Tm=4 beats Tm=2 and Tm=8 on real & skewed routing)
+    x16 = _exact_tokens(16, H, seed=84)
+    comb16 = torch.zeros(16, E, dtype=torch.float32)
+    for t in (0, 3, 7, 11, 15):
+        comb16[t, 0] = 0.5
+    comb16[2, 2], comb16[11, 2] = 0.5, 0.5
+    y_on16 = layer._routed_tkg_mx(x16, comb16).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_fused_kernel"
+    assert called[-1][1]["chunk_tok"].shape[1] == 4
+    ref16 = _full_moe_ref(x16, comb16, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_on16.numpy() - ref16).max() / np.abs(ref16).max()) < 1e-5
+
+    # Flag on, T=32 -> fused Tm=4
+    x32 = _exact_tokens(32, H, seed=83)
+    comb32 = torch.zeros(32, E, dtype=torch.float32)
+    for t in (1, 9, 17, 25, 31):
+        comb32[t, 1] = 0.4
+    comb32[4, 3], comb32[17, 3] = 0.6, 0.6
+    y_on32 = layer._routed_tkg_mx(x32, comb32).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_fused_kernel"
+    assert called[-1][1]["chunk_tok"].shape[1] == 4
+    ref32 = _full_moe_ref(x32, comb32, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_on32.numpy() - ref32).max() / np.abs(ref32).max()) < 1e-5
+
+
+# --------------------------------------------------------------------------- Kernel exactness
+
+
+@pytest.mark.parametrize(
+    "T,H,I,scalar_scale",
+    [
+        (1, 2048, 2048, True),
+        (2, 2048, 2048, True),
+        (4, 2048, 2048, True),
+        (8, 2048, 2048, True),
+        (1, 8192, 4096, True),
+    ],
+)
+def test_tkg_pm_matches_reference(T, H, I, scalar_scale):
+    E = 2
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=10 + T)
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    x = _exact_tokens(T, H, seed=99 + T)
+    ids = np.array([1, 0], dtype=np.int32).reshape(1, E, 1)
+    cnt = np.array([[1]], dtype=np.int32)
+    out = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_pm_kernel)(_bf16(x), ids, cnt, *args, scalar_scale=scalar_scale)
+    )
+    ref = _tkg_ref(x, 1, cu, su, cd, sd)
+    err = float(np.abs(out[:, 1] - ref).max() / np.abs(ref).max())
+    assert err < 1e-5, err
+
+
+def test_tkg_pm_keeps_far_blocks_bit_exact():
+    T, H, I, E = 4, 2048, 2048, 2
+    Ih = I // 2
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=55, outliers=False)
+    cu.zero_()
+    ks, i_s = [5, 700, 1300, 2047], [3, 200, 517, 1023]
+    x = torch.zeros(T, H)
+    for t in range(T):
+        x[t, ks[t]] = 1.0
+        for s in range(2):
+            i = s * Ih + i_s[t]
+            cu[1, i, ks[t]] = 3
+            su[1, i, :] = 120
+            su[1, i, ks[t] // 32] = 100 + t
+            sd[1, :, i // 32] -= 25
+    assert mxfp4_to_fp8_rows(_to_blocks(cu[1]), su[1], fmt="e4m3")[2] == 8
+    assert mxfp4_to_fp8_rows(_to_blocks(cd[1]), sd[1], fmt="e4m3")[2] == 8 * H
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    ids = np.array([1, 0], dtype=np.int32).reshape(1, E, 1)
+    cnt = np.array([[1]], dtype=np.int32)
+    out = np.asarray(nki.simulate(ergo_moe_tkg_mx_pm_kernel)(_bf16(x.bfloat16()), ids, cnt, *args))
+    wd = mx4.dequant_kn(cd[1], sd[1]).double()
+    for t in range(T):
+        hv = (1.5 * 2.0 ** (t - 27)) ** 2
+        for s in range(2):
+            want = (hv * wd[s * Ih + i_s[t]]).float().numpy()
+            assert np.array_equal(out[s, 1, t], want), (t, s)
+
+
+@pytest.mark.parametrize(
+    "T,Tm,H,I",
+    [
+        (1, 1, 2048, 2048),
+        (32, 2, 8192, 4096),
+        (32, 4, 8192, 4096),
+        (64, 4, 2048, 2048),
+        (64, 8, 2048, 2048),
+    ],
+)
+def test_tkg_pm_fused_matches_reference(T, Tm, H, I):
+    E = 4
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=200 + T + Tm)
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    g = torch.Generator().manual_seed(300 + T)
+    x = _exact_tokens(T, H, seed=310 + T)
+    norm = (0.5 + torch.rand(E, H, generator=g)).float()
+    comb = torch.zeros(T, E, dtype=torch.float32)
+    if T == 1:
+        comb[0, 1], comb[0, 3] = 0.625, 0.375
+    else:
+        for t in [t0 for t0 in (0, 3, 5, 11, 19, 31, 33, 41, 47, 52, 58, 63) if t0 < T]:
+            comb[t, 0] = 0.4
+        for t in [t0 for t0 in (3, 14, 35, 44, 60) if t0 < T]:
+            comb[t, 1] = 0.35
+        for t in [t0 for t0 in (0, 7, 14, 29, 41, 55) if t0 < T]:
+            comb[t, 3] = 0.25
+    ce, ct, ca, nc = build_decode_chunks_torch(comb, chunk_t=Tm)
+    out = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_pm_fused_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy(), eps=1e-6
+        )
+    )
+    ref = _full_moe_ref(x, comb, cu, su, cd, sd, norm, eps=1e-6)
+    err = float(np.abs(out - ref).max() / np.abs(ref).max())
+    assert err < 1e-5, err
+    unrouted = (comb.sum(dim=1) == 0).numpy()
+    if unrouted.any():
+        assert np.array_equal(out[unrouted], np.zeros_like(out[unrouted]))
+
+
+def test_tkg_pm_fused_zero_chunks():
+    T, Tm, H, I, E = 32, 4, 2048, 2048, 4
+    cu, su, cd, sd = _mx_experts(E, H, I, seed=401)
+    args = [a.numpy() for a in pack_experts(cu, su, cd, sd)]
+    x = _exact_tokens(T, H, seed=402)
+    norm = torch.ones(E, H)
+    ce, ct, ca, nc = build_decode_chunks_torch(torch.zeros(T, E), chunk_t=Tm)
+    out = np.asarray(
+        nki.simulate(ergo_moe_tkg_mx_pm_fused_kernel)(
+            _bf16(x), ce.numpy(), ct.numpy(), ca.numpy(), nc.numpy(), *args, norm.numpy()
+        )
+    )
+    assert np.array_equal(out, np.zeros((T, H), dtype=np.float32))

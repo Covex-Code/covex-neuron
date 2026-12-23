@@ -530,6 +530,82 @@ def validate_gate(
             return False, errors, warnings
         return True, [], warnings
 
+    promo_m = re.search(r"^### Ergo Headline / SemiAnalysis Promotion Gate\s*$(.*?)(?=^### |^## |\Z)", bench_section, re.S | re.M)
+    if not (promo_m and re.findall(r"^\s*-\s*\[[xX]\]\s+.+$", promo_m.group(1), re.M)):
+        warnings.extend(f"Paired Ergo metric regression > 2%: {reg}" for reg in regressions_over_2pct)
+        if regressions_over_2pct and re.search(r"^\s*-\s*\[[xX]\]\s+At least \+3% tok/s.*worse by more than 2%", body, re.M | re.I):
+            return False, ["Checklist ticks '<= 2% no-regression' despite > 2% paired regression."], warnings
+        if not ergo_measured_rows:
+            return False, ["Preliminary Ergo curve update requires 1-6 measured C1-C32 rows."], warnings
+        cited = re.findall(r"benchmarks/results/[A-Za-z0-9_./-]*ergo[A-Za-z0-9_./-]*\.json", bench_section, re.I)
+        cand_jsons = [(repo_root / r).resolve() for r in [*changed_files, *cited] if r.startswith("benchmarks/results/") and r.endswith(".json") and "ergo" in r.lower() and (repo_root / r).is_file()]
+        if not cand_jsons:
+            return False, ["Preliminary Ergo curve update requires a benchmarks/results/*ergo*.json summary."], warnings
+        t_cols = ((1, "p90_interactivity_tok_s_per_user"), (2, "total_tok_s_per_chip"), (3, "output_tok_s_per_chip"), (4, "ttft_p90_s"), (5, "e2e_p90_s"))
+        last_errs: list[str] = []
+        for jf in dict.fromkeys(cand_jsons):
+            try:
+                data = json.loads(jf.read_text())
+            except ValueError as exc:
+                last_errs.append(f"{jf.name}: invalid JSON ({exc})")
+                continue
+            if data.get("chips_used") != 16 or data.get("valid_submission") is False:
+                last_errs.append(f"{jf.name}: requires chips_used == 16 and valid_submission != false")
+                continue
+            rec_map = {str(k).lower(): str(v) for k, v in (data.get("sanitized_records") or {}).items()}
+            pt_map = {str(k).lower(): v for k, v in (data.get("points") or {}).items()} if isinstance(data.get("points"), dict) else {}
+            j_errs, rescored, seen_hashes = [], {}, set()
+            for c, row_cells in sorted(ergo_measured_rows.items()):
+                rel = rec_map.get(c, "")
+                exp_p = next((cp.resolve() for cp in (repo_root / rel, repo_root / "benchmarks/results" / rel, jf.parent / rel) if rel and cp.is_file() and cp.name == "profile_export.jsonl"), None)
+                eh = hashlib.sha256(exp_p.read_bytes()).hexdigest() if exp_p else ""
+                if exp_p is None or eh in seen_hashes:
+                    j_errs.append(f"{jf.name} [{c}]: missing or duplicate profile_export.jsonl ({rel!r})")
+                    continue
+                seen_hashes.add(eh)
+                try:
+                    act = score_mod.score(exp_p.parent, 16, dict(DEFAULT_PRICES), c, strict_finalized=True)
+                except (SystemExit, ValueError, ZeroDivisionError, KeyError, TypeError) as exc:
+                    j_errs.append(f"{jf.name} [{c}]: score.py rejected export: {exc}")
+                    continue
+                if act["unknown_phases"] or act["duration_s"] < 3500.0 or act["profiling_requests_error"] != 0:
+                    j_errs.append(f"{jf.name} [{c}]: requires >=3500s, 0 profiling errors, known phases (got {act['duration_s']}s, err={act['profiling_requests_error']})")
+                pt = pt_map.get(c) or data.get(f"{c}_one_hour")
+                pt = pt.get("candidate") if isinstance(pt, dict) and isinstance(pt.get("candidate"), dict) else pt
+                for mk, tol in ((("p90_interactivity_tok_s_per_user", 0.02), ("total_tok_s_per_chip", 0.5)) if isinstance(pt, dict) else ()):
+                    if mk in pt and (not _is_num(pt[mk]) or abs(float(pt[mk]) - float(act[mk])) > tol):
+                        j_errs.append(f"{jf.name} [{c}]: summary {mk}={pt[mk]!r} != export {act[mk]}")
+                for col_i, mk in t_cols:
+                    ok_c, rsn = _matches_displayed_precision(row_cells[col_i], float(act[mk]), side=-1)
+                    if not ok_c:
+                        j_errs.append(f"PR table [{c.upper()}] {mk} ({row_cells[col_i]!r}): {rsn}")
+                w_n = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", row_cells[6].replace(",", ""))]
+                e_n = [int(x) for x in re.findall(r"\d+", row_cells[7])]
+                if len(w_n) < 2 or abs(w_n[0] - float(act["duration_s"])) > 2.0 or int(round(w_n[1])) != act["profiling_requests_ok"]:
+                    j_errs.append(f"PR table [{c.upper()}] window/profiled ({row_cells[6]!r}) != {act['duration_s']}s / {act['profiling_requests_ok']}")
+                if len(e_n) < 2 or e_n[0] != act["profiling_requests_error"] or e_n[1] != act["warmup_requests_error"]:
+                    j_errs.append(f"PR table [{c.upper()}] errors ({row_cells[7]!r}) != {act['profiling_requests_error']} / {act['warmup_requests_error']}")
+                rescored[c] = act
+            if touches_readme_ergo and not j_errs:
+                curr_rm = head_readme_text if head_readme_text is not None else (repo_root / "README.md").read_text()
+                prev_rm = base_readme_text if base_readme_text is not None else (subprocess.run(["git", "-C", str(repo_root), "show", f"{base_sha}:README.md"], capture_output=True, text=True).stdout if base_sha else "")
+                def _rm_rows(txt: str) -> list[list[str]]:
+                    return [[x.strip() for x in ln.strip("|").split("|")] for ln in extract_ergo_readme_benchmark_lines(txt) if ln.startswith("|") and not (set(ln.replace("|", "")) <= set("-: "))]
+                prev_by_lbl = {r[0]: r for r in _rm_rows(prev_rm) if len(r) >= 7 and not r[0].lower().startswith("release")}
+                for r in (r for r in _rm_rows(curr_rm) if len(r) >= 7 and not r[0].lower().startswith("release") and prev_by_lbl.get(r[0]) != r):
+                    vis = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", r[0])
+                    if re.search(r"\bofficial\b", vis, re.I) or not re.search(r"\b(?:preliminary|prelim\.?|unofficial)\b", vis, re.I):
+                        j_errs.append(f"README.md row {r[0]!r} must carry a visible 'preliminary' or 'unofficial' label")
+                    prev_r = prev_by_lbl.get(r[0])
+                    for idx_c, ck in enumerate(REQUIRED_CONCS, start=1):
+                        if (prev_r is None or r[idx_c] != prev_r[idx_c]) and not is_unmeasured(r[idx_c]):
+                            if ck not in rescored or not any(_matches_displayed_precision(r[idx_c], float(rescored[ck][mk]))[0] for mk in ("p90_interactivity_tok_s_per_user", "total_tok_s_per_chip")):
+                                j_errs.append(f"README.md [{ck.upper()}] ({r[idx_c]!r}) does not match a re-scored 1h export")
+            if not j_errs:
+                return True, [], warnings
+            last_errs.extend(j_errs)
+        return False, last_errs, warnings
+
     # --- Full Ergo Headline / SemiAnalysis Promotion Gate ---
     sha_m = re.search(
         r"Baseline SHA\s*->\s*This PR SHA[^\n]*:\s*`?([0-9a-f]{7,40})`?\s*(?:->|→)\s*`?([0-9a-f]{7,40})`?",
