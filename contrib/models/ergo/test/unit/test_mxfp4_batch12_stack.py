@@ -44,39 +44,55 @@ class _StubTPGroup:
         return x
 
 
+_ACTIVE_SEEN: list | None = None
+
+
+@torch._dynamo.allow_in_graph
+def _stub_kernel_call(name: str, grid, *args, **kwargs):
+    if _ACTIVE_SEEN is not None:
+        _ACTIVE_SEEN.append((name, grid, {k: v for k, v in kwargs.items() if not isinstance(v, torch.Tensor)}))
+    if name == "ergo_prologue_router_kernel":
+        x = args[0]
+        T, H = x.shape
+        E = args[6].shape[1]
+        return x.clone(), x.clone(), torch.zeros(T, E, dtype=torch.float32, device=x.device)
+    if name == "ergo_post_ffn_epilogue_kernel":
+        routed = args[0]
+        return routed.to(torch.bfloat16), routed.to(torch.bfloat16)
+    if name == "ergo_shared_expert_kernel":
+        x = kwargs["x"]
+        return torch.zeros(x.shape, dtype=torch.bfloat16, device=x.device)
+    if name == "ergo_moe_tkg_mx_pm_kernel":
+        x = kwargs["x"]
+        El = kwargs["up_codes"].shape[0]
+        return torch.zeros((2, El, x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
+    if name in ("ergo_moe_tkg_mx_e5m2_rows_kernel", "ergo_moe_tkg_mx_rows_kernel", "ergo_moe_tkg_mx_pm_fused_kernel"):
+        x = kwargs["x"]
+        return torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+    raise AssertionError(f"Unexpected NKI kernel in stack test: {name}")
+
+
 class _StubGrid:
-    def __init__(self, fn, seen: list):
+    def __init__(self, fn):
         self._fn = fn
-        self._seen = seen
 
     def __getitem__(self, grid):
         fn = self._fn
         name = getattr(fn, "__name__", getattr(getattr(fn, "func", None), "__name__", str(fn)))
-        seen = self._seen
 
         def _call(*args, **kwargs):
-            seen.append((name, grid, {k: v for k, v in kwargs.items() if not isinstance(v, torch.Tensor)}))
-            if name == "ergo_prologue_router_kernel":
-                x = args[0]
-                T, H = x.shape
-                E = args[6].shape[1]
-                return x.clone(), x.clone(), torch.zeros(T, E, dtype=torch.float32, device=x.device)
-            if name == "ergo_post_ffn_epilogue_kernel":
-                routed = args[0]
-                return routed.to(torch.bfloat16), routed.to(torch.bfloat16)
-            if name == "ergo_shared_expert_kernel":
-                x = kwargs["x"]
-                return torch.zeros(x.shape, dtype=torch.bfloat16, device=x.device)
-            if name == "ergo_moe_tkg_mx_pm_kernel":
-                x = kwargs["x"]
-                El = kwargs["up_codes"].shape[0]
-                return torch.zeros((2, El, x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
-            if name in ("ergo_moe_tkg_mx_e5m2_rows_kernel", "ergo_moe_tkg_mx_rows_kernel", "ergo_moe_tkg_mx_pm_fused_kernel"):
-                x = kwargs["x"]
-                return torch.zeros(x.shape, dtype=torch.float32, device=x.device)
-            raise AssertionError(f"Unexpected NKI kernel in stack test: {name}")
+            return _stub_kernel_call(name, grid, *args, **kwargs)
 
         return _call
+
+
+def _wrap_nki_stub(fn):
+    return _StubGrid(fn)
+
+
+class _IdentityAttn(torch.nn.Module):
+    def forward(self, x, *a, **kw):
+        return x
 
 
 def test_mxfp4_e5m2_v3_stacks_with_batch12_under_torch_compile_fullgraph(monkeypatch):
@@ -117,9 +133,11 @@ def test_mxfp4_e5m2_v3_stacks_with_batch12_under_torch_compile_fullgraph(monkeyp
     monkeypatch.setenv("VLLM_NEURON_ERGO_TKG_DGE", "hw2")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto")
 
+    global _ACTIVE_SEEN
     seen: list = []
+    _ACTIVE_SEEN = seen
     fake_hop = types.ModuleType("libtorch_neuronx_lite.nki.nki_hop")
-    fake_hop.wrap_nki = lambda fn: _StubGrid(fn, seen)
+    fake_hop.wrap_nki = _wrap_nki_stub
     monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite", types.ModuleType("libtorch_neuronx_lite"))
     monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki", types.ModuleType("libtorch_neuronx_lite.nki"))
     monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.nki.nki_hop", fake_hop)
@@ -129,10 +147,6 @@ def test_mxfp4_e5m2_v3_stacks_with_batch12_under_torch_compile_fullgraph(monkeyp
 
     monkeypatch.setattr(nu, "can_run_kernel", lambda _x: True)
     monkeypatch.setattr(hw_cfg, "get_logical_nc_config", lambda: 2)
-
-    class _IdentityAttn(torch.nn.Module):
-        def forward(self, x, *a, **kw):
-            return x
 
     layer = model_mod.ErgoDecoderLayer(cfg, layer_idx=1)
     # Stub self_attn so the test focuses on Layer + K1 + MXFP4 E5M2 v3 + K1c + K1b fullgraph tracing
