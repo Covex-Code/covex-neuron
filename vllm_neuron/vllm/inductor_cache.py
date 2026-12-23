@@ -272,10 +272,15 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
         "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
         "VLLM_NEURON_ERGO_FUSED_NORM_GATE",
+        "VLLM_NEURON_ERGO_FUSED_POST_FFN",
+        "VLLM_NEURON_ERGO_FUSED_ROUTER",
+        "VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT",
+        "VLLM_NEURON_ERGO_HIERARCHICAL_AR",
         "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE",
         "VLLM_NEURON_ERGO_OPROJ_FP32_OUT",
         "VLLM_NEURON_ERGO_MOE_COMPACT",
         "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL",
+        "VLLM_NEURON_ERGO_DENSE4_AUTO_CROSSOVER",
         "VLLM_NEURON_ERGO_MOE_REFERENCE",
         "VLLM_NEURON_ERGO_EXPERTS_MXFP4",
         "VLLM_NEURON_ERGO_MXFP4_POST_SCALE",
@@ -302,6 +307,13 @@ def _model_graph_switches() -> dict[str, str]:
     for name, default in (
         # the stored format of the routed expert weights: another parameter dtype
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
+        # decode MoE NKI kernel DMA descriptor mode and weight multi-buffer count
+        ("VLLM_NEURON_ERGO_TKG_DGE", "auto"),
+        ("VLLM_NEURON_ERGO_TKG_NBUF", "6"),
+        # K3 static dense-4 mid-T decode/verify MoE crossover threshold (0 = off)
+        ("VLLM_NEURON_ERGO_DENSE4_MIN_T", "0"),
+        # prefill FP8 MoE CTE block size: 256 (default), 128, or auto (128 for T <= 4096)
+        ("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK", "256"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
     ):

@@ -25,6 +25,8 @@ import os
 
 import torch
 
+from .comm import hierarchical_all_reduce
+
 _MODE = os.environ.get("VLLM_NEURON_ERGO_FP32_REDUCE", "all")
 if _MODE not in ("all", "prefill", "off"):
     raise ValueError(
@@ -64,13 +66,13 @@ def all_reduce(group, x: torch.Tensor, is_decode: bool) -> torch.Tensor:
 
     Off path: the call the layers made before, in place on ``x``, ``x`` returned.
     FP32 path: all-reduce ``x.float()``, return it cast back to ``x.dtype``.
+    When ``VLLM_NEURON_ERGO_HIERARCHICAL_AR=1``, dispatches through 2-level
+    ``stride-1 x stride-4`` hierarchical all-reduce while keeping the same dtype.
     """
     if not fp32_reduce(is_decode) or x.dtype == torch.float32:
-        out = group.all_reduce(x)
-        return x if out is None else out
+        return hierarchical_all_reduce(group, x)
     acc = x.float()
-    out = group.all_reduce(acc)  # in place or out of place, depending on the communicator
-    return (acc if out is None else out).to(x.dtype)
+    return hierarchical_all_reduce(group, acc).to(x.dtype)
 
 
 def reduce_scatter(group, x: torch.Tensor, is_decode: bool, dim: int = 0) -> torch.Tensor:
