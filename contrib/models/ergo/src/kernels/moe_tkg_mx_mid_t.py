@@ -128,15 +128,15 @@ def mid_t_sbuf_bytes(
     return shared + pm_only
 
 
-def _transpose_perm_tile_b(dst, src, perm_b, ident_b, B: int, K: int, Gs: int, R: int, J: int, b: int, j: int):
+def _transpose_perm_tile_b(dst, src, perm, ident_b, B: int, K: int, Gs: int, R: int, J: int, b: int, j: int):
     """``dst[p, m] = src[m, mx4.row_of(K, b, j, p)]`` for ``src [B, K]`` bf16 (``B <= 128``)."""
     for r in range(R):
         nisa.tensor_copy(
-            dst=perm_b[0:B, r * Gs : (r + 1) * Gs],
+            dst=perm[0:B, r * Gs : (r + 1) * Gs],
             src=src.ap(pattern=[[K, B], [BLK, Gs]], offset=BLK * Gs * b + J * r + j),
         )
     ps = nl.ndarray((P, B), dtype=src.dtype, buffer=nl.psum)
-    nisa.nc_matmul(dst=ps, stationary=perm_b, moving=ident_b, is_transpose=True)
+    nisa.nc_matmul(dst=ps, stationary=perm[0:B, 0:P], moving=ident_b, is_transpose=True)
     nisa.tensor_copy(dst=dst, src=ps)
 
 
@@ -227,14 +227,16 @@ def ergo_moe_tkg_mx_mid_t_kernel(
     c_sb = nl.ndarray((P, T_pad), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(c_sb, value=0.0)
     for e in range(E):
-        nisa.dma_copy(dst=c_sb[e * 16 : e * 16 + 1, 0:T], src=comb.ap(pattern=[[1, 1], [E, T]], offset=e))
+        nisa.dma_copy(dst=c_sb[e * 16 : e * 16 + 1, 0:T], src=comb.ap(pattern=[[0, 1], [E, T]], offset=e))
     nwc = nl.ndarray((P, T_pad + 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.nonzero_with_count(dst=nwc, src=c_sb, index_offset=0, padding_val=-1)
 
     M = E * max_b
     row_w = B_heavy if max_b > 1 else T_pad
-    idx_hbm = nl.ndarray((M, row_w), dtype=nl.int32, buffer=nl.private_hbm)
-    cnt_hbm = nl.ndarray((1, E), dtype=nl.int32, buffer=nl.private_hbm)
+    idx_hbm_all = nl.ndarray((2, M, row_w), dtype=nl.int32, buffer=nl.shared_hbm)
+    cnt_hbm_all = nl.ndarray((2, 1, E), dtype=nl.int32, buffer=nl.shared_hbm)
+    idx_hbm = idx_hbm_all[s]
+    cnt_hbm = cnt_hbm_all[s]
     for e in range(E):
         if max_b == 1:
             nisa.dma_copy(dst=idx_hbm[e : e + 1, 0:row_w], src=nwc[e * 16 : e * 16 + 1, 0:row_w])
@@ -251,7 +253,9 @@ def ergo_moe_tkg_mx_mid_t_kernel(
     cnt_f = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=cnt_f, src=cnt_row)
 
-    flags = nl.ndarray((48, M), dtype=nl.float32, buffer=nl.sbuf)
+    # Place the 3 tier flag rows at partitions 0, 32, 64 (all in {0, 32, 64, 96} for Trn2
+    # VectorE 1-partition alignment AND multiples of 16 for nonzero_with_count).
+    flags = nl.ndarray((P, M), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(flags, value=0.0)
     t_a = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.sbuf)
     t_b = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.sbuf)
@@ -263,30 +267,31 @@ def ergo_moe_tkg_mx_mid_t_kernel(
     else:
         nisa.tensor_scalar(dst=t_a, data=cnt_f, op0=nl.greater_equal, operand0=1.0)
     nisa.tensor_scalar(dst=t_b, data=cnt_f, op0=nl.less_equal, operand0=32.0)
-    nisa.tensor_tensor(dst=flags[16:17, 0:E], data1=t_a, data2=t_b, op=nl.multiply)
+    nisa.tensor_tensor(dst=flags[32:33, 0:E], data1=t_a, data2=t_b, op=nl.multiply)
     if B_heavy > 0:
         nisa.tensor_scalar(dst=t_a, data=cnt_f, op0=nl.greater, operand0=32.0)
         if max_b == 1:
-            nisa.tensor_copy(dst=flags[32:33, 0:E], src=t_a)
+            nisa.tensor_copy(dst=flags[64:65, 0:E], src=t_a)
         else:
             nisa.tensor_scalar(dst=t_b, data=cnt_f, op0=nl.greater, operand0=float(B_heavy))
             for e in range(E):
-                nisa.tensor_copy(dst=flags[32:33, e * 2 : e * 2 + 1], src=t_a[0:1, e : e + 1])
-                nisa.tensor_copy(dst=flags[32:33, e * 2 + 1 : e * 2 + 2], src=t_b[0:1, e : e + 1])
+                nisa.tensor_copy(dst=flags[64:65, e * 2 : e * 2 + 1], src=t_a[0:1, e : e + 1])
+                nisa.tensor_copy(dst=flags[64:65, e * 2 + 1 : e * 2 + 2], src=t_b[0:1, e : e + 1])
 
-    sched = nl.ndarray((48, M + 1), dtype=nl.int32, buffer=nl.sbuf)
+    sched = nl.ndarray((P, M + 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.nonzero_with_count(dst=sched, src=flags, index_offset=0, padding_val=-1)
 
-    t1_hbm = nl.ndarray((M, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    t2_hbm = nl.ndarray((M, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    t3_hbm = nl.ndarray((M, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    n_hbm = nl.ndarray((3, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    nisa.dma_copy(dst=t1_hbm.ap(pattern=[[1, 1], [1, M]], offset=0), src=sched[0:1, 0:M])
-    nisa.dma_copy(dst=t2_hbm.ap(pattern=[[1, 1], [1, M]], offset=0), src=sched[16:17, 0:M])
-    nisa.dma_copy(dst=t3_hbm.ap(pattern=[[1, 1], [1, M]], offset=0), src=sched[32:33, 0:M])
+    t1_hbm_all = nl.ndarray((2, M, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    t2_hbm_all = nl.ndarray((2, M, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    t3_hbm_all = nl.ndarray((2, M, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    n_hbm_all = nl.ndarray((2, 3, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    t1_hbm, t2_hbm, t3_hbm, n_hbm = t1_hbm_all[s], t2_hbm_all[s], t3_hbm_all[s], n_hbm_all[s]
+    nisa.dma_copy(dst=t1_hbm.reshape((1, M))[0:1, 0:M], src=sched[0:1, 0:M])
+    nisa.dma_copy(dst=t2_hbm.reshape((1, M))[0:1, 0:M], src=sched[32:33, 0:M])
+    nisa.dma_copy(dst=t3_hbm.reshape((1, M))[0:1, 0:M], src=sched[64:65, 0:M])
     nisa.dma_copy(dst=n_hbm[0:1, 0:1], src=sched[0:1, M : M + 1])
-    nisa.dma_copy(dst=n_hbm[1:2, 0:1], src=sched[16:17, M : M + 1])
-    nisa.dma_copy(dst=n_hbm[2:3, 0:1], src=sched[32:33, M : M + 1])
+    nisa.dma_copy(dst=n_hbm[1:2, 0:1], src=sched[32:33, M : M + 1])
+    nisa.dma_copy(dst=n_hbm[2:3, 0:1], src=sched[64:65, M : M + 1])
 
     # Load all three trip counts via partition-0 bounce (Trn2 MLIR alignment requirement).
     cnt_p0 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -312,10 +317,10 @@ def ergo_moe_tkg_mx_mid_t_kernel(
 
     block_x = nl.ndarray((B_max, H), dtype=bf, buffer=nl.sbuf)
     perm = nl.ndarray((B_max, P), dtype=bf, buffer=nl.sbuf)
-    xT_g = nl.ndarray((P, up_g_eff, B_max), dtype=bf, buffer=nl.sbuf)
+    xT_g = [nl.ndarray((P, B_max), dtype=bf, buffer=nl.sbuf) for _ in range(up_g_eff)]
     hpre = nl.ndarray((B_max, Ih), dtype=nl.float32, buffer=nl.sbuf)
     h = nl.ndarray((B_max, Ih), dtype=bf, buffer=nl.sbuf)
-    hT = nl.ndarray((P, JD, B_max), dtype=bf, buffer=nl.sbuf)
+    hT = [nl.ndarray((P, B_max), dtype=bf, buffer=nl.sbuf) for _ in range(NSD * JD)]
 
     y_own = nl.ndarray((B_max, Hh), dtype=nl.float32, buffer=nl.sbuf)
     y_oth = nl.ndarray((B_max, hc_half), dtype=nl.float32, buffer=nl.sbuf)
@@ -499,9 +504,9 @@ def ergo_moe_tkg_mx_mid_t_kernel(
                 cv.apply_scale(wb[k], f8[k], sup, Ih, rows=up_g_eff)
                 for jj in range(up_g_eff):
                     _transpose_perm_tile_b(
-                        xT_g[0:P, jj, 0:B],
+                        xT_g[jj][0:P, 0:B],
                         block_x,
-                        perm[0:B, 0:P],
+                        perm,
                         ident_b,
                         B,
                         H,
@@ -519,7 +524,7 @@ def ergo_moe_tkg_mx_mid_t_kernel(
                         if use_tile:
                             nisa.nc_matmul(
                                 dst=bank[p0 : p0 + B, 0:CT_N],
-                                stationary=xT_g[0:P, jj, 0:B],
+                                stationary=xT_g[jj][0:P, 0:B],
                                 moving=wb[k][0:P, c_off : c_off + CT_N],
                                 tile_position=(0, p0),
                                 tile_size=(P, B),
@@ -527,7 +532,7 @@ def ergo_moe_tkg_mx_mid_t_kernel(
                         else:
                             nisa.nc_matmul(
                                 dst=bank[0:P, 0:CT_N],
-                                stationary=xT_g[0:P, jj, 0:P],
+                                stationary=xT_g[jj][0:P, 0:P],
                                 moving=wb[k][0:P, c_off : c_off + CT_N],
                             )
 
@@ -540,9 +545,9 @@ def ergo_moe_tkg_mx_mid_t_kernel(
         for b in range(NSD):
             for j in range(JD):
                 _transpose_perm_tile_b(
-                    hT[0:P, b * JD + j, 0:B],
+                    hT[b * JD + j][0:P, 0:B],
                     h,
-                    perm[0:B, 0:P],
+                    perm,
                     ident_b,
                     B,
                     Ih,
@@ -608,7 +613,7 @@ def ergo_moe_tkg_mx_mid_t_kernel(
                             if use_tile:
                                 nisa.nc_matmul(
                                     dst=bank[p0 : p0 + B, 0:CT_N],
-                                    stationary=hT[0:P, ti, 0:B],
+                                    stationary=hT[ti][0:P, 0:B],
                                     moving=wb[k][0:P, w_off : w_off + CT_N],
                                     tile_position=(0, p0),
                                     tile_size=(P, B),
@@ -616,7 +621,7 @@ def ergo_moe_tkg_mx_mid_t_kernel(
                             else:
                                 nisa.nc_matmul(
                                     dst=bank[0:P, 0:CT_N],
-                                    stationary=hT[0:P, ti, 0:P],
+                                    stationary=hT[ti][0:P, 0:P],
                                     moving=wb[k][0:P, w_off : w_off + CT_N],
                                 )
             for jq in range(n_hc_q):
