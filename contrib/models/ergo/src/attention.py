@@ -454,7 +454,7 @@ class ErgoAttention(nn.Module):
         slot_cache = None
         if S == 1 and _FP8_DECODE_HOIST_INDEX and fp8_kv:
             write_index = self._hoisted_write_index(md, slot_mapping, block_size)
-        elif md is not None:
+        elif md is not None and (not fp8_kv or S > 1):
             slot_cache = self._hoisted_slot_index(md, slot_mapping, block_size)
         self._write_kv(
             k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1),

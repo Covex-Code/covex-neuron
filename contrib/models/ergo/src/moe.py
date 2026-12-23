@@ -675,7 +675,7 @@ class ErgoMoE(nn.Module):
             dn_sc=self.dn_sc,
             expert_norm=self.expert_norm,
             eps=self.eps,
-            dge="auto",
+            dge=tkg_dge_mode(),
             nbuf=4,
             nconv=2,
             scalar_scale=True,
