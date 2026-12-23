@@ -297,7 +297,9 @@ class TestMxfp4VerifySinglePass(unittest.TestCase):
                 token_mask = torch.ones(T, dtype=torch.bool)
                 token_mask[T - 11 :] = False
 
-                with mock.patch.dict(sys.modules, fake_mods):
+                with mock.patch.dict(sys.modules, fake_mods), mock.patch.dict(
+                    os.environ, {"VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL": "chunked"}
+                ):
                     calls.clear()
                     y_off = layer_off.forward_routed(x, token_mask=token_mask)
                     self.assertEqual(len(calls), T // 32)
@@ -330,6 +332,7 @@ class TestMxfp4VerifySinglePass(unittest.TestCase):
         layer = self._build_layer(verify_chunk_t=8)
         with (
             torch.no_grad(),
+            mock.patch.dict(os.environ, {"VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL": "chunked"}),
             mock.patch.object(layer, "_routed_tkg_mx", return_value=torch.zeros(32, 256)) as m_tkg,
             mock.patch.object(layer, "_routed_tkg_mx_pm_fused", return_value=torch.zeros(64, 256)) as m_fused,
             mock.patch.object(layer, "_routed_tkg_mx_chunks", return_value=torch.zeros(64, 256)) as m_chunks,

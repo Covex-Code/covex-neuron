@@ -720,10 +720,18 @@ class ErgoMoE(nn.Module):
                 w = comb.t() * r                                                  # [El, T]
                 return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
 
-            # For T in (5..256), check exact on-chip E5M2 dense eligibility (Delta_e <= 26, 0 zeroed blocks).
-            # At T=8/16/32 (C1/C4 DSpark verify), block_t = 8/16/32 gives 1 chunk per active expert and
-            # 4x fewer PE matmuls than pm_fused_1d; at T=33..256, block_t = 32 is single-pass & skew-immune.
+            # Real Trn2 silicon ablation (2026-12-23, 60/60):
+            # - For T <= 32 (T=1/2/4/8/16/32), 1D post-scale (pm_direct / pm_fused_1d) is fastest
+            #   (0.33 / 0.41 / 1.32 ms).
+            # - For T > 32 (DSpark verify T=64/128/256), exact on-chip E5M2 dense with
+            #   scale_engine="vector" is 2.25-2.27 ms (3.08x faster than scale_engine="split",
+            #   1.25-3.58x faster than pm_fused_tm4, 2.32-2.39x faster than 1d_rows_32, and
+            #   1.24x faster than 8-bit FP8 HBM at T=256 real routing) with 0 zeroed blocks.
             impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
+            if T <= _MX_TKG_MAX_T and impl != "e5m2":
+                chunk_t = 2 if T <= 8 else 4
+                return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=chunk_t)
+
             if impl == "1d":
                 use_e5m2 = False
             else:
@@ -760,8 +768,7 @@ class ErgoMoE(nn.Module):
                     dge=dge_mode,
                     nbuf=4,
                     nconv=2,
-                    scale_engine="split",
-                    vector_frac=0.3125,
+                    scale_engine="vector",
                 )
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 return out.float()
@@ -983,13 +990,14 @@ class ErgoMoE(nn.Module):
         if getattr(self, "experts_mxfp4", False):
             if path == "reference":
                 return self._routed_reference_mx(x, comb)
+            if getattr(self, "mxfp4_post_scale", False):
+                if _MX_TKG_MAX_T < x.shape[0] <= _TKG_MAX_T and getattr(self, "mxfp4_verify_chunk_t", 0):
+                    return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=self.mxfp4_verify_chunk_t)
+                impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
+                if impl != "chunked" and x.shape[0] <= _ROWS_MAX_T:
+                    return self._routed_tkg_mx(x, comb)
             if x.shape[0] >= _PREFILL_MIN_T:
                 return self._routed_blocksparse_mx(x, comb)
-            if getattr(self, "mxfp4_post_scale", False):
-                if x.shape[0] > _MX_TKG_MAX_T and getattr(self, "mxfp4_verify_chunk_t", 0):
-                    return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=self.mxfp4_verify_chunk_t)
-                if x.shape[0] <= _ROWS_MAX_T:
-                    return self._routed_tkg_mx(x, comb)
             if x.shape[0] <= _MX_TKG_MAX_T:
                 return self._routed_tkg_mx(x, comb)
             return self._routed_tkg_mx_chunks(x, comb)

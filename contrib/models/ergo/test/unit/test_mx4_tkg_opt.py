@@ -644,8 +644,8 @@ def test_tkg_mx_e5m2_rows_and_cte_compile_zero_spill_trn2():
     )
     frontend = fe.resolve_frontend_cls()()
     for name, fn, kwargs in [
-        ("e5m2_v3_pre", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in_pre, "nbuf": 4, "nconv": 2, "scale_engine": "split", "vector_frac": 0.3125}),
-        ("e5m2_v3_onchip", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in, "nbuf": 4, "nconv": 2, "scale_engine": "split", "vector_frac": 0.3125}),
+        ("e5m2_v3_vec", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in_pre, "nbuf": 4, "nconv": 2, "scale_engine": "vector"}),
+        ("e5m2_v3_onchip", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**dec_in, "nbuf": 4, "nconv": 2, "scale_engine": "vector"}),
         ("rows_1d", ergo_moe_tkg_mx_rows_kernel.func, {**dec_in, "nbuf": 3, "nconv": 2, "scalar_scale": True}),
         ("cte_mx_128", ergo_moe_cte_mx_kernel.func, cte_in_128),
         ("cte_mx_256", ergo_moe_cte_mx_kernel.func, cte_in_256),
