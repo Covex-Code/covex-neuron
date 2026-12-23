@@ -268,6 +268,12 @@ def _model_graph_switches() -> dict[str, str]:
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
             switches[name] = "1"
+    if (
+        os.environ.get("VLLM_NEURON_ERGO_FP32_COLLECTIVES", "").strip().lower()
+        in ("1", "true", "on", "yes")
+    ):
+        # Off by default and read via optional_perf_bool in vllm_neuron/envs.py (#38).
+        switches["VLLM_NEURON_ERGO_FP32_COLLECTIVES"] = "1"
     for name in (
         "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
         "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
@@ -284,8 +290,10 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL",
         "VLLM_NEURON_ERGO_DENSE4_AUTO_CROSSOVER",
         "VLLM_NEURON_ERGO_MOE_REFERENCE",
+        "VLLM_NEURON_ERGO_PREFILL_FP32_ACC",
         "VLLM_NEURON_ERGO_EXPERTS_MXFP4",
         "VLLM_NEURON_ERGO_MXFP4_POST_SCALE",
+        "VLLM_NEURON_ERGO_MXFP4_CTE_OPT",
         "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
         "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
         "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
@@ -305,6 +313,9 @@ def _model_graph_switches() -> dict[str, str]:
     ):
         if os.environ.get(name, "1") != "1":  # on by default
             switches[name] = "0"
+    mx4_verify_chunk = os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "").strip()
+    if mx4_verify_chunk not in ("", "0"):
+        switches["VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T"] = mx4_verify_chunk
     for name, default in (
         # the stored format of the routed expert weights: another parameter dtype
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),

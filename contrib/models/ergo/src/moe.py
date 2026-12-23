@@ -47,6 +47,29 @@ _EXPERTS_MXFP4 = os.environ.get("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "0") == "1"
 # VLLM_NEURON_ERGO_MXFP4_POST_SCALE=1: opt-in 1D block-diagonal Post-Matmul Block
 # Scaling decode kernels (kernels/moe_tkg_mx_opt.py) when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
 _MXFP4_POST_SCALE = os.environ.get("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "0") == "1"
+# VLLM_NEURON_ERGO_MXFP4_CTE_OPT=1: opt-in adaptive weight-stationary multi-block
+# (B=128/256/512) MXFP4 prefill kernel with in-kernel compaction (kernels/moe_cte_mx_opt.py)
+# when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1.
+_MXFP4_CTE_OPT = os.environ.get("VLLM_NEURON_ERGO_MXFP4_CTE_OPT", "0") == "1"
+
+
+def _parse_mxfp4_verify_chunk_t(raw: str) -> int:
+    """Parse ``VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T``: ``0`` (off, 32-token chunks) or ``1|2|4|8`` (single-pass)."""
+    val = raw.strip()
+    if val in ("", "0"):
+        return 0
+    if val in ("1", "2", "4", "8"):
+        return int(val)
+    raise ValueError(
+        f"VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T must be 0 (off) or one of 1, 2, 4, 8; got {raw!r}"
+    )
+
+
+# VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T in {1, 2, 4, 8}: run 33..128 verify rows in a single
+# ergo_moe_tkg_mx_pm_fused_kernel pass (instead of 32-token chunks) when MXFP4_POST_SCALE=1.
+_MXFP4_VERIFY_CHUNK_T = _parse_mxfp4_verify_chunk_t(
+    os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "0")
+)
 # VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL: "auto" (exact E5M2 dense when eligible, else 1D),
 # "e5m2" (exact E5M2 dense, asserts eligibility), or "1d" (1D block-diagonal rows kernel).
 _MXFP4_ROWS_IMPL = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto").strip().lower()
@@ -402,6 +425,8 @@ class ErgoMoE(nn.Module):
         self.dtype = config.torch_dtype
         self.experts_mxfp4 = _EXPERTS_MXFP4
         self.mxfp4_post_scale = _MXFP4_POST_SCALE
+        self.mxfp4_cte_opt = _MXFP4_CTE_OPT
+        self.mxfp4_verify_chunk_t = _MXFP4_VERIFY_CHUNK_T
         self._mx_e5m2_eligible: bool | None = None
         self.load_stats: dict = {}
         self.expert_fp8 = fmt = expert_fp8_format()
@@ -626,6 +651,39 @@ class ErgoMoE(nn.Module):
         )
         return out[0] if isinstance(out, (tuple, list)) else out
 
+    def _routed_tkg_mx_pm_fused(
+        self, x: torch.Tensor, comb: torch.Tensor, chunk_t: int
+    ) -> torch.Tensor:
+        """Token-selective 1D post-matmul block-scaling MXFP4 decode in one pass. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg_mx_opt import (
+            build_decode_chunks_torch,
+            ergo_moe_tkg_mx_pm_fused_kernel,
+        )
+
+        chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
+        out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
+            x=x,
+            chunk_exp=chunk_exp,
+            chunk_tok=chunk_tok,
+            chunk_aff=chunk_aff,
+            num_chunks=num_chunks,
+            up_codes=self.up_codes,
+            up_sc=self.up_sc,
+            dn_codes=self.dn_codes,
+            dn_sc=self.dn_sc,
+            expert_norm=self.expert_norm,
+            eps=self.eps,
+            dge="auto",
+            nbuf=4,
+            nconv=2,
+            scalar_scale=True,
+            tile_mode="1d",
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        return out.float()
+
     def _routed_tkg_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -643,6 +701,8 @@ class ErgoMoE(nn.Module):
 
             dge_mode = tkg_dge_mode()
             if T in (1, 2, 4):
+                from .kernels.moe_tkg_mx_opt import ergo_moe_tkg_mx_pm_kernel
+
                 active = (comb != 0).any(dim=0)                                   # [El]
                 El = active.shape[0]
                 key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
@@ -728,28 +788,7 @@ class ErgoMoE(nn.Module):
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 return out.float()
             chunk_t = 2 if T <= 8 else 4
-            chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
-            out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
-                x=x,
-                chunk_exp=chunk_exp,
-                chunk_tok=chunk_tok,
-                chunk_aff=chunk_aff,
-                num_chunks=num_chunks,
-                up_codes=self.up_codes,
-                up_sc=self.up_sc,
-                dn_codes=self.dn_codes,
-                dn_sc=self.dn_sc,
-                expert_norm=self.expert_norm,
-                eps=self.eps,
-                dge=dge_mode,
-                nbuf=4,
-                nconv=2,
-                scalar_scale=True,
-                tile_mode="1d",
-            )
-            out = out[0] if isinstance(out, (tuple, list)) else out
-            return out.float()
-
+            return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=chunk_t)
         from .kernels.moe_tkg_mx import ergo_moe_tkg_mx_kernel
 
         active = (comb != 0).any(dim=0)                                   # [El]
@@ -771,9 +810,25 @@ class ErgoMoE(nn.Module):
 
     def _routed_blocksparse_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
-        import vllm_neuron.functional as NF
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
+        if self.mxfp4_cte_opt:
+            from .kernels.moe_cte_mx_opt import ergo_moe_cte_mx_opt_kernel
+
+            out = wrap_nki(ergo_moe_cte_mx_opt_kernel)[2](
+                hidden_states=x,
+                comb=comb.contiguous(),
+                up_codes=self.up_codes,
+                up_sc=self.up_sc,
+                dn_codes=self.dn_codes,
+                dn_sc=self.dn_sc,
+                expert_norm=self.expert_norm,
+                eps=self.eps,
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
+
+        import vllm_neuron.functional as NF
         from .kernels.moe_cte_mx import ergo_moe_cte_mx_kernel
 
         aff, tok, blk, cond = NF.build_blockwise_mapping(
@@ -928,10 +983,13 @@ class ErgoMoE(nn.Module):
         if getattr(self, "experts_mxfp4", False):
             if path == "reference":
                 return self._routed_reference_mx(x, comb)
-            if getattr(self, "mxfp4_post_scale", False) and x.shape[0] <= _ROWS_MAX_T:
-                return self._routed_tkg_mx(x, comb)
-            if path == "blocksparse":
+            if x.shape[0] >= _PREFILL_MIN_T:
                 return self._routed_blocksparse_mx(x, comb)
+            if getattr(self, "mxfp4_post_scale", False):
+                if x.shape[0] > _MX_TKG_MAX_T and getattr(self, "mxfp4_verify_chunk_t", 0):
+                    return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=self.mxfp4_verify_chunk_t)
+                if x.shape[0] <= _ROWS_MAX_T:
+                    return self._routed_tkg_mx(x, comb)
             if x.shape[0] <= _MX_TKG_MAX_T:
                 return self._routed_tkg_mx(x, comb)
             return self._routed_tkg_mx_chunks(x, comb)
