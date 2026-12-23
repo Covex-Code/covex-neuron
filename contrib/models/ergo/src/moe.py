@@ -73,6 +73,11 @@ def _parse_mxfp4_verify_chunk_t(raw: str) -> int:
 _MXFP4_VERIFY_CHUNK_T = _parse_mxfp4_verify_chunk_t(
     os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "0")
 )
+# VLLM_NEURON_ERGO_MXFP4_MID_T=1: opt-in weight-stationary adaptive mid-T MXFP4
+# kernel (kernels/moe_tkg_mx_mid_t.py) for T = 16..256 decode & speculative verify
+# when VLLM_NEURON_ERGO_EXPERTS_MXFP4=1 (reads each busy expert's weights once).
+_MXFP4_MID_T = os.environ.get("VLLM_NEURON_ERGO_MXFP4_MID_T", "0") == "1"
+_MXFP4_MID_T_MIN = 16
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # Single-pass decode kernel for 33..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
@@ -425,6 +430,7 @@ class ErgoMoE(nn.Module):
         self.mxfp4_post_scale = _MXFP4_POST_SCALE
         self.mxfp4_cte_opt = _MXFP4_CTE_OPT
         self.mxfp4_verify_chunk_t = _MXFP4_VERIFY_CHUNK_T
+        self.mxfp4_mid_t = _MXFP4_MID_T
         self.load_stats: dict = {}
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
@@ -673,7 +679,7 @@ class ErgoMoE(nn.Module):
                     x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
                     up_codes=self.up_codes, up_sc=self.up_sc,
                     dn_codes=self.dn_codes, dn_sc=self.dn_sc,
-                    dge="auto", nbuf=4, nconv=2, scalar_scale=True, tile_mode="1d",
+                    dge=tkg_dge_mode(), nbuf=4, nconv=2, scalar_scale=True, tile_mode="1d",
                 )
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 y = out.sum(0).transpose(1, 2)                                    # [El, H, T]
@@ -702,6 +708,29 @@ class ErgoMoE(nn.Module):
         r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
         w = comb.t() * r                                                  # [El, T]
         return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
+
+    def _routed_mx_mid_t(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """Weight-stationary adaptive mid-T MXFP4 kernel for T = 16..256. fp32 ``[T, H]``."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_tkg_mx_mid_t import ergo_moe_tkg_mx_mid_t_kernel
+
+        out = wrap_nki(ergo_moe_tkg_mx_mid_t_kernel)[2](
+            x=x.contiguous(),
+            comb=comb.contiguous(),
+            up_codes=self.up_codes,
+            up_sc=self.up_sc,
+            dn_codes=self.dn_codes,
+            dn_sc=self.dn_sc,
+            expert_norm=self.expert_norm,
+            eps=self.eps,
+            dge=tkg_dge_mode(),
+            nbuf=4,
+            nconv=2,
+            scalar_scale=True,
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        return out.float()
 
     def _routed_blocksparse_mx(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local MXFP4 experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
@@ -878,6 +907,8 @@ class ErgoMoE(nn.Module):
         if self.experts_mxfp4:
             if path == "reference":
                 return self._routed_reference_mx(x, comb)
+            if self.mxfp4_mid_t and _MXFP4_MID_T_MIN <= x.shape[0] <= _ROWS_MAX_T:
+                return self._routed_mx_mid_t(x, comb)
             if x.shape[0] >= _PREFILL_MIN_T:
                 return self._routed_blocksparse_mx(x, comb)
             if x.shape[0] <= _TKG_MAX_T:
