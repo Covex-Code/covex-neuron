@@ -80,13 +80,19 @@ SWITCHES: dict[str, Switch] = {
     _E + "FP8_PREFILL_GATHER": _graph("0", "1", "attention.py"),
     _E + "PREFILL_SPLIT_REDUCE": _graph("0", "1", "model.py"),
     _E + "FUSED_NORM_GATE": _graph("0", "1", "model.py"),
+    _E + "FUSED_POST_FFN": _graph("0", "1", "model.py"),
+    _E + "FUSED_ROUTER": _graph("0", "1", "model.py"),
+    _E + "FUSED_SHARED_EXPERT": _graph("0", "1", "moe.py"),
+    _E + "HIERARCHICAL_AR": _graph("0", "1", "comm.py"),
     _E + "PREFILL_QKV_PE_TRANSPOSE": _graph("0", "1", "attention.py"),
     _E + "OPROJ_FP32_OUT": _graph("0", "1", "attention.py"),
     _E + "MOE_COMPACT": _graph("0", "1", "moe.py"),
     _E + "MOE_ROWS_KERNEL": _graph("0", "1", "moe.py"),
+    _E + "DENSE4_AUTO_CROSSOVER": _graph("0", "1", "moe.py"),
     _E + "MOE_REFERENCE": _graph("0", "1", "moe.py"),
     _E + "EXPERTS_MXFP4": _graph("0", "1", "moe.py"),
     _E + "MXFP4_POST_SCALE": _graph("0", "1", "moe.py"),
+    _E + "MXFP4_CTE_OPT": _graph("0", "1", "moe.py"),
     _E + "MXFP4_VERIFY_CHUNK_T": _graph("0", "4", "moe.py"),
     _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "attention.py", FP8_WRITE),
@@ -99,6 +105,10 @@ SWITCHES: dict[str, Switch] = {
     # --- Ergo graph switches with a value list ---
     _E + "FP32_REDUCE": _graph("all", "off", "reduce.py"),
     _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
+    _E + "TKG_DGE": _graph("auto", "hw2", "moe.py"),
+    _E + "TKG_NBUF": _graph("6", "4", "moe.py"),
+    _E + "DENSE4_MIN_T": _graph("0", "16", "moe.py"),
+    _E + "MOE_PREFILL_BLOCK": _graph("256", "auto", "moe.py"),
     _E + "EXPERT_FP8": _graph(
         "e5m2", "e4m3", "mxfp4.py",
         evidence="moe.py:189 takes the dtype of the routed expert weights from expert_fp8_format(): a "
@@ -130,6 +140,11 @@ SWITCHES: dict[str, Switch] = {
         "unset", "host", SETTINGS, read_in="model.py",
         evidence="A directory for the converted weights; the cache tag already carries the layer count, "
         "the layout version, the expert FP8 format and the embedding dtype (model.py).",
+    ),
+    _E + "EXPERT_PERM_PATH": Switch(
+        "unset", "host", SETTINGS, read_in="expert_placement.py",
+        evidence="Load-time per-layer bijection on expert ownership (permutes router columns and EP expert "
+        "slices); graph shapes, dtypes and ops are unchanged, and the shard-cache tag hashes the file.",
     ),
     # --- other VLLM_NEURON_* names that the Ergo source reads or names ---
     _P + "DECODE_OPT_LEVEL": _graph(
