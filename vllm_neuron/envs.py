@@ -53,6 +53,13 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
     VLLM_NEURON_WAITING_SKIP_S: Optional[str] = None
     VLLM_NEURON_PREFILL_PASS_TOKENS: Optional[str] = None
+    # Per-request projected-ITL interleave guard + risk-gated prefill sub-chunking.
+    # Default off (0); host-only scheduler options (hot-toggleable via control file).
+    VLLM_NEURON_INTERLEAVE_ITL_GUARD: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -557,6 +564,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens may run between the chunks of a longer prompt (default 0: off).
     "VLLM_NEURON_PREFILL_PASS_TOKENS": lambda: os.getenv(
         "VLLM_NEURON_PREFILL_PASS_TOKENS"
+    ),
+    # Opportunity-yielding projected-ITL interleave guard + risk-gated prefill sub-chunking (off by default).
+    "VLLM_NEURON_INTERLEAVE_ITL_GUARD": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_ITL_GUARD"
+    ),
+    "VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL"
+    ),
+    "VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS"
+    ),
+    "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS"
+    ),
+    "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY"
     ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
