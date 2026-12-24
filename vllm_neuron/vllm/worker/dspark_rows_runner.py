@@ -10,6 +10,7 @@ keeps its own code for the rest.
 from __future__ import annotations
 
 import logging
+import os
 from typing import NamedTuple
 
 import numpy as np
@@ -44,6 +45,7 @@ class DSparkRowsRunnerMixin:
     _rows_step: dspark_rows.RowLayout | None = None
     _row_layout_cache: dict[tuple, dspark_rows.RowLayout] | None = None
     _row_valid_mask_cache: dict[tuple, torch.Tensor] | None = None
+    _row_block_cache: dict[tuple, dict[str, torch.Tensor]] | None = None
     _row_draft_src_cache: dict[tuple, torch.Tensor] | None = None
     _rows_spec_dev_cache: dict[tuple, tuple[torch.Tensor, ...]] | None = None
 
@@ -228,6 +230,60 @@ class DSparkRowsRunnerMixin:
                 store.clear()
             tensor = store[key] = self._rows_valid_mask_tensor(layout, device)
         return tensor
+
+    def _rows_verify_block_enabled(self) -> bool:
+        """Whether grouped-block DCP verify attention is enabled for ``VLLM_NEURON_DSPARK_ROWS``."""
+        return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "0") == "1"
+
+    def _rows_block_tensors(
+        self, layout: dspark_rows.RowLayout, device
+    ) -> dict[str, torch.Tensor]:
+        """Per-group device tensors packing ``layout`` into fixed ``[num_blocks, block_s]`` blocks.
+
+        Every call creates distinct device tensors so compiled graphs never alias inputs across
+        KV cache groups. ``verify_block_req`` is included only when ``num_blocks != padded_reqs``
+        (i.e. ``K >= block_s``, where a request can span two blocks); otherwise block ``m`` is
+        always request slot ``m``.
+        """
+        bl = dspark_rows.build_block_layout(layout, self._rows_k())
+        out = {
+            "verify_block_src": torch.from_numpy(bl.block_src).to(device),
+            "verify_block_valid": torch.from_numpy(bl.block_valid).to(device),
+            "verify_block_dst": torch.from_numpy(bl.block_dst).to(device),
+        }
+        if bl.num_blocks != layout.padded_reqs:
+            out["verify_block_req"] = torch.from_numpy(bl.block_req).to(device)
+        return out
+
+    def _rows_block_tensors_for(
+        self, total_tokens: int, device, group_id: int | None = None
+    ) -> dict[str, torch.Tensor] | None:
+        """Cached grouped-block verify tensors for this step's row layout, or None when disabled."""
+        if not self._rows_verify_block_enabled():
+            return None
+        layout = self._rows_step
+        if layout is None or layout.graph_rows != total_tokens:
+            return None
+        if group_id is None or not envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            return self._rows_block_tensors(layout, device)
+        store = getattr(self, "_row_block_cache", None)
+        if store is None:
+            store = self._row_block_cache = {}
+        key = (
+            group_id,
+            str(device),
+            layout.graph_rows,
+            layout.padded_reqs,
+            self._rows_k(),
+            layout.live_rows,
+            layout.num_draft.tobytes(),
+        )
+        entry = store.get(key)
+        if entry is None:
+            if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                store.clear()
+            entry = store[key] = self._rows_block_tensors(layout, device)
+        return entry
 
     def _rows_draft_src_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
         """Flat gather index ``[graph_rows]`` int64 into ``[padded_reqs, 1 + K]`` async draft future."""

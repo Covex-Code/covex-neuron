@@ -488,3 +488,107 @@ def validate_config(vllm_config) -> bool:
     if vars(vllm_config).get("use_v2_model_runner") is True:
         raise ValueError(f"{ENV} is built for the V1 model runner")
     return True
+
+
+# Maximum active query tokens per request supported by nkilib attention_block_tkg.
+VERIFY_BLOCK_MAX_S = 8
+
+
+def block_geometry(
+    padded_reqs: int,
+    graph_rows: int,
+    k: int,
+    max_s: int = VERIFY_BLOCK_MAX_S,
+) -> tuple[int, int]:
+    """Fixed ``(num_blocks, block_s)`` for grouped-block DCP verify on ``(padded_reqs, graph_rows)``.
+
+    Depends only on ``(padded_reqs, graph_rows, k)`` so warmup and every runtime step on the
+    same row graph keep identical static tensor shapes.
+
+    ``block_s`` rounds up to a power of two in ``{2, 4, 8}`` (capped at ``max_s``) so
+    ``q_heads * block_s`` divides ``P_MAX`` (128) cleanly on DCP=8. Every request slot of
+    ``1 .. k + 1`` tokens occupies ``1 + num_draft // block_s`` contiguous blocks; when
+    ``k < block_s`` (for example ``k <= 7`` with ``block_s = 8`` or ``k <= 3`` with
+    ``block_s = 4``), every request fits in one block so ``num_blocks == padded_reqs``.
+    """
+    if padded_reqs < 1 or graph_rows < padded_reqs:
+        raise ValueError(
+            f"invalid row graph geometry: padded_reqs={padded_reqs}, graph_rows={graph_rows}"
+        )
+    raw_s = min(max(int(k) + 1, 2), int(max_s))
+    block_s = 2 if raw_s <= 2 else (4 if raw_s <= 4 else min(8, int(max_s)))
+    extra = min(
+        padded_reqs * (int(k) // block_s),
+        max(0, graph_rows - padded_reqs) // block_s,
+    )
+    return padded_reqs + extra, block_s
+
+
+@dataclass
+class RowBlockLayout:
+    """Grouped-block packing of a ``RowLayout`` into fixed ``[num_blocks, block_s]`` request blocks.
+
+    Every block belongs to a single request slot (``block_req[m]``), so DCP global layers read
+    each request's KV cache once per block instead of once per row. Unused lanes inside a block
+    have ``block_valid[m, j] == 0.0`` and are masked out in ``gen_dcp_verify_mask``.
+    """
+
+    num_blocks: int
+    block_s: int
+    block_req: np.ndarray    # [num_blocks] int64
+    block_src: np.ndarray    # [num_blocks * block_s] int64 into [graph_rows]
+    block_valid: np.ndarray  # [num_blocks, block_s] float32 (1.0 live, 0.0 masked)
+    block_dst: np.ndarray    # [graph_rows] int64 into [num_blocks * block_s]
+
+
+def build_block_layout(
+    layout: RowLayout,
+    k: int,
+    max_s: int = VERIFY_BLOCK_MAX_S,
+) -> RowBlockLayout:
+    """Pack a ``RowLayout`` into fixed-shape ``[num_blocks, block_s]`` request-aligned blocks."""
+    num_blocks, block_s = block_geometry(
+        layout.padded_reqs, layout.graph_rows, k, max_s=max_s
+    )
+    block_req = np.full(num_blocks, layout.padded_reqs - 1, dtype=np.int64)
+    block_src = np.zeros(num_blocks * block_s, dtype=np.int64)
+    block_valid = np.zeros((num_blocks, block_s), dtype=np.float32)
+    block_dst = np.zeros(layout.graph_rows, dtype=np.int64)
+
+    m = 0
+    for i in range(layout.padded_reqs):
+        cnt = int(layout.num_draft[i]) + 1
+        start = int(layout.cu_sampled[i]) - cnt
+        off = 0
+        while off < cnt:
+            if m >= num_blocks:
+                raise ValueError(
+                    f"row layout (padded_reqs={layout.padded_reqs}, graph_rows={layout.graph_rows}, "
+                    f"k={k}) exceeded num_blocks={num_blocks}"
+                )
+            take = min(block_s, cnt - off)
+            block_req[m] = i
+            base = m * block_s
+            for j in range(take):
+                row_idx = start + off + j
+                block_src[base + j] = row_idx
+                block_valid[m, j] = 1.0 if row_idx < layout.live_rows else 0.0
+                block_dst[row_idx] = base + j
+            m += 1
+            off += take
+
+    total = int(layout.cu_sampled[-1]) if layout.padded_reqs > 0 else 0
+    if total < layout.graph_rows:
+        flat_valid = block_valid.reshape(-1)
+        zero_slots = np.flatnonzero(flat_valid == 0.0)
+        pad_dst = int(zero_slots[-1]) if zero_slots.size > 0 else 0
+        block_dst[total : layout.graph_rows] = pad_dst
+
+    return RowBlockLayout(
+        num_blocks=num_blocks,
+        block_s=block_s,
+        block_req=block_req,
+        block_src=block_src,
+        block_valid=block_valid,
+        block_dst=block_dst,
+    )
