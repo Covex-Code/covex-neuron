@@ -32,7 +32,9 @@ if str(_SRC) not in sys.path:
 
 from expert_placement import (  # noqa: E402
     compute_balanced_expert_permutation,
+    compute_eplb_redundant_placement,
     validate_expert_permutation,
+    validate_expert_placement,
 )
 
 
@@ -78,27 +80,76 @@ def coactivation_from_router_params(
 def build_plan_from_stats(
     stats: dict[int, torch.Tensor],
     num_ranks: int = 64,
+    extra_slots_per_rank: int = 0,
+    replicate_top_layers: int = 0,
 ) -> dict[str, Any]:
-    """Compute validated per-layer permutation dict from ``{layer_idx: [E] or [E, E]}``."""
+    """Compute validated per-layer placement dict from ``{layer_idx: [E] or [E, E]}``.
+
+    When ``extra_slots_per_rank > 0``, applies DeepSeek-V3 EPLB redundant hot-expert
+    replication (either to all layers when ``replicate_top_layers <= 0``, or only to the
+    ``replicate_top_layers`` most skewed layers while keeping 1-to-1 permutation on the rest).
+    """
+    # Rank layers by baseline skew (max/mean rank load) so selective replication targets
+    # the most imbalanced layers first.
+    skew_by_layer: dict[int, float] = {}
+    for layer_idx, raw_mat in stats.items():
+        mat = torch.as_tensor(raw_mat, dtype=torch.float32)
+        E = int(mat.shape[0])
+        diag = mat.diagonal() if mat.dim() == 2 else mat
+        el = E // num_ranks
+        orig_loads = [float(diag[r * el : (r + 1) * el].sum()) for r in range(num_ranks)]
+        mean_l = sum(orig_loads) / max(num_ranks, 1)
+        skew_by_layer[layer_idx] = max(orig_loads) / mean_l if mean_l > 0 else 1.0
+
+    replicated_set: set[int] = set()
+    if extra_slots_per_rank > 0:
+        if replicate_top_layers > 0:
+            top = sorted(skew_by_layer, key=lambda li: (-skew_by_layer[li], li))[:replicate_top_layers]
+            replicated_set = set(top)
+        else:
+            replicated_set = set(stats.keys())
+
     layers: dict[str, list[int]] = {}
     metrics: dict[str, dict[str, float]] = {}
     for layer_idx in sorted(stats):
         mat = torch.as_tensor(stats[layer_idx], dtype=torch.float32)
         E = int(mat.shape[0])
-        perm = compute_balanced_expert_permutation(mat, num_ranks=num_ranks)
-        perm = validate_expert_permutation(perm, E)
-        layers[str(layer_idx)] = perm
-
         diag = mat.diagonal() if mat.dim() == 2 else mat
         el = E // num_ranks
         orig_loads = [float(diag[r * el : (r + 1) * el].sum()) for r in range(num_ranks)]
-        new_loads = [float(diag[perm[r * el : (r + 1) * el]].sum()) for r in range(num_ranks)]
         mean_l = sum(orig_loads) / max(num_ranks, 1)
+
+        if layer_idx in replicated_set:
+            placement = compute_eplb_redundant_placement(
+                mat, num_ranks=num_ranks, extra_slots_per_rank=extra_slots_per_rank
+            )
+            placement = validate_expert_placement(placement, E, num_ranks)
+            el_phys = len(placement) // num_ranks
+            rep_cnt = [0] * E
+            for e in placement:
+                rep_cnt[e] += 1
+            new_loads = [
+                sum(float(diag[e]) / rep_cnt[e] for e in placement[r * el_phys : (r + 1) * el_phys])
+                for r in range(num_ranks)
+            ]
+        else:
+            placement = compute_balanced_expert_permutation(mat, num_ranks=num_ranks)
+            placement = validate_expert_permutation(placement, E)
+            new_loads = [float(diag[placement[r * el : (r + 1) * el]].sum()) for r in range(num_ranks)]
+
+        layers[str(layer_idx)] = placement
         metrics[str(layer_idx)] = {
             "orig_max_over_mean": max(orig_loads) / mean_l if mean_l > 0 else 1.0,
             "new_max_over_mean": max(new_loads) / mean_l if mean_l > 0 else 1.0,
+            "el_phys": float(len(placement) // num_ranks),
         }
-    return {"layers": layers, "num_ranks": num_ranks, "metrics": metrics}
+    return {
+        "layers": layers,
+        "num_ranks": num_ranks,
+        "has_redundant": bool(replicated_set),
+        "replicated_layers": sorted(replicated_set),
+        "metrics": metrics,
+    }
 
 
 def load_stats_file(path: pathlib.Path) -> dict[int, torch.Tensor]:
@@ -165,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--from-checkpoint", type=pathlib.Path, help="Ergo safetensors checkpoint directory")
     p.add_argument("--out", type=pathlib.Path, required=True, help="Output JSON path for VLLM_NEURON_ERGO_EXPERT_PERM_PATH")
     p.add_argument("--num-ranks", type=int, default=64)
+    p.add_argument("--extra-slots-per-rank", type=int, default=0, help="DeepSeek-V3 EPLB redundant hot-expert slots per rank (0 = 1-to-1 permutation, 1 = El 4->5)")
+    p.add_argument("--replicate-top-layers", type=int, default=0, help="When --extra-slots-per-rank > 0, replicate only the top-M most skewed layers (0 = all layers)")
     p.add_argument("--num-samples", type=int, default=4096, help="Probe samples for --from-checkpoint")
     p.add_argument("--top-k", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
@@ -182,13 +235,26 @@ def main(argv: list[str] | None = None) -> int:
             for li, (w, b) in params.items()
         }
 
-    plan = build_plan_from_stats(stats, num_ranks=args.num_ranks)
+    plan = build_plan_from_stats(
+        stats,
+        num_ranks=args.num_ranks,
+        extra_slots_per_rank=args.extra_slots_per_rank,
+        replicate_top_layers=args.replicate_top_layers,
+    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"layers": plan["layers"]}, indent=2) + "\n")
+    payload: dict[str, Any] = {"layers": plan["layers"]}
+    if plan["has_redundant"]:
+        payload["has_redundant"] = True
+    args.out.write_text(json.dumps(payload, indent=2) + "\n")
     orig_max = max(m["orig_max_over_mean"] for m in plan["metrics"].values())
     new_max = max(m["new_max_over_mean"] for m in plan["metrics"].values())
+    rep_note = (
+        f", EPLB +{args.extra_slots_per_rank}/rank on {len(plan['replicated_layers'])} layers"
+        if plan["has_redundant"]
+        else ""
+    )
     print(
-        f"Wrote {len(plan['layers'])} MoE layer permutations (ranks={args.num_ranks}) to {args.out}: "
+        f"Wrote {len(plan['layers'])} MoE layer placements (ranks={args.num_ranks}{rep_note}) to {args.out}: "
         f"worst-layer max/mean rank load {orig_max:.3f} -> {new_max:.3f}"
     )
     return 0

@@ -368,7 +368,27 @@ def _model_graph_switches() -> dict[str, str]:
     if os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower() == "block":
         # a DSpark verify block as requests of K + 1 tokens: another decode graph; "rows" (the default) is not listed
         switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = "block"
+    eplb_tag = _eplb_redundant_layout_tag()
+    if eplb_tag is not None:
+        switches["eplb_redundant_layout"] = eplb_tag
     return switches
+
+
+def _eplb_redundant_layout_tag() -> str | None:
+    """Return file fingerprint when an EPLB placement file adds redundant expert slots (El_phys > El)."""
+    try:
+        from ergo_neuron.expert_placement import (
+            expert_perm_path,
+            permutation_file_fingerprint,
+            plan_has_redundant_experts,
+        )
+
+        path = expert_perm_path()
+        if path and plan_has_redundant_experts(path):
+            return permutation_file_fingerprint(path)
+    except Exception:
+        pass
+    return None
 
 
 def build_fingerprint_inputs(

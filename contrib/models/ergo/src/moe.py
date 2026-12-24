@@ -474,19 +474,39 @@ class ErgoMoE(nn.Module):
         self.expert_fp8 = fmt = expert_fp8_format()
         fp8 = fp8_dtype(fmt)
 
-        # Optional offline per-layer hot-expert rank-load-balancing permutation
-        # (VLLM_NEURON_ERGO_EXPERT_PERM_PATH; off by default, 100% bit-exact).
+        # Optional offline per-layer hot-expert rank-load-balancing permutation or
+        # DeepSeek-V3 EPLB redundant hot-expert replication (VLLM_NEURON_ERGO_EXPERT_PERM_PATH;
+        # off by default, 100% mathematically bit-exact).
         self.expert_perm: list[int] | None = None
-        from .expert_placement import expert_perm_path, load_layer_expert_permutation
+        self.has_redundant_experts: bool = False
+        self.num_physical_experts: int = E
+        from .expert_placement import (
+            build_replica_lookup,
+            expert_perm_path,
+            load_layer_expert_placement,
+        )
 
         perm_path = expert_perm_path()
         if perm_path is not None:
-            self.expert_perm = load_layer_expert_permutation(perm_path, layer_idx, E)
+            self.expert_perm = load_layer_expert_placement(perm_path, layer_idx, E, tp)
+        if self.expert_perm is not None and len(self.expert_perm) > E:
+            self.has_redundant_experts = True
+            self.num_physical_experts = len(self.expert_perm)
+            self.num_local = El = self.num_physical_experts // tp
+            slots_t, counts_t = build_replica_lookup(self.expert_perm, E)
+            self.register_buffer("_eplb_slots", slots_t, persistent=False)
+            self.register_buffer("_eplb_counts", counts_t, persistent=False)
+        else:
+            self.register_buffer("_eplb_slots", None, persistent=False)
+            self.register_buffer("_eplb_counts", None, persistent=False)
 
         # Router: gate_kernel is stored (in, out) = [H, E].
+        # For 1-to-1 permutation, permute router columns at load time (zero runtime cost).
+        # For EPLB redundant replication (P > E), router stays logical [H, E] and
+        # forward_routed splits tokens deterministically via (tok_idx % replica_count).
         self.router_weight = nn.Parameter(torch.empty(H, E, dtype=self.dtype))
         self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
-        if self.expert_perm is not None:
+        if self.expert_perm is not None and not self.has_redundant_experts:
             perm_idx = list(self.expert_perm)
             set_weight_loader(
                 self.router_weight,
@@ -576,6 +596,14 @@ class ErgoMoE(nn.Module):
 
     def materialize_cte_scales(self) -> None:
         """Build the pre-packed ``[El, 2, I]`` scale buffer for prefill CTE once after weight load."""
+        if getattr(self, "has_redundant_experts", False) and self._eplb_slots is not None:
+            dev = self.router_weight.device
+            if dev.type == "meta":
+                self._eplb_slots = torch.empty_like(self._eplb_slots, device="meta")
+                self._eplb_counts = torch.empty_like(self._eplb_counts, device="meta")
+            elif self._eplb_slots.device != dev:
+                self._eplb_slots = self._eplb_slots.to(dev)
+                self._eplb_counts = self._eplb_counts.to(dev)
         if self.experts_mxfp4:
             from .mx4_exact import compute_e5m2_row_exponents, row_exact_e5m2_eligible
 
@@ -801,17 +829,43 @@ class ErgoMoE(nn.Module):
                 vfrac = mxfp4_e5m2_vector_frac()
                 scale_eng = "vector" if vfrac >= 1.0 else "split"
                 block_t = 8 if T <= 8 else (16 if T <= 16 else 32)
-                if impl == "hybrid" and T > _MX_PM_FUSED_MAX_T:
-                    # Disjoint per-expert split (100% lossless): experts receiving 1..8 tokens
-                    # skip per-weight E5M2 scale multiply via 1D post-scale Tm=8 (at most El chunks),
-                    # while hot experts (> 8 tokens) run exact E5M2 dense (block_t=32).
+                if impl in ("hybrid", "hybrid16") and T > _MX_PM_FUSED_MAX_T:
+                    # Disjoint per-expert split (100% lossless):
+                    # - hybrid:   experts with 1..8 tokens -> 1D post-scale Tm=8 (zero scale-mul)
+                    # - hybrid16: experts with 1..16 tokens -> 1D post-scale block_t=16 (single-pass
+                    #             weight load, zero scale-mul; covers ~85-99% of experts at T=256!)
+                    # Hot experts above threshold run exact E5M2 dense (block_t=32).
+                    thresh = 16 if impl == "hybrid16" else 8
                     exp_cnt = (comb != 0).sum(dim=0)
-                    light_mask = (exp_cnt <= 8).unsqueeze(0)
+                    light_mask = (exp_cnt <= thresh).unsqueeze(0)
                     comb_light = torch.where(light_mask, comb, torch.zeros_like(comb))
                     comb_heavy = torch.where(light_mask, torch.zeros_like(comb), comb)
-                    out_light = self._routed_tkg_mx_pm_fused(
-                        x, comb_light, chunk_t=8, max_chunks=self.num_local
-                    )
+                    if impl == "hybrid16":
+                        cel, ctl, cal, ncl = build_decode_chunks_torch(
+                            comb_light, chunk_t=16, max_chunks=self.num_local
+                        )
+                        out_light = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
+                            x=x,
+                            chunk_exp=cel,
+                            chunk_tok=ctl,
+                            chunk_aff=cal,
+                            num_chunks=ncl,
+                            up_codes=self.up_codes,
+                            up_sc=self.up_sc,
+                            dn_codes=self.dn_codes,
+                            dn_sc=self.dn_sc,
+                            expert_norm=self.expert_norm,
+                            eps=self.eps,
+                            dge=dge_mode,
+                            nbuf=3,
+                            nconv=2,
+                            scalar_scale=True,
+                        )
+                        out_light = out_light[0] if isinstance(out_light, (tuple, list)) else out_light
+                    else:
+                        out_light = self._routed_tkg_mx_pm_fused(
+                            x, comb_light, chunk_t=8, max_chunks=self.num_local
+                        )
                     chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(
                         comb_heavy, chunk_t=block_t
                     )
@@ -1070,10 +1124,25 @@ class ErgoMoE(nn.Module):
             weights, ids = routing[:, : self.top_k], routing[:, self.top_k :].to(torch.int64)
         if token_mask is not None and token_mask.shape[0] == x.shape[0]:
             weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
+        if getattr(self, "has_redundant_experts", False):
+            # DeepSeek-V3 EPLB lossless deterministic replica split: route token t to
+            # physical replica (t % replica_count[e]) of logical expert e.
+            tok_idx = torch.arange(ids.shape[0], dtype=torch.int64, device=ids.device).unsqueeze(1)
+            slots_tbl = (
+                self._eplb_slots
+                if self._eplb_slots.device == ids.device
+                else self._eplb_slots.to(ids.device)
+            )
+            counts_tbl = (
+                self._eplb_counts
+                if self._eplb_counts.device == ids.device
+                else self._eplb_counts.to(ids.device)
+            )
+            ids = slots_tbl[ids, torch.remainder(tok_idx, counts_tbl[ids])]
         if self.tp_group.world_size > 1:
             comb = local_dense_routing(weights, ids, self.num_local, self.tp_group)  # [T, El]
         else:
-            comb = dense_routing(weights, ids, self.num_experts)                     # [T, E]
+            comb = dense_routing(weights, ids, getattr(self, "num_physical_experts", self.num_experts))
 
         path = moe_path(x.shape[0], _REFERENCE)
         if getattr(self, "experts_mxfp4", False):
