@@ -50,7 +50,9 @@ from vllm_neuron import envs
 from vllm_neuron.functional.attention.ring_attention import (
     build_ring_mask,
     ring_attention_call,
+    ring_attention_fused_call,
     ring_attention_n_tiles,
+    ring_attention_qpos,
     ring_attention_row_base,
     ring_attention_supported,
 )
@@ -447,31 +449,31 @@ class DSparkQwen3Model(DFlashQwen3Model):
     def _ring_attention_nki(self, i, attn, q, ring_slots, positions, state):
         """Kernel form of the ring read: ``q`` is ``[B * N, nh, hd]`` (roped, normed), returns ``[B, N, nkv, g, hd]``.
 
-        The additive mask and the tile counts depend only on the ring positions, which every layer writes alike,
-        so the first layer builds them and the others reuse them (``state`` lives for one forward).
+        Computes the visibility mask on-chip from ``self.ring_pos`` and ``qpos`` inside the NKI flash-tile loop,
+        eliminating the ``[B, N, R]`` HBM mask allocation and ``_gather_ring_pos`` / ``build_ring_mask`` HLO
+        (~5.0 ms/step in 5L Trn2 Parquet = 42% of the DSpark drafter). The tile counts and query positions depend
+        only on the step's positions/slots, so the first layer builds them and the others reuse them.
         """
         B = ring_slots.shape[0]
         N = q.shape[0] // B
         nkv, hd = attn.num_key_value_heads_per_rank, attn.head_dim
         g = attn.num_attention_heads_per_rank // nkv
         R = self.ring_len
-        if state.get("mask") is None:
-            slots = ring_slots.long()
-            rp = self._gather_ring_pos(slots)  # [B, R]
-            qpos = positions.view(B, N, 1).to(torch.int32)
-            visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
-            state["mask"] = build_ring_mask(visible, R)
+        if state.get("qpos") is None:
+            state["qpos"] = ring_attention_qpos(positions.view(B, N))
             state["n_tiles"] = ring_attention_n_tiles(positions.view(B, N).max(dim=1).values, R)
             state["row_base"] = ring_attention_row_base(ring_slots, R)
         # rows of one kv head: (q head of its group, block row)
         qk = q.view(B, N, nkv, g, hd).permute(0, 2, 3, 1, 4).reshape(B, nkv, g * N, hd).contiguous()
-        o = ring_attention_call(
+        o = ring_attention_fused_call(
             qk,
             self.k_ring[i],
             self.v_ring[i],
-            state["mask"],
+            self.ring_pos,
+            state["qpos"],
             state["row_base"],
             state["n_tiles"],
+            int(self.window),
             float(attn.scaling),
         )
         return o.view(B, nkv, g, N, hd).permute(0, 3, 1, 2, 4)

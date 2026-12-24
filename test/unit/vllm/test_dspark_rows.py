@@ -28,7 +28,7 @@ BUCKETS = (1, 2, 4, 8, 16, 32, 64)
 def test_parse_rows():
     assert dr.parse_rows("") == ()
     assert dr.parse_rows(" 32, 64,128 ") == (32, 64, 128)
-    for bad in ("32,16", "32,32", "abc", "0,32", "1", "32,256", "-4"):
+    for bad in ("32,16", "32,32", "abc", "0,32", "1", "32,512", "-4"):
         with pytest.raises(ValueError):
             dr.parse_rows(bad)
 
@@ -311,7 +311,7 @@ def test_the_platform_keeps_k_whatever_max_num_seqs_when_rows_are_on(monkeypatch
         (dict(dp=2), {}, "data parallelism"),
         (dict(method="eagle3"), {}, "method dspark"),
         ({}, {"VLLM_NEURON_DSPARK_K_TABLE": "default"}, "replaces VLLM_NEURON_DSPARK_K_TABLE"),
-        ({}, {"VLLM_NEURON_DSPARK_ROWS": "32,256"}, "at most 128"),
+        ({}, {"VLLM_NEURON_DSPARK_ROWS": "32,512"}, "at most 256"),
     ],
 )
 def test_the_platform_refuses_what_the_row_budget_cannot_run_with(monkeypatch, clean_env, kwargs, env, match):
@@ -597,7 +597,7 @@ def test_parse_bucket_map_valid_and_invalid():
         "4:32,4:64",        # duplicate bucket
         "8:64,4:32",        # descending bucket
         "4:64,8:32",        # decreasing rows
-        "32:256",           # rows > MAX_ROWS
+        "32:512",           # rows > MAX_ROWS
         "0:8",              # bucket < 1
         "1:8:16",           # malformed
     ):
@@ -645,3 +645,28 @@ def test_bucket_map_plan_step_and_runner_consistency(monkeypatch):
     # Partial drafts on bucket 4 land on graph 32 (not 8).
     lay = runner._rows_plan_step(np.array([2, 2], dtype=np.int64), 4, True, False)
     assert lay is not None and lay.graph_rows == 32 and lay.padded_reqs == 4
+
+
+def test_unified_power_of_two_bucket_map_256(monkeypatch):
+    """Unified C1-C32 power-of-2 grid (1:8,4:32,8:64,16:128,32:256) unlocks full K=7 at C1..C32."""
+    spec = "1:8,4:32,8:64,16:128,32:256"
+    bmap = dr.parse_bucket_map(spec)
+    graphs = dr.parse_rows(spec)
+    buckets = (1, 4, 8, 16, 32)
+    assert bmap == {1: 8, 4: 32, 8: 64, 16: 128, 32: 256}
+    assert graphs == (8, 32, 64, 128, 256)
+    assert dr.reachable_graphs(K, graphs, buckets, 32, bucket_map=bmap) == [
+        (1, 8), (4, 32), (8, 64), (16, 128), (32, 256)
+    ]
+    for n, expect_b, expect_r in [(1, 1, 8), (4, 4, 32), (8, 8, 64), (16, 16, 128), (24, 32, 256), (32, 32, 256)]:
+        p = dr.plan_step([7] * n, K, graphs, buckets, p_accept=[0.7] * n, bucket_map=bmap)
+        assert p is not None
+        assert (p.padded_reqs, p.graph_rows) == (expect_b, expect_r)
+        assert p.drafts == (7,) * n
+
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", spec)
+    runner = DSparkRowsRunnerMixin()
+    runner.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=K)
+    runner.neuron_config = SimpleNamespace(num_seqs_buckets=list(buckets))
+    lay = runner._rows_plan_step(np.array([8] * 24, dtype=np.int64), 32, True, False)
+    assert lay is not None and lay.graph_rows == 256 and lay.padded_reqs == 32 and lay.live_rows == 192

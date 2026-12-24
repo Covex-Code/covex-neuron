@@ -23,9 +23,9 @@ from typing import Sequence
 
 import numpy as np
 
-# The decode MoE path serves up to this many rows of one step (32-token chunks of the busy-expert kernel); more
-# rows leave it for the prefill kernel.
-MAX_ROWS = 128
+# The decode MoE path serves up to this many rows of one step (up to 256 rows via MXFP4 e5m2_rows_vector /
+# Ergo _ROWS_MAX_T = 256, enabling full K=7 verify at B=32); more rows leave it for the prefill kernel.
+MAX_ROWS = 256
 
 ENV = "VLLM_NEURON_DSPARK_ROWS"
 

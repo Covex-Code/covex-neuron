@@ -113,6 +113,11 @@ def ring_attention_row_base(ring_slots: torch.Tensor, ring_len: int) -> torch.Te
     return _scalar_rows(ring_slots.to(torch.int32) * ring_len)
 
 
+def ring_attention_qpos(positions: torch.Tensor) -> torch.Tensor:
+    """Query positions ``[B, N]`` int32 -> ``[B, N, 128]`` int32 (128-wide for safe device reads)."""
+    return positions.to(torch.int32).unsqueeze(-1).expand(-1, -1, SCALAR_PAD).contiguous()
+
+
 if _NKI_AVAILABLE:
 
     @nki.jit
@@ -283,15 +288,232 @@ if _NKI_AVAILABLE:
                 nisa.dma_copy(dst=dst[b, h], src=o_sb)
         return out
 
+    def _broadcast_row0_sbuf(src, dst):
+        """Broadcast partition 0 of 2D SBUF ``src`` to every partition of ``dst`` (<= 128)."""
+        npar, width = dst.shape
+        mask = [0] * 32
+        for q in nl.static_range((npar + 31) // 32):
+            cur = min(32, npar - q * 32)
+            nisa.nc_stream_shuffle(
+                src=src[0:1, 0:width],
+                dst=dst[q * 32 : q * 32 + cur, 0:width],
+                shuffle_mask=mask,
+            )
+
+    @nki.jit
+    def ring_attention_fused_kernel(
+        q, k_ring, v_ring, ring_pos, qpos, row_base, n_tiles, window: int = 32768, scale: float = 1.0
+    ):
+        """Fused ring attention that computes the visibility mask on-chip from ``ring_pos`` and ``qpos``.
+
+        Eliminates the ``[B, N, W]`` HBM mask allocation and HLO ``_gather_ring_pos`` / ``build_ring_mask``
+        graph (~5.0 ms/step in 5L Trn2 Parquet = 42% of the DSpark drafter), reading only ``n_tiles`` active
+        512-int32 tiles (2 KiB each) from ``ring_pos`` directly inside the flash-tile loop.
+        """
+        B, NKV, M, D = q.shape
+        S1, R, NKV2, D2 = k_ring.shape
+        assert NKV2 == NKV and D2 == D and D == SUB
+        assert M <= SUB and R >= TILE
+        N = qpos.shape[1]
+        G = M // N
+        assert G * N == M
+        Mp = M + (M % 2)
+        last_start = R - TILE
+        has_tail = (R % TILE) != 0
+        row_w = NKV * D
+        bf16 = nl.bfloat16
+        f32 = nl.float32
+        i32 = nl.int32
+
+        out = nl.ndarray((B, NKV, M, D), dtype=q.dtype, buffer=nl.shared_hbm)
+        spare = nl.ndarray((B, NKV, M, D), dtype=q.dtype, buffer=nl.private_hbm)
+        dst = out
+        if nl.program_ndim() != 0 and nl.program_id(axis=0) == 1:
+            dst = spare
+        k2 = k_ring.reshape((S1 * R, row_w))
+        v2 = v_ring.reshape((S1 * R, row_w))
+        rp_flat = ring_pos.reshape((1, S1 * R))
+
+        if has_tail:
+            col_1 = nl.ndarray((1, TILE), dtype=f32, buffer=nl.sbuf)
+            nisa.iota(dst=col_1, pattern=[[1, TILE]], offset=0)
+
+        for b in nl.static_range(B):
+            base_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=base_sb, src=row_base[b : b + 1, 0:1])
+            nt_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=nt_sb, src=n_tiles[b : b + 1, 0:1])
+            nt_reg = nisa.register_alloc()
+            nisa.register_load(nt_reg, nt_sb)
+
+            q_i32 = nl.ndarray((M, 1), dtype=i32, buffer=nl.sbuf)
+            for g in nl.static_range(G):
+                nisa.dma_copy(dst=q_i32[g * N : (g + 1) * N, :], src=qpos[b, 0:N, 0:1])
+            q_hi = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=q_hi, src=q_i32)
+            q_lo = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=q_lo, data=q_hi, op0=nl.subtract, operand0=float(window))
+
+            for h in nl.static_range(NKV):
+                q_sb = nl.ndarray((M, D), dtype=bf16, buffer=nl.sbuf)
+                nisa.dma_copy(dst=q_sb, src=q[b, h])
+                qT_ps = nl.ndarray((D, M), dtype=bf16, buffer=nl.psum)
+                nisa.nc_transpose(dst=qT_ps, data=q_sb)
+                qT = nl.ndarray((D, M), dtype=bf16, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=qT, src=qT_ps)
+
+                m_run = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                l_run = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                acc = nl.ndarray((M, D), dtype=f32, buffer=nl.sbuf)
+                nisa.memset(dst=m_run, value=M_INIT)
+                nisa.memset(dst=l_run, value=0.0)
+                nisa.memset(dst=acc, value=0.0)
+
+                off_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+                nisa.memset(dst=off_sb, value=0)
+                start_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+                row_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+
+                def tile_body(_):
+                    nisa.tensor_scalar(
+                        dst=start_sb, data=off_sb, op0=nl.minimum, operand0=float(last_start)
+                    )
+                    nisa.tensor_tensor(dst=row_sb, data1=start_sb, data2=base_sb, op=nl.add)
+
+                    k4 = nl.ndarray((SUB, TILE // SUB, D), dtype=bf16, buffer=nl.sbuf)
+                    v4 = nl.ndarray((SUB, TILE // SUB, D), dtype=bf16, buffer=nl.sbuf)
+                    for j in nl.static_range(TILE // SUB):
+                        nisa.dma_copy(
+                            dst=k4[:, j, :],
+                            src=k2.ap(
+                                pattern=[[row_w, SUB], [1, D]],
+                                offset=j * SUB * row_w + h * D,
+                                scalar_offset=row_sb,
+                                indirect_dim=0,
+                            ),
+                        )
+                        nisa.dma_copy(
+                            dst=v4[:, j, :],
+                            src=v2.ap(
+                                pattern=[[row_w, SUB], [1, D]],
+                                offset=j * SUB * row_w + h * D,
+                                scalar_offset=row_sb,
+                                indirect_dim=0,
+                            ),
+                        )
+
+                    # Read [1, 512] int32 ring_pos for this tile (2 KiB) and build mask on-chip.
+                    rp_i32 = nl.ndarray((1, TILE), dtype=i32, buffer=nl.sbuf)
+                    nisa.dma_copy(
+                        dst=rp_i32,
+                        src=rp_flat.ap(
+                            pattern=[[S1 * R, 1], [1, TILE]],
+                            offset=0,
+                            scalar_offset=row_sb,
+                            indirect_dim=1,
+                        ),
+                    )
+                    rp_f1 = nl.ndarray((1, TILE), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=rp_f1, src=rp_i32)
+                    if has_tail:
+                        start_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+                        off_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_copy(dst=start_f, src=start_sb)
+                        nisa.tensor_copy(dst=off_f, src=off_sb)
+                        tile_pos = nl.ndarray((1, TILE), dtype=f32, buffer=nl.sbuf)
+                        in_tile = nl.ndarray((1, TILE), dtype=f32, buffer=nl.sbuf)
+                        not_in = nl.ndarray((1, TILE), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_scalar(dst=tile_pos, data=col_1, op0=nl.add, operand0=start_f)
+                        nisa.tensor_scalar(dst=in_tile, data=tile_pos, op0=nl.greater_equal, operand0=off_f)
+                        nisa.tensor_scalar(
+                            dst=not_in, data=in_tile, op0=nl.subtract, operand0=1.0, op1=nl.multiply, operand1=1.0e9
+                        )
+                        nisa.tensor_tensor(dst=rp_f1, data1=rp_f1, data2=in_tile, op=nl.multiply)
+                        nisa.tensor_tensor(dst=rp_f1, data1=rp_f1, data2=not_in, op=nl.add)
+
+                    rp_m = nl.ndarray((M, TILE), dtype=f32, buffer=nl.sbuf)
+                    _broadcast_row0_sbuf(rp_f1, rp_m)
+                    ok_hi = nl.ndarray((M, TILE), dtype=f32, buffer=nl.sbuf)
+                    ok_lo = nl.ndarray((M, TILE), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_scalar(dst=ok_hi, data=rp_m, op0=nl.less_equal, operand0=q_hi)
+                    nisa.tensor_scalar(dst=ok_lo, data=rp_m, op0=nl.greater, operand0=q_lo)
+                    nisa.tensor_tensor(dst=ok_hi, data1=ok_hi, data2=ok_lo, op=nl.multiply)
+                    nisa.tensor_scalar(
+                        dst=ok_hi, data=ok_hi, op0=nl.subtract, operand0=1.0, op1=nl.multiply, operand1=float(-NEG)
+                    )
+
+                    # K tile transposed: kT [D, 512]
+                    kT_ps = nl.ndarray((D, TILE), dtype=bf16, buffer=nl.psum)
+                    for j in nl.static_range(TILE // SUB):
+                        nisa.nc_transpose(dst=kT_ps[:, j * SUB : (j + 1) * SUB], data=k4[:, j, :])
+                    kT = nl.ndarray((D, TILE), dtype=bf16, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=kT, src=kT_ps)
+
+                    # raw scores [M, 512] (FP32 in PSUM), then + on-chip mask and row max
+                    s_ps = nl.ndarray((M, TILE), dtype=f32, buffer=nl.psum)
+                    nisa.nc_matmul(dst=s_ps, stationary=qT, moving=kT)
+                    s_sb = nl.ndarray((M, TILE), dtype=f32, buffer=nl.sbuf)
+                    t_max = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=s_sb, data1=s_ps, data2=ok_hi, op=nl.add)
+                    nisa.tensor_reduce(dst=t_max, op=nl.maximum, data=s_sb, axis=1)
+                    m_new = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=m_new, data1=m_run, data2=t_max, op=nl.maximum)
+                    nbias = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_scalar(dst=nbias, data=m_new, op0=nl.multiply, operand0=-scale)
+                    alpha = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation(dst=alpha, op=nl.exp, data=m_run, bias=nbias, scale=scale)
+                    p_bf = nl.ndarray((M, TILE), dtype=bf16, buffer=nl.sbuf)
+                    p_sum = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation(
+                        dst=p_bf,
+                        op=nl.exp,
+                        data=s_sb,
+                        bias=nbias,
+                        scale=scale,
+                        reduce_op=nl.add,
+                        reduce_res=p_sum,
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce,
+                    )
+                    nisa.tensor_copy(dst=m_run, src=m_new)
+                    nisa.scalar_tensor_tensor(
+                        dst=l_run, data=l_run, op0=nl.multiply, operand0=alpha, op1=nl.add, operand1=p_sum
+                    )
+
+                    pT_ps = nl.ndarray((SUB, TILE // SUB, Mp), dtype=bf16, buffer=nl.psum)
+                    for j in nl.static_range(TILE // SUB):
+                        nisa.nc_transpose(dst=pT_ps[:, j, 0:M], data=p_bf[:, j * SUB : (j + 1) * SUB])
+                    pT = nl.ndarray((SUB, TILE // SUB, Mp), dtype=bf16, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=pT[:, :, 0:M], src=pT_ps[:, :, 0:M])
+                    pv_ps = nl.ndarray((M, D), dtype=f32, buffer=nl.psum)
+                    for j in nl.static_range(TILE // SUB):
+                        nisa.nc_matmul(
+                            dst=pv_ps, stationary=pT[:, j, 0:M], moving=v4[:, j, :], accumulate=(j > 0)
+                        )
+                    nisa.scalar_tensor_tensor(
+                        dst=acc, data=acc, op0=nl.multiply, operand0=alpha, op1=nl.add, operand1=pv_ps
+                    )
+                    nisa.tensor_scalar(dst=off_sb, data=off_sb, op0=nl.add, operand0=float(TILE))
+
+                nl.fori_loop(0, nt_reg, tile_body)
+
+                inv_l = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.reciprocal(dst=inv_l, data=l_run)
+                o_sb = nl.ndarray((M, D), dtype=q.dtype, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=o_sb, data=acc, op0=nl.multiply, operand0=inv_l)
+                nisa.dma_copy(dst=dst[b, h], src=o_sb)
+        return out
+
 
 # Wrapped once at import, as the other kernel wrappers do: a module global assigned inside a traced
 # call would be a side effect of the compiled graph.
 _wrapped_kernel = None
+_wrapped_fused_kernel = None
 if _NKI_AVAILABLE:
     try:
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         _wrapped_kernel = wrap_nki(ring_attention_kernel)
+        _wrapped_fused_kernel = wrap_nki(ring_attention_fused_kernel)
     except Exception as e:  # noqa: BLE001
         logger.debug("ring attention kernel not wrapped for torch: %s", e)
 
@@ -304,3 +526,11 @@ def ring_attention_call(q, k_ring, v_ring, mask, row_base, n_tiles, scale: float
     # across the two programs until a device run shows a split is safe.
     grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
     return _wrapped_kernel[grid](q, k_ring, v_ring, mask, row_base, n_tiles, scale=scale)
+
+
+def ring_attention_fused_call(q, k_ring, v_ring, ring_pos, qpos, row_base, n_tiles, window: int, scale: float):
+    """Launch the fused on-chip-mask ring attention kernel from torch. Returns ``[B, NKV, M, D]``."""
+    grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+    return _wrapped_fused_kernel[grid](
+        q, k_ring, v_ring, ring_pos, qpos, row_base, n_tiles, window=int(window), scale=scale
+    )

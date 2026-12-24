@@ -133,6 +133,17 @@ CASES = [
 ]
 
 
+def run_fused_kernel(q, kr, vr, rp, qpos, slots, window):
+    R = kr.shape[1]
+    qp_pad = ra.ring_attention_qpos(torch.from_numpy(qpos)).numpy()
+    row_base = ra.ring_attention_row_base(torch.tensor(slots), R).numpy()
+    n_tiles = ra.ring_attention_n_tiles(torch.from_numpy(qpos.max(axis=1)), R).numpy()
+    out = nki.simulate(ra.ring_attention_fused_kernel)(
+        q, kr, vr, rp, qp_pad, row_base, n_tiles, window=int(window), scale=SCALE
+    )
+    return np.asarray(out, np.float32), n_tiles[:, 0].tolist()
+
+
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
 def test_kernel_matches_reference(case):
     _, B, NKV, G, N, R, window, hist, slots, stale = case
@@ -143,6 +154,30 @@ def test_kernel_matches_reference(case):
     err = rel_err(out, ref)
     print(f"{case[0]}: max abs err {np.abs(out - ref).max():.2e}, relative {err:.2e}, tiles visited {tiles} of {-(-R // 512)}")
     assert err < REL
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
+def test_fused_kernel_matches_reference(case):
+    _, B, NKV, G, N, R, window, hist, slots, stale = case
+    q, kr, vr, rp, qpos = make_ring(B, NKV, G, N, R, hist, slots, window, seed=1, stale=stale)
+    out, tiles = run_fused_kernel(q, kr, vr, rp, qpos, slots, window)
+    ref = reference(q, kr, vr, rp, qpos, slots, window)
+    assert not np.isnan(out).any()
+    err = rel_err(out, ref)
+    print(f"fused {case[0]}: max abs err {np.abs(out - ref).max():.2e}, relative {err:.2e}, tiles {tiles}")
+    assert err < REL
+
+
+def test_fused_kernel_long_context_524k():
+    """Verify exact fp32 position math up to max_model_len=524288 with R=32776 wrapped ring."""
+    B, NKV, G, N, R, window = 2, 1, 8, 8, 32776, 32768
+    hist, slots = [490000, 524200], [0, 1]
+    q, kr, vr, rp, qpos = make_ring(B, NKV, G, N, R, hist, slots, window, seed=9)
+    out, tiles = run_fused_kernel(q, kr, vr, rp, qpos, slots, window)
+    ref = reference(q, kr, vr, rp, qpos, slots, window)
+    assert not np.isnan(out).any()
+    assert tiles == [65, 65]
+    assert rel_err(out, ref) < REL
 
 
 def test_tile_count_is_what_the_last_position_needs():
@@ -282,14 +317,16 @@ def test_drafter_ring_attention_torch_path_equals_kernel_path(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 0, raising=False)
     ref = m._ring_attention(0, attn, x, cos, sin, ring_slots, positions).float()
 
-    def sim_call(q, k_ring, v_ring, mask, row_base, n_tiles, scale):
-        out = nki.simulate(ra.ring_attention_kernel)(
+    def sim_call(q, k_ring, v_ring, ring_pos, qpos, row_base, n_tiles, window, scale):
+        out = nki.simulate(ra.ring_attention_fused_kernel)(
             q.float().numpy().astype(BF),
             k_ring.float().numpy().astype(BF),
             v_ring.float().numpy().astype(BF),
-            mask.float().numpy().astype(BF),
+            ring_pos.numpy(),
+            qpos.numpy(),
             row_base.numpy(),
             n_tiles.numpy(),
+            window=int(window),
             scale=scale,
         )
         return torch.from_numpy(np.asarray(out, np.float32)).to(torch.bfloat16)
@@ -297,7 +334,7 @@ def test_drafter_ring_attention_torch_path_equals_kernel_path(monkeypatch):
     from vllm_neuron.model.qwen3 import dspark_model
 
     monkeypatch.setattr(envs, "VLLM_NEURON_DSPARK_RING_KERNEL", 1, raising=False)
-    monkeypatch.setattr(dspark_model, "ring_attention_call", sim_call)
+    monkeypatch.setattr(dspark_model, "ring_attention_fused_call", sim_call)
     monkeypatch.setattr(dspark_model, "can_run_kernel", lambda *a, **k: True)
     got = m._ring_attention(0, attn, x, cos, sin, ring_slots, positions).float()
     err = (got - ref).abs().max().item()
@@ -471,12 +508,15 @@ def test_device_call_launches_with_the_grid_of_the_lnc_degree(monkeypatch):
             return lambda *args, **kwargs: None
 
     monkeypatch.setattr(ra, "_wrapped_kernel", Recorder())
+    monkeypatch.setattr(ra, "_wrapped_fused_kernel", Recorder())
     monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 2, raising=False)
     monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "0")
     ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
+    ra.ring_attention_fused_call(None, None, None, None, None, None, None, window=32768, scale=SCALE)
     monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 1, raising=False)
     ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
     monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "1")
     monkeypatch.setattr(ra, "get_logical_nc_config", lambda: 2, raising=False)
     ra.ring_attention_call(None, None, None, None, None, None, scale=SCALE)
-    assert grids == [2, 1, 1]
+    ra.ring_attention_fused_call(None, None, None, None, None, None, None, window=32768, scale=SCALE)
+    assert grids == [2, 2, 1, 1, 1]
