@@ -39,6 +39,7 @@ to everybody. Ring memory and ring reads per rank fall by ``G``.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 
 import torch
@@ -408,11 +409,20 @@ class DSparkQwen3Model(DFlashQwen3Model):
         slot: int,
         snapshot: tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor] | None,
         keep_before_pos: int,
-    ) -> None:
-        """Restore a Host-RAM ring snapshot into ``slot`` on its owning replica rank, truncated to ``< keep_before_pos``."""
+    ) -> bool:
+        """Restore a Host-RAM ring snapshot into ``slot`` on its owning replica rank, truncated to ``< keep_before_pos``.
+
+        Returns ``True`` if the slot was restored cleanly in-place into the compiled NEFF's bound
+        ring buffers (or if this rank does not own ``slot``), and ``False`` if an in-place device
+        copy was refused (in which case ``slot`` is cleared cleanly via :meth:`free_slot` rather
+        than detaching the buffer from the compiled NEFF).
+        """
         local = self._local_slot_if_owned(slot)
-        if local is None or snapshot is None:
-            return
+        if local is None:
+            return True
+        if snapshot is None:
+            self.free_slot(slot)
+            return False
         k_host, v_host, pos_host = snapshot
         for i in range(len(self.layers)):
             kr = self.k_ring[i]
@@ -421,16 +431,33 @@ class DSparkQwen3Model(DFlashQwen3Model):
                 kr[local].copy_(k_host[i])
                 vr[local].copy_(v_host[i])
             except RuntimeError:
+                # Neuron devices refuse in-place copies on tensor views ("Can't call ReserveSpace
+                # on shared storage"). Stage into a host copy of the full ring and write back
+                # IN-PLACE into the NEFF-bound device buffer via full-tensor copy_, NEVER
+                # replacing k_ring_i/v_ring_i (which would silently detach the compiled NEFF from
+                # the restored data and cause corrupted drafts).
                 full_k = kr.detach().to("cpu", copy=True)
                 full_v = vr.detach().to("cpu", copy=True)
                 full_k[local].copy_(k_host[i])
                 full_v[local].copy_(v_host[i])
-                setattr(self, f"k_ring_{i}", full_k.to(kr.device))
-                setattr(self, f"v_ring_{i}", full_v.to(vr.device))
+                try:
+                    kr.copy_(full_k)
+                    vr.copy_(full_v)
+                except RuntimeError as e:
+                    if not getattr(self, "_host_restore_failed", False):
+                        logger.warning(
+                            "DSpark: in-place full-tensor k_ring/v_ring copy_ refused (%s); "
+                            "falling back to clean empty ring slot",
+                            e,
+                        )
+                        self._host_restore_failed = True
+                    self.free_slot(slot)
+                    return False
         host_pos = self.ring_pos.detach().to("cpu", copy=True)
         keep = (pos_host >= 0) & (pos_host < int(keep_before_pos))
         host_pos[local] = torch.where(keep, pos_host, torch.full_like(pos_host, RING_EMPTY))
         self._write_ring_pos_from_host(host_pos)
+        return True
 
     def _ring_write(self, layer: int, slots, positions, k, v) -> None:
         """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer."""
@@ -682,9 +709,11 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 dtype=config.torch_dtype,
             )
             nn.init.zeros_(self.confidence_head_proj.weight)
-            nn.init.zeros_(self.confidence_head_proj.bias)
+            nn.init.constant_(self.confidence_head_proj.bias, math.log(0.80 / 0.20))
+            self._confidence_head_loaded = True
         else:
             self.confidence_head_proj = None
+            self._confidence_head_loaded = False
 
     def _init_heads(self, config):
         from vllm_neuron.nn.sampler import Sampler
@@ -919,8 +948,11 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         assert not unexpected, f"unexpected DSpark weights: {sorted(unexpected)}"
         if self.confidence_head_proj is not None:
             if set(missing) & optional_conf:
+                self._confidence_head_loaded = False
                 logger.warning(
-                    "DSpark checkpoint lacks confidence_head.proj weights; keeping neutral 0.5 confidence fallback"
+                    "DSpark checkpoint lacks confidence_head.proj weights; disabling raw "
+                    "confidence publication (bias initialized to neutral 0.80 prior) and "
+                    "using calibrated acceptance-rate scheduling fallback"
                 )
                 with torch.no_grad():
                     self.confidence_head_proj.weight = nn.Parameter(
@@ -932,14 +964,16 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
                         requires_grad=False,
                     )
                     self.confidence_head_proj.bias = nn.Parameter(
-                        torch.zeros(
+                        torch.full(
                             self.confidence_head_proj.bias.shape,
+                            math.log(0.80 / 0.20),
                             dtype=self.config.torch_dtype,
                             device=device,
                         ),
                         requires_grad=False,
                     )
             else:
+                self._confidence_head_loaded = True
                 with torch.no_grad():
                     if self.confidence_head_proj.weight.dtype != self.config.torch_dtype:
                         self.confidence_head_proj.weight = nn.Parameter(

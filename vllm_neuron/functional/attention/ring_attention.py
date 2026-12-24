@@ -448,8 +448,8 @@ if _NKI_AVAILABLE:
                     l_peer = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
                     acc_peer = nl.ndarray((M, D), dtype=f32, buffer=nl.sbuf)
                     nisa.sendrecv(src=m_run, dst=m_peer, send_to_rank=peer, recv_from_rank=peer, pipe_id=0)
-                    nisa.sendrecv(src=l_run, dst=l_peer, send_to_rank=peer, recv_from_rank=peer, pipe_id=0)
-                    nisa.sendrecv(src=acc, dst=acc_peer, send_to_rank=peer, recv_from_rank=peer, pipe_id=0)
+                    nisa.sendrecv(src=l_run, dst=l_peer, send_to_rank=peer, recv_from_rank=peer, pipe_id=1)
+                    nisa.sendrecv(src=acc, dst=acc_peer, send_to_rank=peer, recv_from_rank=peer, pipe_id=2)
 
                     m_max = nl.ndarray((M, 1), dtype=f32, buffer=nl.sbuf)
                     nisa.tensor_tensor(dst=m_max, data1=m_run, data2=m_peer, op=nl.maximum)

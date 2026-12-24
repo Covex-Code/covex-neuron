@@ -342,24 +342,43 @@ def plan_step_confidence(
         return None
 
     pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
+    feasible_graphs = [g for g in graphs if (g - pad_rows - n) >= 1]
+    if not feasible_graphs:
+        return None
+
+    # Dimensionless latency prior (~6% per 32 verify rows). When graph_costs has measured
+    # latencies (e.g. seconds) for only a subset of candidate graphs, anchor unobserved
+    # graphs onto the SAME unit scale instead of mixing measured seconds (e.g. 0.17s) with
+    # unitless fallback costs (e.g. 1.32), which would permanently lock onto the first
+    # observed smaller graph.
+    def _prior_cost(g_val: int) -> float:
+        return 1.0 + 0.002 * float(g_val)
+
+    observed: dict[int, float] = {}
+    if graph_costs is not None:
+        for g in feasible_graphs:
+            val = graph_costs.get(g)
+            if val is not None and float(val) > 0.0:
+                observed[g] = float(val)
+
+    if observed:
+        ratios = sorted(observed[g] / _prior_cost(g) for g in observed)
+        anchor_scale = ratios[len(ratios) // 2]
+    else:
+        anchor_scale = 1.0
+
     best_plan: RowPlan | None = None
     best_rate = -1.0
     prev_cost = 0.0
 
-    for g in graphs:
-        raw_cost = (
-            float(graph_costs[g])
-            if (graph_costs is not None and g in graph_costs and float(graph_costs[g]) > 0.0)
-            else 1.0 + 0.005 * float(g)
-        )
+    for g in feasible_graphs:
+        raw_cost = observed[g] if g in observed else anchor_scale * _prior_cost(g)
         # Keep candidate graph costs strictly non-decreasing so noisy timing EMAs never prefer a
         # larger graph for identical draft counts.
         cost = max(raw_cost, prev_cost * 1.01) if prev_cost > 0.0 else raw_cost
         prev_cost = cost
 
         free = g - pad_rows - n
-        if free < 1:
-            continue
         drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
         if sum(drafts) == 0:
             continue

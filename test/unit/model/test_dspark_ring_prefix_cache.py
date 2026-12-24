@@ -336,3 +336,148 @@ def test_group_ring_multi_rank_spmd_determinism(monkeypatch):
     # Confirm both HBM hits and Host-RAM hits actually fired during the stress test!
     stats = proposers[0].ring_cache_stats
     assert stats["hbm_hits"] + stats["host_hits"] > 0, f"Expected cache hits, got {stats}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for silent failure modes (NEFF buffer identity, out-of-window
+#    prefix matches, async drain ordering)
+# ---------------------------------------------------------------------------
+
+
+def test_host_restore_preserves_neff_bound_buffer_identity_on_slice_copy_error(monkeypatch):
+    """Regression: when Neuron refuses slice copy kr[local].copy_(...), restore_slot_from_host
+    MUST update the NEFF-bound k_ring_i / v_ring_i buffers IN-PLACE via full-tensor copy_,
+    NEVER replacing the attribute with a detached tensor."""
+    prop = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=2)
+    backbone = prop.model.model
+
+    orig_k0 = backbone.k_ring_0
+    orig_v0 = backbone.v_ring_0
+    orig_k1 = backbone.k_ring_1
+    orig_v1 = backbone.v_ring_1
+
+    # Snapshot a known pattern from slot 0
+    k0_pat = torch.randn_like(orig_k0[0])
+    v0_pat = torch.randn_like(orig_v0[0])
+    orig_k0[0].copy_(k0_pat)
+    orig_v0[0].copy_(v0_pat)
+    backbone.ring_pos[0, :512] = torch.arange(512, dtype=torch.int32)
+    snap = backbone.snapshot_slot_to_host(0)
+
+    # Clear slot 1 and simulate Neuron's shared-storage slice copy_ refusal ONLY on views of the
+    # device-bound ring tensors (while allowing CPU staging copies and full-tensor copy_, matching
+    # real Neuron runtime behavior).
+    orig_k0[1].zero_()
+    orig_v0[1].zero_()
+    device_ring_ids = {id(orig_k0), id(orig_v0), id(orig_k1), id(orig_v1)}
+    orig_copy = torch.Tensor.copy_
+
+    def _refuse_view_copy(self, src, non_blocking=False):
+        if self._base is not None and id(self._base) in device_ring_ids:
+            raise RuntimeError("Can't call ReserveSpace on shared storage")
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", _refuse_view_copy)
+
+    ok = backbone.restore_slot_from_host(1, snap, keep_before_pos=512)
+    assert ok is True
+    # Exact tensor identity preserved (compiled NEFF stays bound to the restored HBM buffers!)
+    assert backbone.k_ring_0 is orig_k0
+    assert backbone.v_ring_0 is orig_v0
+    assert backbone.k_ring_1 is orig_k1
+    assert backbone.v_ring_1 is orig_v1
+    assert torch.equal(orig_k0[1], k0_pat)
+    assert torch.equal(orig_v0[1], v0_pat)
+    assert torch.equal(backbone.ring_pos[1, :512], torch.arange(512, dtype=torch.int32))
+
+
+def test_host_restore_cleans_slot_when_full_copy_also_refused(monkeypatch):
+    """Regression: if even full-tensor copy_ is refused, restore_slot_from_host must NOT
+    detach k_ring_i or mark ring_pos valid over stale K/V; it must clear the slot cleanly."""
+    prop = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=2)
+    backbone = prop.model.model
+    orig_k0 = backbone.k_ring_0
+
+    pA = [11] * 512
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("A", pA)], num_scheduled={"A": 512}))
+    sA = prop._slot_for("A")
+    backbone.ring_pos[sA, :512] = torch.arange(512, dtype=torch.int32)
+    prop.release_for_step(_sched_out(finished=["A"]))
+
+    # Evict A to Host RAM
+    prop.note_step_requests(
+        _sched_out(
+            new_reqs=[_new_req("B", [22] * 512), _new_req("C", [33] * 512)],
+            num_scheduled={"B": 512, "C": 512},
+        )
+    )
+    prop._slot_for("B")
+    prop._slot_for("C")
+    prop.release_for_step(_sched_out(finished=["B"]))
+
+    # Refuse ALL copy_ on the device-bound ring tensors (both views and full-tensor copy_)
+    # while allowing CPU staging copies and int32 ring_pos copy_.
+    device_ring_ids = {
+        id(backbone.k_ring_0),
+        id(backbone.v_ring_0),
+        id(backbone.k_ring_1),
+        id(backbone.v_ring_1),
+    }
+    orig_copy = torch.Tensor.copy_
+
+    def _refuse_kv_copy(self, src, non_blocking=False):
+        if id(self) in device_ring_ids or (
+            self._base is not None and id(self._base) in device_ring_ids
+        ):
+            raise RuntimeError("device copy_ refused")
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", _refuse_kv_copy)
+
+    pA2 = pA + [44] * 64
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("A2", pA2, num_computed=512)], num_scheduled={"A2": 64}))
+    sA2 = prop._slot_for("A2")
+    assert backbone.k_ring_0 is orig_k0
+    assert (backbone.ring_pos[sA2] == RING_EMPTY).all()
+    assert prop.ring_cache_stats["host_hits"] == 0
+
+
+def test_out_of_window_prefix_match_skips_useless_restore(monkeypatch):
+    """Regression: if Turn 1 wrapped past `window`, a shorter prefix match strictly below
+    `max_written - window` has 0 retained rows in the ring and must be skipped."""
+    prop = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=4)
+    # Turn 1: 2048 tokens (> window=512), so ring only retains positions [1536..2047].
+    p_shared = [7] * 512
+    p1 = p_shared + [8] * 1536
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("t1", p1)], num_scheduled={"t1": len(p1)}))
+    prop._slot_for("t1")
+    prop.release_for_step(_sched_out(finished=["t1"]))
+
+    # Turn 2 shares only p_shared (end_pos=512 <= 2048 - 512 = 1536): 0 usable rows in ring!
+    p2 = p_shared + [99] * 256
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("t2", p2, num_computed=512)], num_scheduled={"t2": 256}))
+    prop._slot_for("t2")
+    assert prop.ring_cache_stats["hbm_hits"] == 0
+    assert prop.ring_cache_stats["host_hits"] == 0
+
+
+def test_async_drain_fn_invoked_before_eager_ring_ops(monkeypatch):
+    """Regression: under async scheduling, eager truncate/snapshot/restore must drain
+    any in-flight drafter step first, and steady-state already-assigned slots must not drain."""
+    prop = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=2)
+    drains = []
+    prop.set_async_drain_fn(lambda: drains.append(1))
+
+    pA = [5] * 512
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("A", pA)], num_scheduled={"A": 512}))
+    prop._slot_for("A")
+    # Steady-state lookup for already-assigned request must NOT drain
+    before = len(drains)
+    prop._slot_for("A")
+    assert len(drains) == before
+
+    # Finish A -> Turn 2 hits HBM -> must drain before truncate_slot
+    prop.release_for_step(_sched_out(finished=["A"]))
+    prop.note_step_requests(_sched_out(new_reqs=[_new_req("A2", pA + [6] * 64)], num_scheduled={"A2": 576}))
+    prop._slot_for("A2")
+    assert len(drains) == before + 1

@@ -217,8 +217,10 @@ def test_dspark_model_confidence_head_missing_weights_fallback(monkeypatch):
         include_conf_weights=False,
     )
     assert model.confidence_head_proj is not None
+    assert model._confidence_head_loaded is False
     assert torch.count_nonzero(model.confidence_head_proj.weight) == 0
-    assert torch.count_nonzero(model.confidence_head_proj.bias) == 0
+    # Neutral ~0.80 prior (NOT 0.50 which hard-caps drafts to <= 2 under min_prob=0.15).
+    assert float(model.confidence_head_proj.bias.float().item()) > 1.0
 
     B, K, C = 2, 4, 6
     out = model(
@@ -235,7 +237,7 @@ def test_dspark_model_confidence_head_missing_weights_fallback(monkeypatch):
     )
     conf_probs = out[-1]
     assert conf_probs.shape == (B, K)
-    assert torch.allclose(conf_probs, torch.full((B, K), 0.5, dtype=torch.float16))
+    assert torch.allclose(conf_probs.float(), torch.full((B, K), 0.80), atol=2e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -716,3 +718,157 @@ def test_model_runner_output_draft_confidences_pickle_roundtrip():
     mro.draft_confidences = {"r0": [0.9, 0.8, 0.7], "r1": [0.4, 0.2, 0.1]}
     restored = pickle.loads(pickle.dumps(mro))
     assert restored.draft_confidences == mro.draft_confidences
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for silent failure modes (unit mismatch, OOB gather,
+#    prefill poisoning / acc_ema death spiral)
+# ---------------------------------------------------------------------------
+
+
+def test_confidence_planner_partial_graph_costs_does_not_lock_on_32():
+    """Regression: observing g=32 at 0.17s while g=64/128 are unobserved MUST NOT
+    compare 0.17s against unitless 1.32/1.64 and lock the server on g=32 forever."""
+    graphs = (32, 64, 128)
+    buckets = (1, 2, 4, 8, 16, 24, 32)
+    for n in (16, 24):
+        plan = dspark_rows.plan_step_confidence(
+            [7] * n,
+            [None] * n,  # default geometric prior (0.78^j)
+            7,
+            graphs,
+            buckets,
+            graph_costs={32: 0.172},  # only g=32 observed so far (in seconds!)
+            min_prob=0.15,
+            share_pad_row=True,
+        )
+        assert plan is not None
+        assert plan.graph_rows == 128, f"n={n} locked onto smaller graph {plan.graph_rows}"
+        assert sum(plan.drafts) / n >= 4.0
+
+
+def test_share_pad_row_actual_rejection_sampler_no_oob_and_exact_tokens():
+    """Regression: under SHARE_PAD=1 with reclaimed rows, cu[pad] + pad exceeds
+    graph_rows - 1; rejection_sampler must clamp cleanly without OOB and produce
+    exact accepted + bonus tokens for every live request."""
+    from vllm_neuron.nn.rejection_sampler import PLACEHOLDER_TOKEN_ID, rejection_sampler
+
+    runner = _StubRunner(k=7, graphs="32,64,128", buckets=(1, 2, 4, 8, 16, 24, 32))
+    cases = [
+        # (drafts, padded_reqs, graph_rows) -> sum(drafts) + padded_reqs > graph_rows!
+        ([2] * 10, 24, 32),   # live=30 + 1 pad = 31 <= 32, cu[-1]+23 = 43 >= 32!
+        ([6] * 9, 24, 64),    # live=63 + 1 pad = 64 <= 64, cu[-1]+23 = 77 >= 64!
+        ([7] * 15, 24, 128),  # live=120 + 1 pad = 121 <= 128, cu[-1]+23 = 128 >= 128!
+    ]
+    for drafts, padded_reqs, graph_rows in cases:
+        n = len(drafts)
+        lay = dspark_rows.build_layout(drafts, padded_reqs, graph_rows, share_pad_row=True)
+        assert int(lay.cu_draft[-1]) + (padded_reqs - 1) >= graph_rows
+
+        # Build input_ids for live rows: anchor + distinct draft tokens per request.
+        inp = torch.arange(100, 100 + lay.live_rows, dtype=torch.int32)
+        md = runner._rows_spec_metadata(lay, inp)
+
+        # Build target_token_ids [graph_rows]:
+        # - Even requests accept ALL drafts + bonus token 900+i
+        # - Odd requests accept first draft and mismatch on second draft with 800+i
+        target_tokens = torch.full((graph_rows,), 777, dtype=torch.int32)
+        row = 0
+        for i, d in enumerate(drafts):
+            for j in range(d):
+                draft_tok = int(inp[row + 1 + j].item())
+                if i % 2 == 1 and j == 1:
+                    target_tokens[row + j] = 800 + i  # reject at position 1
+                else:
+                    target_tokens[row + j] = draft_tok  # accept
+            target_tokens[row + d] = 900 + i  # bonus token
+            row += d + 1
+
+        res = rejection_sampler(md, target_tokens)
+        assert res.shape == (padded_reqs, 8)
+        for i, d in enumerate(drafts):
+            row_out = res[i].tolist()
+            if i % 2 == 0:
+                # All d drafts accepted + bonus token
+                assert row_out[d] == 900 + i
+                assert all(tok != PLACEHOLDER_TOKEN_ID for tok in row_out[: d + 1])
+                assert all(tok == PLACEHOLDER_TOKEN_ID for tok in row_out[d + 1 :])
+            else:
+                # Position 0 accepted, position 1 replaced by target 800+i, rest -1
+                assert row_out[1] == 800 + i
+                assert all(tok == PLACEHOLDER_TOKEN_ID for tok in row_out[2:])
+
+
+def test_scheduler_acc_ema_no_prefill_poison_or_death_spiral(monkeypatch):
+    """Regression: prefill steps (sent=0) must not poison _dspark_acc_ema to 0.0,
+    and a verify rejection streak must never collapse fallback drafts to 0-1."""
+    from vllm_neuron.vllm.core.scheduler import NeuronScheduler
+
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS", "32,64,128")
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "1")
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "1")
+
+    sched = object.__new__(NeuronScheduler)
+    sched._rows_graphs = (32, 64, 128)
+    sched.num_seqs_buckets = [1, 2, 4, 8, 16, 24, 32]
+    sched.num_spec_tokens = 7
+    sched._rows_clock = 0
+    sched._rows_cut = []
+    sched._rows_graph_time_ema = {(1, 32): 0.11}  # small-batch timing in seconds
+    sched._pending_step_rows_graph = {}
+    sched._last_planned_rows_graph = None
+    sched.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
+    sched._clock = lambda: 100.0
+    sched._grammar_output_cache = None
+    sched._measures_step_times = lambda: False
+    sched._is_prefill_request = lambda r: False
+
+    reqs = [
+        SimpleNamespace(
+            request_id=f"r{i}",
+            spec_token_ids=[10 + j for j in range(7)],
+            num_output_tokens=1,
+        )
+        for i in range(16)
+    ]
+    sched.requests = {r.request_id: r for r in reqs}
+
+    # 1) Prefill output (no scheduled_spec_decode_tokens): must NOT poison _dspark_acc_ema.
+    prefill_so = SimpleNamespace(scheduled_spec_decode_tokens={})
+    prefill_mro = SimpleNamespace(
+        req_ids=[r.request_id for r in reqs],
+        sampled_token_ids=[[42] for _ in reqs],
+        draft_confidences=None,
+    )
+    # Invoke the exact confidence-tracking update section via _update_from_output's helper state.
+    # Minimal stubs for base super().update_from_output tail:
+    sched._ec_locator_by_mm_hash = {}
+    sched._pending_kv_send = set()
+    sched.max_jump_forward_tokens = 0
+    monkeypatch.setattr(
+        NeuronScheduler.__mro__[1],
+        "update_from_output",
+        lambda self, so, mro: SimpleNamespace(),
+    )
+    sched._update_from_output(prefill_so, prefill_mro)
+    assert all(getattr(r, "_dspark_acc_ema", None) is None for r in reqs)
+
+    # 2) Verify step with 0/1 accepted on every request: must NOT death-spiral to 0-1 drafts!
+    for _ in range(5):
+        ver_so = SimpleNamespace(
+            scheduled_spec_decode_tokens={r.request_id: [1] for r in reqs}
+        )
+        ver_mro = SimpleNamespace(
+            req_ids=[r.request_id for r in reqs],
+            sampled_token_ids=[[99] for _ in reqs],
+            draft_confidences=None,
+        )
+        sched._update_from_output(ver_so, ver_mro)
+
+    sched.running = list(reqs)
+    sched._share_verify_rows()
+    drafts_assigned = [len(r.spec_token_ids) for r in reqs]
+    # Even after 5 consecutive 0-accept steps, floor >= 0.55 keeps >= 3 drafts eligible per req
+    # and (1, 32) timing does not poison bucket 16's graph choice!
+    assert min(drafts_assigned) >= 3, f"collapsed drafts: {drafts_assigned}"
+    assert sched._last_planned_rows_graph == (16, 64) or sched._last_planned_rows_graph == (16, 128)

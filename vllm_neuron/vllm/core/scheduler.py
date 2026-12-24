@@ -425,9 +425,9 @@ class NeuronScheduler(Scheduler):
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
         self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
-        self._rows_graph_time_ema: dict[int, float] = {}
-        self._pending_step_rows_graph: dict[int, int] = {}
-        self._last_planned_rows_graph: int | None = None
+        self._rows_graph_time_ema: dict[tuple[int, int], float] = {}
+        self._pending_step_rows_graph: dict[int, tuple[int, int]] = {}
+        self._last_planned_rows_graph: tuple[int, int] | None = None
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -1820,6 +1820,7 @@ class NeuronScheduler(Scheduler):
                         req._dspark_conf = probs
             req_ids_out = getattr(model_runner_output, "req_ids", None) or ()
             sampled_out = getattr(model_runner_output, "sampled_token_ids", None) or ()
+            spec_sent_map = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
             for req_id, tok_ids in zip(req_ids_out, sampled_out):
                 if not tok_ids:
                     continue
@@ -1828,13 +1829,18 @@ class NeuronScheduler(Scheduler):
                     continue
                 if getattr(req, "_dspark_decode_started_at", None) is None:
                     req._dspark_decode_started_at = now
-                accepted = max(0, len(tok_ids) - 1)
-                prev_acc = getattr(req, "_dspark_acc_ema", None)
-                req._dspark_acc_ema = (
-                    float(accepted)
-                    if prev_acc is None
-                    else 0.7 * prev_acc + 0.3 * float(accepted)
-                )
+                # Only update per-draft acceptance-rate EMA on actual verify steps where drafts
+                # were sent (never on prefill or plain decode steps where len(tok_ids) == 1).
+                sent_drafts = len(spec_sent_map.get(req_id, ()))
+                if sent_drafts > 0:
+                    accepted = min(sent_drafts, max(0, len(tok_ids) - 1))
+                    obs_rate = float(accepted) / float(sent_drafts)
+                    prev_rate = getattr(req, "_dspark_acc_ema", None)
+                    req._dspark_acc_ema = (
+                        0.7 * 0.78 + 0.3 * obs_rate
+                        if prev_rate is None
+                        else 0.7 * prev_rate + 0.3 * obs_rate
+                    )
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
@@ -3975,9 +3981,12 @@ class NeuronScheduler(Scheduler):
             for r in running:
                 c_vec = getattr(r, "_dspark_conf", None)
                 if c_vec is None:
-                    acc_ema = getattr(r, "_dspark_acc_ema", None)
-                    if acc_ema is not None:
-                        p = min(0.95, max(0.15, float(acc_ema) / (float(acc_ema) + 1.0)))
+                    acc_rate = getattr(r, "_dspark_acc_ema", None)
+                    if acc_rate is not None:
+                        # Floor fallback conditional survival at 0.55 so a transient rejection
+                        # streak dials down tail drafts without ever starving a request to 0-1
+                        # drafts where it cannot recover.
+                        p = min(0.95, max(0.55, float(acc_rate)))
                         c_vec = [p] * self.num_spec_tokens
                 confidences.append(c_vec)
                 started = getattr(r, "_dspark_decode_started_at", None)
@@ -4001,6 +4010,12 @@ class NeuronScheduler(Scheduler):
                     else 1.0
                 )
                 itl_weights.append(short_boost * lag_boost)
+            padded_bucket = dspark_rows.padded_requests(len(running), self.num_seqs_buckets)
+            bucket_costs = {
+                g: t
+                for (pb, g), t in self._rows_graph_time_ema.items()
+                if pb == padded_bucket
+            }
             plan = dspark_rows.plan_step_confidence(
                 avail,
                 confidences,
@@ -4008,7 +4023,7 @@ class NeuronScheduler(Scheduler):
                 self._rows_graphs,
                 self.num_seqs_buckets,
                 itl_weights=itl_weights,
-                graph_costs=self._rows_graph_time_ema or None,
+                graph_costs=bucket_costs or None,
                 min_prob=dspark_rows.confidence_min_prob(),
                 share_pad_row=share_pad,
             )
@@ -4021,7 +4036,9 @@ class NeuronScheduler(Scheduler):
                 rank,
                 share_pad_row=share_pad,
             )
-        self._last_planned_rows_graph = plan.graph_rows if plan is not None else None
+        self._last_planned_rows_graph = (
+            (plan.padded_reqs, plan.graph_rows) if plan is not None else None
+        )
         drafts = plan.drafts if plan is not None else (0,) * len(running)
         self._rows_cut = []
         for r, d in zip(running, drafts):

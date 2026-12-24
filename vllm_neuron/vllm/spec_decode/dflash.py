@@ -753,6 +753,7 @@ class DFlashProposer:
                 not is_warmup
                 and envs.VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE
                 and len(model_output) >= 3
+                and getattr(base_model, "_confidence_head_loaded", True)
             ):
                 self.last_draft_confidences = model_output[-1]
             else:

@@ -1504,6 +1504,10 @@ class NeuronModelRunner(
                 self.drafter = proposer_cls(
                     self.vllm_config, self.device, self.on_device_sampling
                 )
+                if isinstance(self.drafter, DSparkProposer) and self.use_async_scheduling:
+                    self.drafter.set_async_drain_fn(
+                        self._drain_async_output_before_kv_copy
+                    )
             else:
                 raise ValueError(
                     f"Unsupported speculative decoding method: {self.speculative_config.method}"

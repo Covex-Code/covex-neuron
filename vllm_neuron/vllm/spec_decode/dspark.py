@@ -252,15 +252,23 @@ class DSparkProposer(DFlashProposer):
         self._req_prefix_hashes: dict[str, list[tuple[int, bytes]]] = {}
         self._req_prompt_len: dict[str, int] = {}
         self._req_num_computed: dict[str, int] = {}
+        self._req_initial_computed: dict[str, int] = {}
+        self._req_ring_start_pos: dict[str, int] = {}
         # Idle HBM slot -> list[(end_pos, digest)] of valid cached prefixes still warm in that slot.
         self._idle_slot_hashes: dict[int, list[tuple[int, bytes]]] = {}
+        # Idle HBM slot -> (ring_start_pos, max_written_pos) describing the contiguous warm range.
+        self._idle_slot_coverage: dict[int, tuple[int, int]] = {}
         # Reverse index for O(1) longest-prefix lookup over idle HBM slots: digest -> (slot, end_pos).
         self._idle_hash_to_slot: dict[bytes, tuple[int, int]] = {}
-        # Tier-2 Host-RAM warm ring cache (LRU): digest -> (orig_replica, end_pos, hashes_list).
+        # Tier-2 Host-RAM warm ring cache (LRU):
+        #   digest -> (orig_replica, end_pos, hashes_list, ring_start_pos, max_written_pos).
         # Identical metadata on all ranks; tensor payload stored ONLY on the owning replica rank.
-        self._host_ring_meta: OrderedDict[bytes, tuple[int, int, list[tuple[int, bytes]]]] = OrderedDict()
+        self._host_ring_meta: OrderedDict[
+            bytes, tuple[int, int, list[tuple[int, bytes]], int, int]
+        ] = OrderedDict()
         self._host_ring_hash_to_key: dict[bytes, tuple[bytes, int]] = {}
         self._host_ring_tensors: dict[bytes, Any] = {}
+        self._async_drain_fn: Any = None
         self.ring_cache_stats: dict[str, int] = {
             "hbm_hits": 0,
             "host_hits": 0,
@@ -349,12 +357,21 @@ class DSparkProposer(DFlashProposer):
 
     # -- ring slots ----------------------------------------------------------
 
+    def set_async_drain_fn(self, fn: Any) -> None:
+        """Register a zero-arg callback to drain any in-flight async step before eager ring copies."""
+        self._async_drain_fn = fn
+
+    def _drain_async(self) -> None:
+        if self._async_drain_fn is not None:
+            self._async_drain_fn()
+
     def _ring_groups(self) -> int:
         base = getattr(self.model, "_orig_mod", self.model) if self.model is not None else None
         backbone = getattr(base, "model", None) if base is not None else None
         return int(getattr(backbone, "ring_groups", 1))
 
     def _clear_idle_slot_index(self, slot: int) -> None:
+        self._idle_slot_coverage.pop(slot, None)
         old_hashes = self._idle_slot_hashes.pop(slot, None)
         if not old_hashes:
             return
@@ -372,21 +389,28 @@ class DSparkProposer(DFlashProposer):
                 if cur is not None and cur[0] == key_digest:
                     self._host_ring_hash_to_key.pop(d, None)
 
-    def _store_slot_to_host(self, slot: int, hashes: list[tuple[int, bytes]]) -> None:
+    def _store_slot_to_host(
+        self,
+        slot: int,
+        hashes: list[tuple[int, bytes]],
+        coverage: tuple[int, int] | None = None,
+    ) -> None:
         if self._host_ring_capacity <= 0 or not hashes:
             return
         key_pos, key_digest = hashes[-1]
         if key_digest in self._host_ring_meta:
             self._host_ring_meta.move_to_end(key_digest)
             return
+        ring_start, max_written = coverage if coverage is not None else (0, key_pos)
         while len(self._host_ring_meta) >= self._host_ring_capacity:
             oldest_key = next(iter(self._host_ring_meta))
             self._evict_host_entry(oldest_key)
         groups = self._ring_groups()
         orig_replica = slot % groups if groups > 1 else 0
         base = getattr(self.model, "_orig_mod", self.model)
+        self._drain_async()
         snap = base.model.snapshot_slot_to_host(slot)
-        self._host_ring_meta[key_digest] = (orig_replica, key_pos, hashes)
+        self._host_ring_meta[key_digest] = (orig_replica, key_pos, hashes, ring_start, max_written)
         for end_pos, d in hashes:
             self._host_ring_hash_to_key[d] = (key_digest, end_pos)
         if snap is not None:
@@ -406,8 +430,10 @@ class DSparkProposer(DFlashProposer):
             prompt_ids = getattr(new_req, "prompt_token_ids", None)
             if req_id is None or not prompt_ids:
                 continue
+            init_comp = int(getattr(new_req, "num_computed_tokens", 0) or 0)
             self._req_prompt_len[req_id] = len(prompt_ids)
-            self._req_num_computed[req_id] = int(getattr(new_req, "num_computed_tokens", 0) or 0)
+            self._req_initial_computed[req_id] = init_comp
+            self._req_num_computed[req_id] = init_comp
             self._req_prefix_hashes[req_id] = compute_prefix_block_hashes(prompt_ids)
         cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
         if cached is not None:
@@ -426,10 +452,15 @@ class DSparkProposer(DFlashProposer):
                         self._req_num_computed.get(req_id, 0),
                         int(getattr(req_state, "num_computed_tokens", 0) or 0),
                     )
+        spec_map = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
         for req_id, n_sched in (getattr(scheduler_output, "num_scheduled_tokens", None) or {}).items():
             if req_id in self._req_prompt_len:
+                # Subtract speculative draft tokens so unverified drafts do not overcount
+                # prompt completion or ring wrap-around position.
+                n_spec = len(spec_map.get(req_id, ()))
+                n_real = max(0, int(n_sched) - n_spec)
                 self._req_num_computed[req_id] = (
-                    self._req_num_computed.get(req_id, 0) + int(n_sched)
+                    self._req_num_computed.get(req_id, 0) + n_real
                 )
 
     def _slot_for(self, req_id: str) -> int:
@@ -452,18 +483,24 @@ class DSparkProposer(DFlashProposer):
             return slot
 
         # Prefix-persistent lookup (deterministic across all TP ranks):
-        # 1) Try longest matching idle HBM ring slot (zero K/V copy, truncate >= P_hit).
+        # 1) Try longest matching idle HBM ring slot whose retained window overlaps [0, end_pos).
         hashes = self._req_prefix_hashes.get(req_id) or ()
         for end_pos, digest in reversed(hashes):
             hit = self._idle_hash_to_slot.get(digest)
             if hit is not None:
                 hit_slot, _ = hit
                 if hit_slot in self._free_slots:
+                    ring_start, max_written = self._idle_slot_coverage.get(hit_slot, (0, end_pos))
+                    eff_start = max(ring_start, max_written - self.window)
+                    if end_pos <= eff_start:
+                        continue
                     self._free_slots.remove(hit_slot)
                     self._clear_idle_slot_index(hit_slot)
+                    self._drain_async()
                     with step_timing.span("ring_clear"):
                         base.model.truncate_slot(hit_slot, end_pos)
                     self._slot_of[req_id] = hit_slot
+                    self._req_ring_start_pos[req_id] = eff_start
                     self.ring_cache_stats["hbm_hits"] += 1
                     return hit_slot
 
@@ -478,7 +515,10 @@ class DSparkProposer(DFlashProposer):
                 meta = self._host_ring_meta.get(key_digest)
                 if meta is None:
                     continue
-                orig_replica = meta[0]
+                orig_replica, _, _, ring_start, max_written = meta
+                eff_start = max(ring_start, max_written - self.window)
+                if match_pos <= eff_start:
+                    continue
                 chosen = None
                 for cand in self._free_slots:
                     if groups == 1 or (cand % groups == orig_replica):
@@ -487,28 +527,38 @@ class DSparkProposer(DFlashProposer):
                 if chosen is not None:
                     self._free_slots.remove(chosen)
                     evicted_hashes = self._idle_slot_hashes.get(chosen)
+                    evicted_cov = self._idle_slot_coverage.get(chosen)
                     self._clear_idle_slot_index(chosen)
                     # Touch and grab snapshot BEFORE storing the evicted HBM slot so the
                     # entry we are about to restore can never be LRU-evicted by the store.
                     self._host_ring_meta.move_to_end(key_digest)
                     snap = self._host_ring_tensors.get(key_digest)
                     if evicted_hashes:
-                        self._store_slot_to_host(chosen, evicted_hashes)
+                        self._store_slot_to_host(chosen, evicted_hashes, evicted_cov)
+                    self._drain_async()
                     with step_timing.span("ring_clear"):
-                        base.model.restore_slot_from_host(chosen, snap, match_pos)
+                        restored = base.model.restore_slot_from_host(chosen, snap, match_pos)
                     self._slot_of[req_id] = chosen
+                    if restored is False:
+                        # In-place restore refused; slot was cleanly cleared via free_slot.
+                        self._req_ring_start_pos[req_id] = self._req_initial_computed.get(req_id, 0)
+                        self.ring_cache_stats["misses"] += 1
+                        return chosen
+                    self._req_ring_start_pos[req_id] = eff_start
                     self.ring_cache_stats["host_hits"] += 1
                     return chosen
 
         # 3) Cold miss: evict least-recently-used free slot (index 0), optionally archiving to Host RAM.
         slot = self._free_slots.pop(0)
         evicted_hashes = self._idle_slot_hashes.get(slot)
+        evicted_cov = self._idle_slot_coverage.get(slot)
         self._clear_idle_slot_index(slot)
         if evicted_hashes and self._host_ring_capacity > 0:
-            self._store_slot_to_host(slot, evicted_hashes)
+            self._store_slot_to_host(slot, evicted_hashes, evicted_cov)
         with step_timing.span("ring_clear"):
             base.model.free_slot(slot)
         self._slot_of[req_id] = slot
+        self._req_ring_start_pos[req_id] = self._req_initial_computed.get(req_id, 0)
         self.ring_cache_stats["misses"] += 1
         return slot
 
@@ -524,18 +574,28 @@ class DSparkProposer(DFlashProposer):
             hashes = self._req_prefix_hashes.pop(req_id, None)
             prompt_len = self._req_prompt_len.pop(req_id, 0)
             computed = self._req_num_computed.pop(req_id, 0)
+            self._req_initial_computed.pop(req_id, None)
+            ring_start = self._req_ring_start_pos.pop(req_id, 0)
             if slot is None:
                 continue
             self._clear_idle_slot_index(slot)
+            max_written = max(prompt_len, computed)
+            eff_start = max(ring_start, max_written - self.window)
+            usable_hashes = (
+                [(ep, d) for ep, d in hashes if ep > eff_start]
+                if hashes
+                else []
+            )
             can_cache = (
                 self._prefix_cache_on
-                and hashes
+                and bool(usable_hashes)
                 and computed >= prompt_len > 0
                 and (cacheable_req_ids is None or req_id in cacheable_req_ids)
             )
             if can_cache:
-                self._idle_slot_hashes[slot] = hashes
-                for end_pos, digest in hashes:
+                self._idle_slot_hashes[slot] = usable_hashes
+                self._idle_slot_coverage[slot] = (ring_start, max_written)
+                for end_pos, digest in usable_hashes:
                     self._idle_hash_to_slot[digest] = (slot, end_pos)
                 self._free_slots.append(slot)  # MRU end
             else:
