@@ -322,6 +322,7 @@ def _flat_ref(ref_rows):
         ([20, 63, 128, 130, 10, 95], [5, 5, 5, 5, 5, 5], 8, 32, 7, 4),  # C24-like 5 tok/req + 2 pad reqs
         ([45, 77, 3, 90], [8, 2, 5, 1], 4, 32, 7, 8),             # served DCP=8 group size
         ([30, 61, 100], [9, 1, 5], 4, 32, 8, 4),                  # K=8: 9-token request split across 2 blocks
+        ([12 + i * 3 for i in range(24)], [8] * 24, 32, 256, 7, 8),  # unified C24/C32 32:256 full K=7
     ],
 )
 def test_block_rows_matches_token_by_token_decode(

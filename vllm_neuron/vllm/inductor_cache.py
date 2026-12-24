@@ -329,8 +329,11 @@ def _model_graph_switches() -> dict[str, str]:
         ("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK", "256"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
-        # MXFP4 rows kernel selection for T=33..256 (auto, e5m2, 1d): selects different NKI kernel in the graph
+        # MXFP4 rows kernel selection for T=33..256 (auto, e5m2, hybrid, 1d): selects different NKI kernel in the graph
         ("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto"),
+        # MXFP4 E5M2 VectorE/GpSimd scale split (1.0 = VectorE-only) and CTE GpSimd offload (0.0 = VectorE-only)
+        ("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "1.0"),
+        ("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "0.0"),
     ):
         value = os.environ.get(name, "").strip().lower()
         if value not in ("", default):

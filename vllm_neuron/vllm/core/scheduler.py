@@ -45,6 +45,7 @@ from vllm_neuron.vllm.core.eviction_log import EvictionLog
 from vllm_neuron.vllm.core.hit_first import CacheVersion, move_hit_blocks_to_mru
 from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
 from vllm_neuron.vllm.spec_decode import dspark_rows
+from vllm_neuron.vllm.spec_decode.suffix_hybrid import SuffixHybridMatcher
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -430,6 +431,20 @@ class NeuronScheduler(Scheduler):
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
         self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_drafted_at before)
+        self._suffix_matcher: SuffixHybridMatcher | None = (
+            SuffixHybridMatcher(min_match=max(2, int(envs.VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH)))
+            if (
+                envs.VLLM_NEURON_DSPARK_SUFFIX_HYBRID
+                and getattr(vllm_config.speculative_config, "method", None) == "dspark"
+            )
+            else None
+        )
+        self._suffix_synced_len: dict[str, int] = {}
+        if self._suffix_matcher is not None:
+            logger.info(
+                "DSpark SuffixDecoding hybrid enabled (min_match=%d, host-only lossless).",
+                self._suffix_matcher.min_match,
+            )
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -1852,6 +1867,8 @@ class NeuronScheduler(Scheduler):
         result = super().update_from_output(scheduler_output, model_runner_output)
         if self._rows_graphs and scheduler_output.scheduled_spec_decode_tokens:
             self._update_rows_acceptance(scheduler_output, model_runner_output)
+        if self._suffix_matcher is not None:
+            self._apply_suffix_hybrid_drafts(scheduler_output)
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -4175,6 +4192,53 @@ class NeuronScheduler(Scheduler):
             b = getattr(request, "_rows_acc_b", prior_b)
             request._rows_acc_a = a * decay + acc
             request._rows_acc_b = b * decay + rej
+
+    def _apply_suffix_hybrid_drafts(self, scheduler_output: "SchedulerOutput") -> None:
+        """Update the lossless suffix matcher with newly committed tokens and blend matched
+        continuations into ``request.spec_token_ids`` before target verification."""
+        matcher = self._suffix_matcher
+        if matcher is None:
+            return
+        for req_id in scheduler_output.finished_req_ids or ():
+            matcher.release(req_id)
+            self._suffix_synced_len.pop(req_id, None)
+        for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+            matcher.release(req_id)
+            self._suffix_synced_len.pop(req_id, None)
+
+        for req_id in scheduler_output.num_scheduled_tokens:
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                matcher.release(req_id)
+                self._suffix_synced_len.pop(req_id, None)
+                continue
+            prompt_ids = getattr(request, "prompt_token_ids", None)
+            if prompt_ids:
+                matcher.observe_prompt(req_id, prompt_ids)
+            out_ids = getattr(request, "output_token_ids", None) or ()
+            prev_len = self._suffix_synced_len.get(req_id, 0)
+            cur_len = len(out_ids)
+            if cur_len > prev_len:
+                matcher.observe_tokens(req_id, out_ids[prev_len:cur_len])
+                self._suffix_synced_len[req_id] = cur_len
+            elif cur_len < prev_len:
+                self._suffix_synced_len[req_id] = cur_len
+
+            spec_ids = getattr(request, "spec_token_ids", None)
+            if not spec_ids or self._is_prefill_request(request):
+                continue
+            # Build tail of at most max_pattern tokens without copying the full prompt.
+            need = matcher.max_pattern
+            if cur_len >= need:
+                tail = out_ids[-need:]
+            elif prompt_ids:
+                p_take = need - cur_len
+                tail = list(prompt_ids[-p_take:]) + list(out_ids)
+            else:
+                tail = list(out_ids)
+            blended, did_override = matcher.blend_drafts(req_id, tail, spec_ids)
+            if did_override:
+                request.spec_token_ids = blended
 
     def _rows_p_accept(self, request: Request) -> float:
         """Estimated per-token draft acceptance probability for ``request``."""

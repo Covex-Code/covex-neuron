@@ -8,6 +8,7 @@ state management.
 """
 
 import functools
+import gc
 import itertools
 import json
 import logging
@@ -1467,6 +1468,19 @@ class NeuronModelRunner(
         self.is_eagle3_spec = False
         self.is_dflash_spec = False
         self._draft_token_ids = None
+        # Deterministic cross-rank synchronized GC (VLLM_NEURON_SYNC_GC_STEPS > 0):
+        # disables asynchronous Python GC so individual ranks never stall peers at
+        # NEFF entry BARRIER, collecting in lockstep every N execute_model() steps.
+        self._sync_gc_steps: int = max(0, int(envs.VLLM_NEURON_SYNC_GC_STEPS))
+        self._sync_gc_counter: int = 0
+        if self._sync_gc_steps > 0:
+            gc.disable()
+            logger.info(
+                "Synchronized cross-rank GC enabled (VLLM_NEURON_SYNC_GC_STEPS=%d): "
+                "automatic GC disabled; deterministic gc.collect() every %d steps.",
+                self._sync_gc_steps,
+                self._sync_gc_steps,
+            )
         # Async speculative decoding drafts rows by req_id. Only used at
         # batch-composition changes (e.g. prefills merging into bs-wide decode).
         # Steady-state decode goes through the cross-step future path in
@@ -8554,6 +8568,11 @@ class NeuronModelRunner(
         )
 
         self.kv_connector_output = kv_connector_output
+        sync_gc_steps = getattr(self, "_sync_gc_steps", 0)
+        if sync_gc_steps > 0:
+            self._sync_gc_counter = getattr(self, "_sync_gc_counter", 0) + 1
+            if self._sync_gc_counter % sync_gc_steps == 0:
+                gc.collect()
         return None
 
     def sample_tokens(

@@ -71,8 +71,49 @@ _MXFP4_VERIFY_CHUNK_T = _parse_mxfp4_verify_chunk_t(
     os.environ.get("VLLM_NEURON_ERGO_MXFP4_VERIFY_CHUNK_T", "0")
 )
 # VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL: "auto" (exact E5M2 dense when eligible, else 1D),
-# "e5m2" (exact E5M2 dense, asserts eligibility), or "1d" (1D block-diagonal rows kernel).
+# "e5m2" (exact E5M2 dense, asserts eligibility), "hybrid" (per-expert dynamic split:
+# experts with <= 8 routed tokens run 1D post-scale Tm=8 with zero scale-mul, experts
+# with > 8 tokens run exact E5M2 dense), or "1d" (1D block-diagonal rows kernel).
 _MXFP4_ROWS_IMPL = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto").strip().lower()
+
+
+def mxfp4_e5m2_vector_frac() -> float:
+    """``VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC``: fraction of E5M2 scale columns run on
+    VectorE (remainder on GpSimd). ``1.0`` (default) uses 100% VectorE; e.g. ``0.8125``
+    balances VectorE vs 6.2x-slower GpSimd on Trn2."""
+    raw = os.environ.get("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "").strip()
+    if not raw:
+        return 1.0
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC must be a float in (0, 1], got {raw!r}"
+        ) from None
+    if not (0.0 < val <= 1.0):
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC must be in (0, 1], got {val}"
+        )
+    return val
+
+
+def mxfp4_cte_gp_frac() -> float:
+    """``VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC``: fraction of CTE MXFP4 ``apply_scale`` columns
+    offloaded to GpSimd (default ``0.0`` = 100% VectorE; e.g. ``0.1875``)."""
+    raw = os.environ.get("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC must be a float in [0, 1), got {raw!r}"
+        ) from None
+    if not (0.0 <= val < 1.0):
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC must be in [0, 1), got {val}"
+        )
+    return val
 _MX_SHARDS = 2  # physical NeuronCores per logical core (LNC=2)
 # Single-pass decode kernel for 129..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
@@ -658,7 +699,7 @@ class ErgoMoE(nn.Module):
         return out[0] if isinstance(out, (tuple, list)) else out
 
     def _routed_tkg_mx_pm_fused(
-        self, x: torch.Tensor, comb: torch.Tensor, chunk_t: int
+        self, x: torch.Tensor, comb: torch.Tensor, chunk_t: int, max_chunks: int | None = None
     ) -> torch.Tensor:
         """Token-selective 1D post-matmul block-scaling MXFP4 decode in one pass. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -668,7 +709,9 @@ class ErgoMoE(nn.Module):
             ergo_moe_tkg_mx_pm_fused_kernel,
         )
 
-        chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=chunk_t)
+        chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(
+            comb, chunk_t=chunk_t, max_chunks=max_chunks
+        )
         out = wrap_nki(ergo_moe_tkg_mx_pm_fused_kernel)[2](
             x=x,
             chunk_exp=chunk_exp,
@@ -755,7 +798,45 @@ class ErgoMoE(nn.Module):
                     raise RuntimeError("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL=e5m2 requested, but weights are ineligible")
 
             if use_e5m2:
+                vfrac = mxfp4_e5m2_vector_frac()
+                scale_eng = "vector" if vfrac >= 1.0 else "split"
                 block_t = 8 if T <= 8 else (16 if T <= 16 else 32)
+                if impl == "hybrid" and T > _MX_PM_FUSED_MAX_T:
+                    # Disjoint per-expert split (100% lossless): experts receiving 1..8 tokens
+                    # skip per-weight E5M2 scale multiply via 1D post-scale Tm=8 (at most El chunks),
+                    # while hot experts (> 8 tokens) run exact E5M2 dense (block_t=32).
+                    exp_cnt = (comb != 0).sum(dim=0)
+                    light_mask = (exp_cnt <= 8).unsqueeze(0)
+                    comb_light = torch.where(light_mask, comb, torch.zeros_like(comb))
+                    comb_heavy = torch.where(light_mask, torch.zeros_like(comb), comb)
+                    out_light = self._routed_tkg_mx_pm_fused(
+                        x, comb_light, chunk_t=8, max_chunks=self.num_local
+                    )
+                    chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(
+                        comb_heavy, chunk_t=block_t
+                    )
+                    out_heavy = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
+                        x=x,
+                        chunk_exp=chunk_exp,
+                        chunk_tok=chunk_tok,
+                        chunk_aff=chunk_aff,
+                        num_chunks=num_chunks,
+                        up_codes=self.up_codes,
+                        up_sc=self.up_sc,
+                        dn_codes=self.dn_codes,
+                        dn_sc=self.dn_sc,
+                        expert_norm=self.expert_norm,
+                        up_row_s=self.up_row_s,
+                        dn_row_s=self.dn_row_s,
+                        eps=self.eps,
+                        dge=dge_mode,
+                        nbuf=4,
+                        nconv=2,
+                        scale_engine=scale_eng,
+                        vector_frac=vfrac,
+                    )
+                    out_heavy = out_heavy[0] if isinstance(out_heavy, (tuple, list)) else out_heavy
+                    return (out_light + out_heavy).float()
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=block_t)
                 out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
                     x=x,
@@ -774,7 +855,8 @@ class ErgoMoE(nn.Module):
                     dge=dge_mode,
                     nbuf=4,
                     nconv=2,
-                    scale_engine="vector",
+                    scale_engine=scale_eng,
+                    vector_frac=vfrac,
                 )
                 out = out[0] if isinstance(out, (tuple, list)) else out
                 return out.float()
@@ -837,6 +919,7 @@ class ErgoMoE(nn.Module):
                 dn_sc=self.dn_sc,
                 expert_norm=self.expert_norm,
                 eps=self.eps,
+                gp_frac=mxfp4_cte_gp_frac(),
             )
             out = out[0] if isinstance(out, (tuple, list)) else out
             return out.float()

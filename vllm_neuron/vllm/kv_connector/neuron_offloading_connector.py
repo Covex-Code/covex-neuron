@@ -3669,6 +3669,76 @@ class NeuronOffloadingConnector(OffloadingConnector):
             )
         if self.connector_scheduler is not None:
             self._size_store_masks_by_group_sharding()
+            self._install_lazy_store_gate(vllm_config)
+
+    def _hbm_kv_usage(self) -> float:
+        """Current peak HBM KV utilization across active block pools in ``[0.0, 1.0]``.
+
+        Fails open to ``1.0`` when no KV cache manager is attached so standalone
+        scheduler tests keep stock eager-store behavior.
+        """
+        manager = getattr(self, "_kv_cache_manager", None)
+        if manager is None:
+            return 1.0
+        usage_attr = getattr(manager, "usage", None)
+        usage = float(usage_attr() if callable(usage_attr) else (usage_attr if usage_attr is not None else 1.0))
+        if self._pool_offsets is not None:
+            sliding_pool = getattr(getattr(manager, "coordinator", None), "sliding_pool", None)
+            if sliding_pool is not None and hasattr(sliding_pool, "get_usage"):
+                usage = max(usage, float(sliding_pool.get_usage()))
+        return usage
+
+    def _install_lazy_store_gate(self, vllm_config) -> None:
+        """Gate eager host stores behind an HBM KV high-watermark (default 0.0 = off).
+
+        When ``store_min_hbm_usage`` (from ``kv_connector_extra_config`` or
+        ``VLLM_NEURON_OFFLOAD_STORE_MIN_USAGE``) is positive, skips ``_build_store_jobs``
+        and ``_build_partial_tail_store_jobs`` while HBM KV usage stays below the
+        threshold, avoiding unnecessary PCIe/CPU write-through traffic when HBM has
+        ample headroom. Active requests keep their ``next_stored_chunk_idx`` intact and
+        seamlessly begin offloading once HBM usage reaches the watermark.
+        """
+        from vllm_neuron import envs
+
+        extra = (
+            getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_connector_extra_config", None)
+            or {}
+        )
+        raw = extra.get("store_min_hbm_usage", envs.VLLM_NEURON_OFFLOAD_STORE_MIN_USAGE)
+        threshold = float(raw or 0.0)
+        if not (0.0 <= threshold <= 1.0):
+            raise ValueError(
+                f"store_min_hbm_usage must be in [0.0, 1.0], got {threshold}"
+            )
+        self._store_min_hbm_usage = threshold
+        self._lazy_store_skipped = 0
+        if threshold <= 0.0:
+            return
+
+        scheduler = self.connector_scheduler
+        orig_store = scheduler._build_store_jobs
+        orig_partial = getattr(scheduler, "_build_partial_tail_store_jobs", None)
+
+        def gated_store(scheduler_output):
+            if self._hbm_kv_usage() < self._store_min_hbm_usage:
+                self._lazy_store_skipped += 1
+                return {}
+            return orig_store(scheduler_output)
+
+        scheduler._build_store_jobs = gated_store
+        if orig_partial is not None:
+            def gated_partial(scheduler_output):
+                if self._hbm_kv_usage() < self._store_min_hbm_usage:
+                    return {}
+                return orig_partial(scheduler_output)
+
+            scheduler._build_partial_tail_store_jobs = gated_partial
+
+        logger.info(
+            "CPU offloading lazy store enabled: skipping eager host stores while "
+            "HBM KV usage < %.1f%%.",
+            threshold * 100.0,
+        )
 
     def _size_store_masks_by_group_sharding(self) -> None:
         """Keep the DCP size out of the store masks of groups that DCP does not shard.

@@ -206,6 +206,19 @@ if TYPE_CHECKING:
     # graph for each. The scheduler shares the rows among the running requests each step instead of every request
     # drafting K. Empty = off (bucket x (K + 1) rows). Replaces VLLM_NEURON_DSPARK_K_TABLE (the two do not combine).
     VLLM_NEURON_DSPARK_ROWS: str = ""
+    # Lossless SuffixDecoding + DSpark hybrid draft matcher (host-only, 0 HBM/NEFF cost):
+    # 1 = match request/corpus n-gram suffixes of length >= VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH
+    # and blend exact continuations into DSpark drafts before target verification.
+    VLLM_NEURON_DSPARK_SUFFIX_HYBRID: int = 0
+    VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH: int = 4
+    # Deterministic cross-rank synchronized GC in NeuronModelRunner:
+    # N > 0 disables automatic Python GC and runs gc.collect() in lockstep across all ranks
+    # every N execute_model() steps, eliminating single-rank GC stalls at NEFF entry BARRIER.
+    VLLM_NEURON_SYNC_GC_STEPS: int = 0
+    # High-watermark lazy CPU KV offload store threshold in [0.0, 1.0]:
+    # 0.0 (default) stores eagerly (stock). When > 0 (e.g. 0.50), skips eager host stores
+    # while HBM KV cache utilization is below this threshold.
+    VLLM_NEURON_OFFLOAD_STORE_MIN_USAGE: float = 0.0
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -465,6 +478,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
     "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
+    "VLLM_NEURON_DSPARK_SUFFIX_HYBRID": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_SUFFIX_HYBRID", "0")
+    ),
+    "VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH", "4")
+    ),
+    "VLLM_NEURON_SYNC_GC_STEPS": lambda: int(
+        os.getenv("VLLM_NEURON_SYNC_GC_STEPS", "0")
+    ),
+    "VLLM_NEURON_OFFLOAD_STORE_MIN_USAGE": lambda: float(
+        os.getenv("VLLM_NEURON_OFFLOAD_STORE_MIN_USAGE", "0.0")
+    ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),

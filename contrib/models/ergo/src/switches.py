@@ -111,6 +111,8 @@ SWITCHES: dict[str, Switch] = {
     _E + "FP32_REDUCE": _graph("all", "off", "reduce.py"),
     _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
     _E + "MXFP4_ROWS_IMPL": _graph("auto", "1d", "moe.py"),
+    _E + "MXFP4_E5M2_VECTOR_FRAC": _graph("1.0", "0.8125", "moe.py"),
+    _E + "MXFP4_CTE_GP_FRAC": _graph("0.0", "0.1875", "moe.py"),
     _E + "TKG_DGE": _graph("auto", "hw2", "moe.py"),
     _E + "TKG_NBUF": _graph("6", "4", "moe.py"),
     _E + "DENSE4_MIN_T": _graph("0", "16", "moe.py"),
