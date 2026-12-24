@@ -732,3 +732,50 @@ def test_moe_mx_forward_torch_compile_fullgraph(monkeypatch):
             m.forward_routed(torch.randn(T, H, dtype=torch.bfloat16))
         by_t = dict(seen_kernels)
         assert by_t[64] == expected_hi and by_t[128] == expected_hi and by_t[256] == expected_hi, (impl, by_t)
+
+
+def test_mx4_exact_no_cross_dtype_device_cast():
+    """Anti-regression for libtorchneuron.so PrivateUse1 eager cross-dtype .to() failure:
+    row_exact_e5m2_eligible and compute_e5m2_row_exponents must copy uint8 -> CPU before
+    casting to int32 and never call .to(int32) directly on a non-CPU device tensor."""
+    from ergo_neuron.mx4_exact import compute_e5m2_row_exponents, row_exact_e5m2_eligible
+    import types
+
+    class _StrictNeuronU8:
+        """Simulates a neuron:0 uint8 tensor that forbids cross-dtype .to() on device."""
+
+        def __init__(self, cpu_t: torch.Tensor):
+            self._cpu = cpu_t
+            self.shape = cpu_t.shape
+            self.dtype = cpu_t.dtype
+            self.device = types.SimpleNamespace(type="privateuseone")
+
+        def numel(self) -> int:
+            return self._cpu.numel()
+
+        def detach(self):
+            return self
+
+        def cpu(self) -> torch.Tensor:
+            return self._cpu
+
+        def to(self, *args, **kwargs):
+            for a in args:
+                if isinstance(a, torch.dtype) and a != self.dtype:
+                    raise RuntimeError("Expected self.dtype() == dst.dtype() to be true, but got false.")
+            if "dtype" in kwargs and kwargs["dtype"] != self.dtype:
+                raise RuntimeError("Expected self.dtype() == dst.dtype() to be true, but got false.")
+            return self._cpu
+
+    raw = torch.randint(118, 134, (4, 2, 8, 16), dtype=torch.uint8)
+    fake_dev = _StrictNeuronU8(raw)
+    assert row_exact_e5m2_eligible(fake_dev, allow_subnormals=False) is True
+    # compute_e5m2_row_exponents returns out_cpu.to(dev) when dev.type != "cpu"; test CPU + meta paths
+    # and verify source code explicitly copies non-CPU tensors to CPU before .to(torch.int32).
+    import inspect
+
+    for fn in (row_exact_e5m2_eligible, compute_e5m2_row_exponents):
+        src = inspect.getsource(fn)
+        assert ".detach().cpu()" in src, f"{fn.__name__} must copy non-CPU tensors via .detach().cpu() before casting"
+    out_meta = compute_e5m2_row_exponents(torch.empty((4, 2, 8, 16), dtype=torch.uint8, device="meta"))
+    assert out_meta.device.type == "meta" and out_meta.shape == (4, 2, 16) and out_meta.dtype == torch.uint8

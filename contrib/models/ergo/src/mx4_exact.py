@@ -70,8 +70,19 @@ def compute_e5m2_row_exponents(scales_k_n: torch.Tensor) -> torch.Tensor:
         uint8 tensor ``[..., N]`` of exact E5M2 anchor exponents ``S_row``.
     """
     prof = CARRIERS["e5m2"]
-    s_row = (scales_k_n.to(torch.int32).amax(dim=-2) - prof.anchor).clamp(min=prof.min_outer_exp)
-    return s_row.to(torch.uint8).contiguous()
+    dev = scales_k_n.device
+    if dev.type == "meta":
+        return torch.empty(
+            (*scales_k_n.shape[:-2], scales_k_n.shape[-1]),
+            dtype=torch.uint8,
+            device=dev,
+        )
+    # PrivateUse1 (libtorchneuron.so) rejects cross-dtype eager .to() on device tensors:
+    # copy uint8 -> CPU first (same dtype), compute in int32 on CPU, then copy uint8 -> dev.
+    sc_cpu = scales_k_n.detach().cpu() if dev.type != "cpu" else scales_k_n.detach()
+    s_row_cpu = (sc_cpu.to(torch.int32).amax(dim=-2) - prof.anchor).clamp(min=prof.min_outer_exp)
+    out_cpu = s_row_cpu.to(torch.uint8).contiguous()
+    return out_cpu.to(dev) if dev.type != "cpu" else out_cpu
 
 
 def codeword_exact_interval(
@@ -156,9 +167,11 @@ def row_exact_e5m2_eligible(
     a normal FP32 power of two.
     """
     bound = exact_span_bound("e5m2", allow_subnormals=allow_subnormals)
-    sc = scales_k_n.to(torch.int32)
-    if sc.numel() == 0:
+    if scales_k_n.numel() == 0:
         return True
+    # Copy uint8 -> CPU before casting to int32 (libtorchneuron.so rejects cross-dtype device casts).
+    sc_src = scales_k_n.detach().cpu() if scales_k_n.device.type != "cpu" else scales_k_n.detach()
+    sc = sc_src.to(torch.int32)
     e_max = sc.amax(dim=-2)
     e_min = sc.amin(dim=-2)
     spread = int((e_max - e_min).max())

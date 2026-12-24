@@ -548,14 +548,19 @@ class ErgoMoE(nn.Module):
                     dtype=torch.uint8, device=self.dn_sc.device,
                 )
             else:
+                dev = self.up_sc.device
+                up_sc_cpu = self.up_sc.detach().cpu() if dev.type != "cpu" else self.up_sc.detach()
+                dn_sc_cpu = self.dn_sc.detach().cpu() if dev.type != "cpu" else self.dn_sc.detach()
                 self._mx_e5m2_eligible = (
-                    row_exact_e5m2_eligible(self.up_sc, allow_subnormals=False)
-                    and row_exact_e5m2_eligible(self.dn_sc, allow_subnormals=False)
+                    row_exact_e5m2_eligible(up_sc_cpu, allow_subnormals=False)
+                    and row_exact_e5m2_eligible(dn_sc_cpu, allow_subnormals=False)
                 )
-                self.up_row_s = compute_e5m2_row_exponents(self.up_sc)
-                self.dn_row_s = compute_e5m2_row_exponents(
-                    self.dn_sc.view(self.num_local, _MX_SHARDS, -1, self.dn_sc.shape[-1])
+                up_row_cpu = compute_e5m2_row_exponents(up_sc_cpu)
+                dn_row_cpu = compute_e5m2_row_exponents(
+                    dn_sc_cpu.view(self.num_local, _MX_SHARDS, -1, dn_sc_cpu.shape[-1])
                 )
+                self.up_row_s = up_row_cpu.to(dev) if dev.type != "cpu" else up_row_cpu
+                self.dn_row_s = dn_row_cpu.to(dev) if dev.type != "cpu" else dn_row_cpu
             return
         self.up_scale_cte = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1).contiguous()
 
