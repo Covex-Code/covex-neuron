@@ -429,3 +429,44 @@ def test_flat_prefill_traces_as_one_graph():
     torch._dynamo.reset()
     traced = torch.compile(fn, fullgraph=True, backend="aot_eager")(*args)
     assert torch.allclose(eager.float(), traced.float(), atol=1e-2)
+
+
+def test_flat_global_prefill_splits_above_safe_flat_keys(monkeypatch):
+    """When R > 1 and flat > _SAFE_FLAT_KEYS (e.g. 524K x PACK=2 = 131K keys), per-request
+    splitting keeps each attention_cte call <= _SAFE_FLAT_KEYS and stays numerically identical."""
+    scene = Scene(1, [(490, 20), (480, 30)], pad_rows=4, seed=7)
+    k, v = scene.cache(0)
+    ident = types.SimpleNamespace(rank_in_group_tensor=torch.zeros(1, dtype=torch.int32))
+    r, nb = scene.tables[0].shape
+    flat_one = PF.flat_keys(1, nb, I)
+    flat_all = PF.flat_keys(r, nb, I)
+    assert flat_all > flat_one, (flat_all, flat_one)
+
+    def fn(q, table, prior, lens):
+        return PF.flat_global_prefill(
+            q, k, v, table, prior, lens, I, ident.rank_in_group_tensor, 1, ident, SCALING, tp_out=False
+        )
+
+    args = (scene.q[0], scene.tables[0], scene.prior, scene.q_lens)
+    # Reference: single unsplit call
+    ref = fn(*args)
+
+    # Trigger per-request split by lowering _SAFE_FLAT_KEYS to flat_one
+    seen_k_lens: list[int] = []
+    orig_partial = PF.flat_attention_partial
+
+    def _spy_partial(q_, k_, v_, bmin_, bmax_):
+        seen_k_lens.append(int(k_.shape[1]))
+        return orig_partial(q_, k_, v_, bmin_, bmax_)
+
+    monkeypatch.setattr(PF, "_SAFE_FLAT_KEYS", flat_one)
+    monkeypatch.setattr(PF, "flat_attention_partial", _spy_partial)
+    split_out = fn(*args)
+    assert len(seen_k_lens) == r and all(L == flat_one for L in seen_k_lens), seen_k_lens
+    assert torch.allclose(split_out.float(), ref.float(), atol=1e-3, rtol=1e-3)
+
+    # Verify fullgraph torch.compile cleanly traces the split path
+    monkeypatch.setattr(PF, "flat_attention_partial", orig_partial)
+    torch._dynamo.reset()
+    compiled_out = torch.compile(fn, fullgraph=True, backend="aot_eager")(*args)
+    assert torch.allclose(compiled_out.float(), ref.float(), atol=1e-2)

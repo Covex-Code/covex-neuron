@@ -297,27 +297,40 @@ def test_moe_tkg_post_scale_dispatch_and_default_off(monkeypatch):
     ref32 = _full_moe_ref(x32, comb32, cu, su, cd, sd, norm_d)
     assert float(np.abs(y_on32.numpy() - ref32).max() / np.abs(ref32).max()) < 1e-5
 
-    # Flag on, impl="auto" (default) with Delta_e <= 26 -> exact E5M2 dense for T=8, 16, 32, 64
+    # Flag on, impl="auto" (default): T<=64 uses pm_fused_1d (fastest at real routing),
+    # T>64 (e.g. T=128) uses exact E5M2 dense; impl="e5m2" forces E5M2 even at T=8..64.
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto")
     x64 = _exact_tokens(64, H, seed=85)
     comb64 = torch.zeros(64, E, dtype=torch.float32)
     comb64[0, 0], comb64[33, 0], comb64[50, 2] = 0.5, 0.5, 1.0
+    y_on64 = layer._routed_tkg_mx(x64, comb64).detach()
+    assert called[-1][0] == "ergo_moe_tkg_mx_pm_fused_kernel"
+    ref64 = _full_moe_ref(x64, comb64, cu, su, cd, sd, norm_d)
+    assert float(np.abs(y_on64.numpy() - ref64).max() / np.abs(ref64).max()) < 1e-4
+
+    x128 = _exact_tokens(128, H, seed=86)
+    comb128 = torch.zeros(128, E, dtype=torch.float32)
+    comb128[0, 0], comb128[33, 0], comb128[100, 2] = 0.5, 0.5, 1.0
     if float((layer.up_sc.to(torch.int32).amax(dim=-2) - layer.up_sc.to(torch.int32).amin(dim=-2)).max()) <= 26 and float((layer.dn_sc.to(torch.int32).amax(dim=-2) - layer.dn_sc.to(torch.int32).amin(dim=-2)).max()) <= 26:
+        y_on128 = layer._routed_tkg_mx(x128, comb128).detach()
+        assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
+        ref128 = _full_moe_ref(x128, comb128, cu, su, cd, sd, norm_d)
+        assert float(np.abs(y_on128.numpy() - ref128).max() / np.abs(ref128).max()) < 1e-4
+
+        # Explicit impl="e5m2" forces E5M2 dense for T=8, 16, 32, 64 as well
+        monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "e5m2")
         for xt, ct, rt, bt in ((x8, comb8, ref8, 8), (x16, comb16, ref16, 16), (x32, comb32, ref32, 32)):
             y_e5 = layer._routed_tkg_mx(xt, ct).detach()
             assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
             assert called[-1][1]["chunk_tok"].shape[1] == bt
             assert float(np.abs(y_e5.numpy() - rt).max() / np.abs(rt).max()) < 1e-4
-        y_on64 = layer._routed_tkg_mx(x64, comb64).detach()
-        assert called[-1][0] == "ergo_moe_tkg_mx_e5m2_rows_kernel"
-        ref64 = _full_moe_ref(x64, comb64, cu, su, cd, sd, norm_d)
-        assert float(np.abs(y_on64.numpy() - ref64).max() / np.abs(ref64).max()) < 1e-4
+        monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "auto")
 
     # Wide arbitrary spread Delta_e = 30 > 26 -> automatic exact 1D block-diagonal fallback (0 zeroed blocks)
     with torch.no_grad():
         layer.dn_sc[0, 0, 0] = 140
         layer.dn_sc[0, 1, 0] = 110
-    layer._routed_tkg_mx(x64, comb64)
+    layer._routed_tkg_mx(x128, comb128)
     assert called[-1][0] == "ergo_moe_tkg_mx_rows_kernel"
 
 
@@ -726,12 +739,12 @@ def test_moe_mx_forward_torch_compile_fullgraph(monkeypatch):
             x_in = torch.randn(T, H, dtype=torch.bfloat16)
             out = compiled(x_in)
             assert out.shape == (T, H) and out.dtype == torch.float32
-        # Also verify eager dispatch kernel selection for T=64, 128, 256
+        # Also verify eager dispatch kernel selection: T=64 -> pm_fused_1d, T=128/256 -> expected_hi
         seen_kernels.clear()
         for T in (64, 128, 256):
             m.forward_routed(torch.randn(T, H, dtype=torch.bfloat16))
         by_t = dict(seen_kernels)
-        assert by_t[64] == expected_hi and by_t[128] == expected_hi and by_t[256] == expected_hi, (impl, by_t)
+        assert by_t[64] == "ergo_moe_tkg_mx_pm_fused_kernel" and by_t[128] == expected_hi and by_t[256] == expected_hi, (impl, by_t)
 
 
 def test_mx4_exact_no_cross_dtype_device_cast():

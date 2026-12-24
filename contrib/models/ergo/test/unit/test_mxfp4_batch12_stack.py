@@ -197,7 +197,7 @@ def test_mxfp4_e5m2_v3_stacks_with_batch12_under_torch_compile_fullgraph(monkeyp
             assert "ergo_moe_tkg_mx_pm_kernel" in names
             pm_kw = [kw for n, _, kw in seen if n == "ergo_moe_tkg_mx_pm_kernel"][0]
             assert pm_kw["dge"] == "hw2"
-        elif T <= 32:
+        elif T <= 64:
             assert "ergo_moe_tkg_mx_pm_fused_kernel" in names, (T, names)
             pmf_kw = [kw for n, _, kw in seen if n == "ergo_moe_tkg_mx_pm_fused_kernel"][0]
             assert pmf_kw["dge"] == "hw2"

@@ -33,6 +33,10 @@ from . import reduce as _reduce
 from .kernels.prefill_flat import KEY_TILE, MAX_KEYS, flat_attention_partial
 
 NEG = -1.0e30
+# Real Trn2 5L Compiler Parquet (2026-12-23): attention_cte at L=65,536 keys takes 2.69 ms (72.8 MB HBM),
+# whereas L=131,072 keys (524K context x PACK=2) hits a compiler spill cliff (16.53 ms, 729.9 MB HBM = 6.1x slower).
+# Keep each flat_attention_partial call at <= 65,536 keys by splitting per request when R > 1 and flat > 65,536.
+_SAFE_FLAT_KEYS = 65536
 
 
 def flat_keys(num_requests: int, table_width: int, block_size: int) -> int:
@@ -136,12 +140,45 @@ def flat_global_prefill(
     if cp_world_size > 1:
         q = cp_group.all_gather(q.contiguous(), dim=0)
     rank = cp_rank.reshape(-1)[0].to(torch.int64) if cp_world_size > 1 else torch.zeros((), dtype=torch.int64, device=q.device)
-    lo, hi, _ = row_ranges(q_lens, prior_tokens, s, nb * block_size, rank, cp_world_size, block_size)
     hg = q.shape[0]
-    bmin = lo.view(1, s, 1).expand(hg, s, 1).contiguous()
-    bmax = hi.view(1, s, 1).expand(hg, s, 1).contiguous()
-    k, v = gather_flat(k_cache, v_cache, block_tables, to_bf16 or (lambda a, b: (a, b)), flat)
-    o, m, l = flat_attention_partial((q * scale).to(q.dtype), k, v, bmin, bmax)
+    q_scaled = (q * scale).to(q.dtype)
+    conv = to_bf16 or (lambda a, b: (a, b))
+    flat_one = flat_keys(1, nb, block_size)
+    if r > 1 and flat > _SAFE_FLAT_KEYS and flat_one <= _SAFE_FLAT_KEYS:
+        # Split across requests so every attention_cte call stays <= _SAFE_FLAT_KEYS keys.
+        # Each query row belongs to at most one request j; other requests see empty range [0, 0)
+        # and return (o=0, m=-1e30, l=0), so sum(o), max(m), sum(l) is mathematically identical.
+        q_lens_i = q_lens.to(torch.int64).reshape(-1)
+        prior_i = prior_tokens.to(torch.int64).reshape(-1)
+        row = torch.arange(s, device=q_lens_i.device, dtype=torch.int64)
+        end = torch.cumsum(q_lens_i, dim=0)
+        req = (row.unsqueeze(1) >= end.unsqueeze(0)).sum(dim=1)
+        live = req < r
+        req_c = req.clamp(max=r - 1)
+        start = end - q_lens_i
+        pos = prior_i[req_c] + row - start[req_c]
+        vis = visible_keys(pos, rank, cp_world_size, block_size).clamp(max=nb * block_size)
+        zeros = torch.zeros(hg, s, 1, dtype=torch.float32, device=q.device)
+        o_acc = m_acc = l_acc = None
+        for j in range(r):
+            own = live & (req == j)
+            hi_j = torch.where(own, vis, torch.zeros_like(vis)).to(torch.float32)
+            bmax_j = hi_j.view(1, s, 1).expand(hg, s, 1).contiguous()
+            k_j, v_j = gather_flat(k_cache, v_cache, block_tables[j : j + 1], conv, flat_one)
+            o_j, m_j, l_j = flat_attention_partial(q_scaled, k_j, v_j, zeros, bmax_j)
+            if o_acc is None:
+                o_acc, m_acc, l_acc = o_j, m_j, l_j
+            else:
+                o_acc = o_acc + o_j
+                m_acc = torch.maximum(m_acc, m_j)
+                l_acc = l_acc + l_j
+        o, m, l = o_acc, m_acc, l_acc
+    else:
+        lo, hi, _ = row_ranges(q_lens, prior_tokens, s, nb * block_size, rank, cp_world_size, block_size)
+        bmin = lo.view(1, s, 1).expand(hg, s, 1).contiguous()
+        bmax = hi.view(1, s, 1).expand(hg, s, 1).contiguous()
+        k, v = gather_flat(k_cache, v_cache, block_tables, conv, flat)
+        o, m, l = flat_attention_partial(q_scaled, k, v, bmin, bmax)
     out = merge(o, m, l, cp_group, cp_world_size)
     return out.transpose(1, 2) if tp_out else out
 
