@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pytest

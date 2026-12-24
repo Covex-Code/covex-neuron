@@ -48,8 +48,6 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron import envs
 from vllm_neuron.functional.attention.ring_attention import (
-    build_ring_mask,
-    ring_attention_call,
     ring_attention_fused_call,
     ring_attention_n_tiles,
     ring_attention_qpos,

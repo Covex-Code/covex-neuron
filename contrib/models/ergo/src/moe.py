@@ -770,7 +770,6 @@ class ErgoMoE(nn.Module):
             from .kernels.moe_tkg_mx_opt import (
                 build_decode_chunks_torch,
                 ergo_moe_tkg_mx_e5m2_rows_kernel,
-                ergo_moe_tkg_mx_pm_fused_kernel,
                 ergo_moe_tkg_mx_pm_kernel,
                 ergo_moe_tkg_mx_rows_kernel,
             )

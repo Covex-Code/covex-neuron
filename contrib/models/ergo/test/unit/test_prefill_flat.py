@@ -30,7 +30,6 @@ import torch
 import torch.nn as nn
 
 import ergo_neuron.config as C
-import ergo_neuron.model as M
 import ergo_neuron.prefill_flat as PF
 import vllm_neuron.functional as NF
 from ergo_neuron.model import ErgoAttention

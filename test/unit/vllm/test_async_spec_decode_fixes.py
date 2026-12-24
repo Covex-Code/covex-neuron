@@ -211,7 +211,6 @@ def test_update_states_sync_spec_decode_no_async_attrs(monkeypatch):
 def test_neuron_model_runner_async_attr_and_privateuse1_contracts(monkeypatch):
     """Static + dynamic contract guards preventing sync/async attribute leaks and
     mixed-dtype CPU->PrivateUse1 transfers in NeuronModelRunner."""
-    import ast
     import inspect
 
     # 1. Static AST guard: _get_valid_sampled_token_count and _update_states must not

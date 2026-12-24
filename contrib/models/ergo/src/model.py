@@ -63,7 +63,7 @@ from .config import (
     prefill_seg_pack,
     route_local,
 )
-from .attention import ErgoAttention, verify_attn_mode, verify_block_rows_enabled
+from .attention import ErgoAttention, verify_attn_mode
 # Names that moved out of this file and that tests, tools or other modules still import from it. The switch
 # constants of attention.py are not here on purpose: a test that sets one patches ``ergo_neuron.attention``,
 # the module that reads it. Neither are the three helpers a test replaces (_clamp_rows_narrow,

@@ -165,7 +165,6 @@ def test_full_ergo_zero_spill_trn2_compile_tm8_vfrac08125_gp01875():
 
     H, I, E = 8192, 4096, 4
     Ih, Iq = I // 2, I // 4
-    opts = drv.CompileOptions(target="trn2", lnc=2)
 
     pm_in = dict(
         x=np.zeros((256, H), dtype=ml_dtypes.bfloat16),
@@ -208,6 +207,63 @@ def test_full_ergo_zero_spill_trn2_compile_tm8_vfrac08125_gp01875():
         ("pm_fused_tm8", ergo_moe_tkg_mx_pm_fused_kernel.func, {**pm_in, "eps": 1e-6, "dge": "auto", "nbuf": 4, "nconv": 2, "scalar_scale": True, "tile_mode": "1d"}),
         ("e5m2_v3_vfrac08125", ergo_moe_tkg_mx_e5m2_rows_kernel.func, {**e5_in, "eps": 1e-6, "dge": "auto", "nbuf": 4, "nconv": 2, "scale_engine": "split", "vector_frac": 0.8125}),
         ("cte_opt_gp01875", ergo_moe_cte_mx_opt_kernel.func, {**cte_in, "eps": 1e-6, "gp_frac": 0.1875}),
+    ]:
+        with tempfile.TemporaryDirectory(prefix=f"test_nki_{label}_") as wd:
+            copts = drv.CompileOptions(target="trn2", lnc=2, artifacts_dir=wd, nki_alloc_fallback=False)
+            bir = drv.compile_to_bir(fn, frontend=frontend, inputs=kw, compile_opts=copts, enable_cache=False)
+            assert bir is not None, f"{label} failed zero-spill Trn2 BIR compile"
+
+
+def test_full_ergo_zero_spill_trn2_compile_eplb_e5_hybrid16():
+    """Compile full-Ergo EPLB redundant layout (H=8192, I=4096, E=5, LNC=2) rows_kernel(16) and
+    e5m2_v3(32, vector_frac=0.8125) with strict zero-spill SBUF allocation on Trn2."""
+    import nki.compiler.driver as drv
+    import nki.compiler.frontend as fe
+    from ergo_neuron.kernels.moe_tkg_mx_opt import ergo_moe_tkg_mx_rows_kernel
+
+    H, I, E = 8192, 4096, 5
+    Ih, Iq = I // 2, I // 4
+    rows16_in = dict(
+        x=np.zeros((256, H), dtype=ml_dtypes.bfloat16),
+        chunk_exp=np.zeros((16, 1), dtype=np.int32),
+        chunk_tok=np.zeros((16, 16), dtype=np.int32),
+        chunk_aff=np.zeros((16, 16), dtype=np.float32),
+        num_chunks=np.array([[2]], dtype=np.int32),
+        up_codes=np.zeros((E, 2, H, Iq), dtype=np.uint8),
+        up_sc=np.zeros((E, 2, H // 32, Ih), dtype=np.uint8),
+        dn_codes=np.zeros((E, I, H // 2), dtype=np.uint8),
+        dn_sc=np.zeros((E, I // 32, H), dtype=np.uint8),
+        expert_norm=np.ones((E, H), dtype=np.float32),
+        eps=1e-6,
+        dge="auto",
+        nbuf=3,
+        nconv=2,
+        scalar_scale=True,
+    )
+    e5_in = dict(
+        x=np.zeros((256, H), dtype=ml_dtypes.bfloat16),
+        chunk_exp=np.zeros((32, 1), dtype=np.int32),
+        chunk_tok=np.zeros((32, 32), dtype=np.int32),
+        chunk_aff=np.zeros((32, 32), dtype=np.float32),
+        num_chunks=np.array([[2]], dtype=np.int32),
+        up_codes=np.zeros((E, 2, H, Iq), dtype=np.uint8),
+        up_sc=np.zeros((E, 2, H // 32, Ih), dtype=np.uint8),
+        dn_codes=np.zeros((E, I, H // 2), dtype=np.uint8),
+        dn_sc=np.zeros((E, I // 32, H), dtype=np.uint8),
+        expert_norm=np.ones((E, H), dtype=np.float32),
+        up_row_s=np.full((E, 2, Ih), 120, dtype=np.uint8),
+        dn_row_s=np.full((E, 2, H), 120, dtype=np.uint8),
+        eps=1e-6,
+        dge="auto",
+        nbuf=4,
+        nconv=2,
+        scale_engine="split",
+        vector_frac=0.8125,
+    )
+    frontend = fe.resolve_frontend_cls()()
+    for label, fn, kw in [
+        ("rows16_eplb_e5", ergo_moe_tkg_mx_rows_kernel.func, rows16_in),
+        ("e5m2_v3_eplb_e5", ergo_moe_tkg_mx_e5m2_rows_kernel.func, e5_in),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"test_nki_{label}_") as wd:
             copts = drv.CompileOptions(target="trn2", lnc=2, artifacts_dir=wd, nki_alloc_fallback=False)
