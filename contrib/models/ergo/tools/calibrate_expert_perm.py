@@ -47,7 +47,8 @@ def coactivation_from_router_params(
     """Estimate a symmetric ``[E, E]`` expert co-activation matrix from router parameters alone.
 
     Uses isotropic Gaussian probes ``z ~ N(0, I_H)`` (normalized to unit RMS like Ergo's
-    ``pre_feedforward_layernorm`` output) passed through ``sigmoid(z @ W + b)`` and ``topk(top_k)``.
+    ``pre_feedforward_layernorm`` output) passed through Ergo's exact router scoring
+    ``sigmoid(z @ W) + b`` (``moe.py:route``) and ``topk(top_k)``.
     Separates experts with high static ``router_bias`` and/or aligned ``router_weight`` columns onto
     distinct EP ranks with zero device execution cost.
     """
@@ -66,7 +67,7 @@ def coactivation_from_router_params(
         cur = min(batch, num_samples - start)
         x = torch.randn((cur, H), generator=g, dtype=torch.float32)
         x = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-12)
-        scores = torch.sigmoid(x @ w + b)
+        scores = torch.sigmoid(x @ w) + b
         _, idx = torch.topk(scores, k=min(top_k, E), dim=-1)
         onehot = torch.zeros((cur, E), dtype=torch.float32)
         onehot.scatter_(1, idx, 1.0)
@@ -130,7 +131,12 @@ def load_router_params_from_checkpoint(ckpt_dir: pathlib.Path) -> dict[int, tupl
         wmap = json.loads(index_path.read_text())["weight_map"]
         files_to_keys: dict[str, list[str]] = {}
         for k, fn in wmap.items():
-            if "router" in k or "gate.weight" in k or "gate.e_score_correction_bias" in k:
+            if (
+                "router" in k
+                or "gate_kernel" in k
+                or "gate.weight" in k
+                or "gate.e_score_correction_bias" in k
+            ):
                 files_to_keys.setdefault(fn, []).append(k)
     else:
         files_to_keys = {p.name: [] for p in sorted(ckpt_dir.glob("*.safetensors"))}
@@ -145,7 +151,7 @@ def load_router_params_from_checkpoint(ckpt_dir: pathlib.Path) -> dict[int, tupl
                 if not m:
                     continue
                 li = int(m.group(1))
-                if k.endswith(("router.weight", "gate.weight", "router_weight")):
+                if k.endswith(("gate_kernel", "router.weight", "gate.weight", "router_weight")):
                     weights[li] = f.get_tensor(k)
                 elif k.endswith(("router.bias", "router_bias", "e_score_correction_bias")):
                     biases[li] = f.get_tensor(k)

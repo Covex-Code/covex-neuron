@@ -60,6 +60,7 @@ from .config import (
     head_rows,
     last_layer_attn_only,
     prefill_global_flat,
+    prefill_seg_pack,
     route_local,
 )
 from .attention import ErgoAttention, verify_attn_mode, verify_block_rows_enabled
@@ -815,10 +816,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
                 f"layer_types has {len(config.layer_types)} entries for "
                 f"{config.num_hidden_layers} layers"
             )
-        if pack_size() > 1 and not prefill_global_flat():
+        if pack_size() > 1 and not (prefill_global_flat() or prefill_seg_pack()):
             raise ValueError(
-                "VLLM_NEURON_PREFILL_PACK needs VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1: the global layers read "
-                "several requests' priors in one chunk only through the flat prefill path"
+                "VLLM_NEURON_PREFILL_PACK needs VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1 or "
+                "VLLM_NEURON_ERGO_PREFILL_SEG_PACK=1: the global layers read several requests' "
+                "priors in one chunk only through the flat or segmented-pack prefill path"
             )
         warn_block_verify_with_flat()
         if os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip():

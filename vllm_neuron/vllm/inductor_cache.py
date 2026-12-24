@@ -262,6 +262,7 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_ROUTE_LOCAL",
         "VLLM_NEURON_ERGO_DECODE_FLAT",
         "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT",
+        "VLLM_NEURON_ERGO_PREFILL_SEG_PACK",
         # the last built layer stops after its attention block: another last layer in the trace
         "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY",
     ):

@@ -26,6 +26,7 @@ HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
 ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
 DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
 PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
+PREFILL_SEG_PACK_ENV = "VLLM_NEURON_ERGO_PREFILL_SEG_PACK"
 
 
 def _flag(name: str) -> bool:
@@ -64,6 +65,14 @@ def prefill_global_flat() -> bool:
     upper bound (``prefill_flat.py``), not the segmented kernel. Off by default. Read when the
     graph is traced."""
     return _flag(PREFILL_GLOBAL_FLAT_ENV)
+
+
+def prefill_seg_pack() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_SEG_PACK=1``: allow packed prefill chunks
+    (``VLLM_NEURON_PREFILL_PACK > 1``) on the 16 global DCP layers using the low-HBM
+    segmented prefill kernel (one segmented attention pass per request slot) instead
+    of ``PREFILL_GLOBAL_FLAT=1``. Off by default. Read when the graph is traced."""
+    return _flag(PREFILL_SEG_PACK_ENV)
 
 
 def embed_dtype() -> torch.dtype:

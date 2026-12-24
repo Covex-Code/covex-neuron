@@ -12531,19 +12531,28 @@ class NeuronModelRunner(
             problems.append("is not supported with structured outputs")
         if self.supports_mm_inputs:
             problems.append("is not supported with multimodal inputs")
-        for group, block_size, width in zip(
-            kv_cache_config.kv_cache_groups, block_sizes, max_num_blocks_per_req
-        ):
-            if not getattr(group.kv_cache_spec, "dcp_sharded", False):
-                continue
-            alignment = 128 // block_size if block_size <= 128 else 1
-            width = (width + alignment - 1) // alignment * alignment
-            if not prefill_pack.flat_table_fits(self._pack, width, block_size):
-                problems.append(
-                    f"keeps {self._pack} request tables of {width} blocks x {block_size} tokens in the flat key "
-                    f"buffer of the global layers, past its {prefill_pack.FLAT_MAX_KEYS} keys: lower "
-                    "max_model_len or the number of requests"
-                )
+        seg_pack = os.environ.get("VLLM_NEURON_ERGO_PREFILL_SEG_PACK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        global_flat = os.environ.get(
+            "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT", ""
+        ).strip().lower() in ("1", "true", "yes")
+        if not (seg_pack and not global_flat):
+            for group, block_size, width in zip(
+                kv_cache_config.kv_cache_groups, block_sizes, max_num_blocks_per_req
+            ):
+                if not getattr(group.kv_cache_spec, "dcp_sharded", False):
+                    continue
+                alignment = 128 // block_size if block_size <= 128 else 1
+                width = (width + alignment - 1) // alignment * alignment
+                if not prefill_pack.flat_table_fits(self._pack, width, block_size):
+                    problems.append(
+                        f"keeps {self._pack} request tables of {width} blocks x {block_size} tokens in the flat key "
+                        f"buffer of the global layers, past its {prefill_pack.FLAT_MAX_KEYS} keys: lower "
+                        "max_model_len or the number of requests"
+                    )
         if problems:
             raise RuntimeError(
                 f"{prefill_pack.ENV}={self._pack} " + "; ".join(problems) + "."

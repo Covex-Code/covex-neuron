@@ -23,6 +23,7 @@ from .config import (
     ErgoConfig,
     decode_flat,
     prefill_global_flat,
+    prefill_seg_pack,
 )
 from . import prefill_flat as _prefill_flat
 from . import reduce as _reduce
@@ -682,10 +683,13 @@ class ErgoAttention(nn.Module):
                 out = self._flat_prefill_out(q, md, prior, tokens)
                 return self._prefill_o_proj(out)
             if md.get("prefill_query_lens") is not None:
+                if prefill_seg_pack():
+                    out = self._segmented_packed_prefill_out(q, md, tokens)
+                    return self._prefill_o_proj(out)
                 raise RuntimeError(
                     "a packed prefill chunk (VLLM_NEURON_PREFILL_PACK) needs the flat prefill path of the global "
-                    "layers: set VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1 and keep the request tables within the flat "
-                    "key buffer"
+                    "layers: set VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1 (or VLLM_NEURON_ERGO_PREFILL_SEG_PACK=1) "
+                    "and keep the request tables within the flat key buffer"
                 )
             k_cache, v_cache, fp8_packed = self.k_cache, self.v_cache, self.fp8_packed
             block_tables = md["block_table_tensor"]
@@ -799,6 +803,76 @@ class ErgoAttention(nn.Module):
             self.dcp_group.rank_in_group_tensor, self.dcp_size, self.dcp_group, self.scaling,
             to_bf16=self._prefill_bf16_cache if self.fp8_packed else None,
         )
+
+    def _segmented_packed_prefill_out(self, q, md, tokens):
+        """Global-layer packed prefill using the low-HBM segmented DCP kernel.
+
+        Runs one ``NF.segmented_attention_cp`` call per request slot ``r in range(R)``
+        using static-shape gather/scatter (``torch.compile(fullgraph=True)`` safe) so
+        ``VLLM_NEURON_PREFILL_PACK > 1`` works with ``VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=0``
+        (zero flat key buffer / DMA spill rings). Every packed request's prior starts on
+        the DCP stride ``dcp_size * block_size`` (enforced by ``dcp_prefill_cached_seq_len``).
+        """
+        q_lens = md["prefill_query_lens"].to(torch.int64)
+        priors = md.get("prefill_prior_tokens")
+        if priors is None:
+            priors = torch.zeros_like(q_lens)
+        block_tables = md["block_table_tensor"]
+        block_size = md["block_size"]
+        cp_rank = self.dcp_group.rank_in_group_tensor.reshape(1, 1).to(torch.int32)
+        starts = torch.cumsum(q_lens, dim=0) - q_lens
+        pos = torch.arange(tokens, dtype=torch.int64, device=q.device)
+        zero_q = torch.zeros((), dtype=q.dtype, device=q.device)
+        acc = torch.zeros((q.shape[0], q.shape[2], tokens), dtype=q.dtype, device=q.device)
+
+        # If FP8->BF16 conversion uses the whole pool (gather off or table >= pool),
+        # convert once outside the slot loop instead of repeating R times.
+        base_k, base_v, base_fp8 = self.k_cache, self.v_cache, self.fp8_packed
+        gather_per_slot = (
+            base_fp8
+            and _FP8_PREFILL_BF16
+            and _FP8_PREFILL_GATHER
+            and block_tables.shape[1] < base_k.shape[0]
+        )
+        if base_fp8 and _FP8_PREFILL_BF16 and not gather_per_slot:
+            base_k, base_v = self._prefill_bf16_cache(base_k, base_v)
+            base_fp8 = False
+
+        for r in range(q_lens.shape[0]):
+            start_r = starts[r]
+            len_r = q_lens[r]
+            gather_idx = (pos + start_r).clamp(0, tokens - 1)
+            q_r = q.index_select(1, gather_idx)
+            q_r = torch.where((pos < len_r).view(1, tokens, 1), q_r, zero_q)
+
+            bt_r = block_tables[r : r + 1]
+            k_cache, v_cache, fp8_packed = base_k, base_v, base_fp8
+            if gather_per_slot:
+                k_cache, v_cache, bt_r = self._prefill_bf16_cache_for(k_cache, v_cache, bt_r)
+                fp8_packed = False
+            prior_r = torch.div(priors[r : r + 1], self.dcp_size, rounding_mode="trunc").reshape(1, 1)
+            out_r = NF.segmented_attention_cp(
+                q=q_r,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                block_tables=bt_r,
+                prior_tokens=prior_r,
+                block_size=block_size,
+                cp_rank=cp_rank,
+                cp_world_size=self.dcp_size,
+                cp_kv_cache_interleave_size=block_size,
+                cp_group=self.dcp_group,
+                scale=self.scaling,
+                tp_q=True,
+                tp_out=True,
+                fp8_packed=fp8_packed,
+                k_scale=self.k_dequant if fp8_packed else None,
+                v_scale=self.v_dequant if fp8_packed else None,
+            )
+            src_j = (pos - start_r).clamp(0, tokens - 1)
+            in_req = (pos >= start_r) & (pos < start_r + len_r)
+            acc = torch.where(in_req.view(1, 1, tokens), out_r.index_select(2, src_j), acc)
+        return acc
 
     def _dcp_decode_mask(self, positions, attn_metadata, B, S, block_size, s_prior):
         """Prior-slot mask for this rank's interleaved token shard; shared by

@@ -75,6 +75,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "ROUTE_LOCAL": _graph("0", "1", "config.py"),
     _E + "DECODE_FLAT": _graph("0", "1", "config.py"),
     _E + "PREFILL_GLOBAL_FLAT": _graph("0", "1", "config.py"),
+    _E + "PREFILL_SEG_PACK": _graph("0", "1", "config.py"),
     _E + "EMBED_DTYPE": _graph("fp32", "bf16", "config.py"),
     # --- Ergo graph switches, off by default, read as "1" (model.py / attention.py / moe.py) ---
     _E + "FP8_PREFILL_GATHER": _graph("0", "1", "attention.py"),
