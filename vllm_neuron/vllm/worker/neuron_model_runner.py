@@ -2705,7 +2705,8 @@ class NeuronModelRunner(
         # ``_update_states`` is in-range. Using ``max_num_reqs`` is also
         # safe and simpler.
         num_reqs = max(self.max_num_reqs, 1)
-        prev_drafts = self.async_execution_buffer.get("prev_num_draft_tokens_list")
+        buf = getattr(self, "async_execution_buffer", None)
+        prev_drafts = buf.get("prev_num_draft_tokens_list") if buf else None
         if prev_drafts:
             counts = [1 + int(d) for d in prev_drafts]
             if len(counts) < num_reqs:
@@ -3310,7 +3311,11 @@ class NeuronModelRunner(
 
         # Wait until valid_sampled_tokens_count is copied to cpu,
         # then use it to update actual num_computed_tokens of each request.
-        valid_sampled_token_count = self._get_valid_sampled_token_count()
+        valid_sampled_token_count = (
+            self._get_valid_sampled_token_count()
+            if self.use_async_scheduling
+            else [0]
+        )
 
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
@@ -9751,13 +9756,21 @@ class NeuronModelRunner(
         # target_device: batch-composition-change steps have already drained
         # pending async output, and CPU assembly avoids eager mixed-device
         # concat / slice-assign ops on PrivateUse1.
-        full_flat = torch.cat(
-            [p.cpu() if p.device.type != "cpu" else p for p in full_pieces]
-        ).to(device=target_device, dtype=torch.int32)
+        full_flat = (
+            torch.cat(
+                [p.cpu() if p.device.type != "cpu" else p for p in full_pieces]
+            )
+            .to(dtype=torch.int32)
+            .to(device=target_device)
+        )
         if drafts_pieces:
-            drafts_flat = torch.cat(
-                [p.cpu() if p.device.type != "cpu" else p for p in drafts_pieces]
-            ).to(device=target_device, dtype=torch.int32)
+            drafts_flat = (
+                torch.cat(
+                    [p.cpu() if p.device.type != "cpu" else p for p in drafts_pieces]
+                )
+                .to(dtype=torch.int32)
+                .to(device=target_device)
+            )
         else:
             drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
         return full_flat, drafts_flat
