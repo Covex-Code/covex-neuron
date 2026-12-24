@@ -277,14 +277,14 @@ def _build_blockwise_mapping_cpu(comb: torch.Tensor, block_size: int, top_k: int
 # --------------------------------------------------------------------------- CPU tests
 
 
-def test_env_flag_defaults_and_enables():
+def test_env_flag_defaults_and_enables(tmp_path):
     src_pkg = os.path.dirname(os.path.dirname(os.path.abspath(ergo_moe.__file__)))
     code = (
         "import os, sys, types; "
         "from ergo_neuron import moe; "
         "print(int(moe._EXPERTS_MXFP4))"
     )
-    stub_dir = "/tmp/ergo_mx4_env_check_stubs"
+    stub_dir = str(tmp_path / "ergo_mx4_env_check_stubs")
     os.makedirs(stub_dir, exist_ok=True)
     # Use tiny stub packages only if real vllm is absent (avoid matching the in-process stub).
     vllm_mod = sys.modules.get("vllm")
