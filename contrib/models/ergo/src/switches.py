@@ -95,8 +95,11 @@ SWITCHES: dict[str, Switch] = {
     _E + "EXPERTS_MXFP4": _graph("0", "1", "moe.py"),
     _E + "MXFP4_POST_SCALE": _graph("0", "1", "moe.py"),
     _E + "MXFP4_CTE_OPT": _graph("0", "1", "moe.py"),
+    _E + "FP8_CTE_OPT": _graph("0", "1", "moe.py"),
     _E + "MXFP4_VERIFY_CHUNK_T": _graph("0", "4", "moe.py"),
     _E + "VERIFY_BLOCK_ROWS": _graph("0", "1", "attention.py"),
+    _E + "VERIFY_BLOCK_SWA": _graph("0", "1", "attention.py"),
+    _E + "VERIFY_BLOCK_TIERED": _graph("0", "1", "attention.py"),
     _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_CLAMP_NARROW": _graph("0", "1", "attention.py", FP8_WRITE),
@@ -186,6 +189,26 @@ SWITCHES: dict[str, Switch] = {
     _P + "DSPARK_CONF_MIN_PROB": Switch(
         "0.15", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark_rows.py",
         evidence="Host-side scheduler survival-probability pruning threshold for confidence-adaptive verification.",
+    ),
+    _P + "INTERLEAVE_ITL_GUARD": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side opportunity-yielding, per-request projected-ITL interleave gate; no device graph change.",
+    ),
+    _P + "INTERLEAVE_ITL_GUARD_OSL": Switch(
+        "200", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side reference output-length horizon for projected-ITL interleave gating.",
+    ),
+    _P + "INTERLEAVE_MAX_DECODE_STEPS": Switch(
+        "24", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side cap on consecutive decode steps before forcing a prefill turn under ITL-guard.",
+    ),
+    _P + "INTERLEAVE_SUBCHUNK_TOKENS": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side risk-gated prefill chunk cap (selects an already-compiled smaller bucket); no graph change.",
+    ),
+    _P + "INTERLEAVE_MIN_DECODE_CONCURRENCY": Switch(
+        "1", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side minimum running decode count before ITL-guard interleave activates.",
     ),
 }
 

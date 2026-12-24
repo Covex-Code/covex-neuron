@@ -6562,11 +6562,42 @@ class NeuronModelRunner(
                 )
                 if valid_mask is not None:
                     attn_metadata_i["verify_row_valid_mask"] = valid_mask
-                if group_cp > 1:
+                attach_blocks = (
+                    (group_cp > 1 and self._rows_verify_block_enabled())
+                    or (
+                        group_cp == 1
+                        and getattr(spec, "sliding_window", None) is not None
+                        and self._rows_verify_block_swa_enabled()
+                    )
+                )
+                if attach_blocks:
+                    slot_needed_lens = None
+                    tiered_ctx_bucket = None
+                    if group_cp > 1 and self._rows_verify_block_tiered_enabled():
+                        tiered_ctx_bucket = (
+                            int(blk_table_tensor.shape[1]) * block_size * group_cp
+                        )
+                        spec_hr = 2 * max_num_draft_tokens + (
+                            2 if self.is_dflash_spec and max_num_draft_tokens > 0 else 0
+                        )
+                        extra_hr = (
+                            max(1, spec_hr)
+                            + (group_cp - 1) * block_size
+                            + max_num_draft_tokens
+                            + 1
+                        )
+                        n_live = int(self.input_batch.num_reqs)
+                        comp_cpu = self.input_batch.num_computed_tokens_cpu
+                        slot_needed_lens = [
+                            int(comp_cpu[idx]) + extra_hr for idx in range(n_live)
+                        ] + [0] * max(0, padded_num_reqs - n_live)
                     block_tensors = self._rows_block_tensors_for(
                         total_num_scheduled_tokens,
                         self.device,
                         group_id=kv_cache_group_id,
+                        enabled=True,
+                        slot_needed_lens=slot_needed_lens,
+                        ctx_bucket=tiered_ctx_bucket,
                     )
                     if block_tensors is not None:
                         attn_metadata_i.update(block_tensors)
@@ -6591,6 +6622,7 @@ class NeuronModelRunner(
         kv_segment_size: int = 0,
         packed: bool = False,
         rows_layout: "dspark_rows.RowLayout | None" = None,
+        verify_chunk_widths: tuple[int, ...] | None = None,
     ) -> dict:
         """
         Build attention metadata for warmup without using InputBatch.
@@ -6789,8 +6821,30 @@ class NeuronModelRunner(
             if rows_layout is not None:
                 attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(rows_layout, device)
                 attn_metadata_i["verify_row_valid_mask"] = self._rows_valid_mask_tensor(rows_layout, device)
-                if group_cp > 1 and self._rows_verify_block_enabled():
-                    attn_metadata_i.update(self._rows_block_tensors(rows_layout, device))
+                attach_blocks = (
+                    (group_cp > 1 and self._rows_verify_block_enabled())
+                    or (
+                        group_cp == 1
+                        and getattr(
+                            kv_cache_group_spec.kv_cache_spec, "sliding_window", None
+                        )
+                        is not None
+                        and self._rows_verify_block_swa_enabled()
+                    )
+                )
+                if attach_blocks:
+                    attn_metadata_i.update(
+                        self._rows_block_tensors(
+                            rows_layout,
+                            device,
+                            verify_chunk_widths=(
+                                verify_chunk_widths if group_cp > 1 else None
+                            ),
+                            force_block_req=bool(
+                                group_cp > 1 and verify_chunk_widths is not None
+                            ),
+                        )
+                    )
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -7161,6 +7215,7 @@ class NeuronModelRunner(
         compiled_graph_input: bool = False,
         null_kv: bool = False,
         rows_graph: int | None = None,
+        verify_chunk_widths: tuple[int, ...] | None = None,
     ) -> dict:
         """Build synthetic inputs for decode warmup.
 
@@ -7251,6 +7306,7 @@ class NeuronModelRunner(
             device=device,
             null_kv=null_kv,
             rows_layout=rows_layout,
+            verify_chunk_widths=verify_chunk_widths,
         )
 
         # Create dummy sampling params for warmup

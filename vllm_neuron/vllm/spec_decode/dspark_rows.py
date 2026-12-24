@@ -582,6 +582,113 @@ def validate_config(vllm_config) -> bool:
 
 # Maximum active query tokens per request supported by nkilib attention_block_tkg.
 VERIFY_BLOCK_MAX_S = 8
+# Request-block chunk width for length-stratified tiered global DCP verify (matches dcp_row_chunks).
+TIERED_CHUNK_SIZE = 8
+# Coarse sequence-length tier boundaries (global tokens) for stable block-sort caching.
+TIERED_BOUNDARIES = (0, 65536, 131072, 262144)
+
+
+def tiered_profiles_for_bucket(
+    num_blocks: int, ctx_bucket: int
+) -> tuple[tuple[int, ...], ...]:
+    """Return the small static menu of per-chunk global context-width profiles for
+    ``(num_blocks, ctx_bucket)`` under ``VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED=1``.
+
+    Only applies when ``num_blocks >= 16`` and divisible by ``TIERED_CHUNK_SIZE`` (8) and
+    ``ctx_bucket >= 131072``. Every profile has length ``num_blocks // 8``, ascending widths
+    in ``{0, 65536, 131072, 262144, ctx_bucket}`` with ``max(profile) == ctx_bucket`` (so
+    each profile belongs uniquely to ``ctx_bucket``'s ``block_table_tensor`` width), and the
+    final entry is always the uniform fallback ``(ctx_bucket,) * n_chunks``.
+    """
+    if (
+        num_blocks < 2 * TIERED_CHUNK_SIZE
+        or num_blocks % TIERED_CHUNK_SIZE != 0
+        or ctx_bucket < 131072
+    ):
+        return ()
+    n_chunks = num_blocks // TIERED_CHUNK_SIZE
+    full = (int(ctx_bucket),) * n_chunks
+    if n_chunks == 2:
+        raw = [
+            (0, ctx_bucket),
+            (131072, ctx_bucket) if ctx_bucket > 131072 else (65536, ctx_bucket),
+            full,
+        ]
+    elif n_chunks == 3:
+        if ctx_bucket >= 524288:
+            raw = [
+                (0, 131072, ctx_bucket),
+                (131072, 262144, ctx_bucket),
+                full,
+            ]
+        elif ctx_bucket >= 262144:
+            raw = [
+                (0, 131072, ctx_bucket),
+                (131072, 131072, ctx_bucket),
+                full,
+            ]
+        else:
+            raw = [(0, 65536, ctx_bucket), full]
+    elif n_chunks == 4:
+        if ctx_bucket >= 524288:
+            raw = [
+                (0, 131072, 262144, ctx_bucket),
+                (65536, 131072, 262144, ctx_bucket),
+                (131072, 262144, ctx_bucket, ctx_bucket),
+                full,
+            ]
+        elif ctx_bucket >= 262144:
+            raw = [
+                (0, 131072, 262144, ctx_bucket),
+                (65536, 131072, 262144, ctx_bucket),
+                full,
+            ]
+        else:
+            raw = [(0, 65536, ctx_bucket, ctx_bucket), full]
+    else:
+        raw = [
+            (0,) * (n_chunks - 2) + (min(131072, ctx_bucket), ctx_bucket),
+            full,
+        ]
+    # Deduplicate while preserving order and guaranteeing every entry <= ctx_bucket.
+    out: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for prof in raw:
+        norm = tuple(min(int(w), int(ctx_bucket)) for w in prof)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def select_tier_profile(
+    chunk_max_lens: Sequence[int],
+    profiles: Sequence[tuple[int, ...]],
+) -> tuple[int, ...]:
+    """Select the minimum-total-width profile from ``profiles`` whose per-chunk capacities
+    cover every chunk's required length ``chunk_max_lens[c] <= profile[c]``."""
+    if not profiles:
+        return ()
+    best: tuple[int, ...] | None = None
+    best_sum: int | None = None
+    for prof in profiles:
+        if len(prof) != len(chunk_max_lens):
+            continue
+        if all(int(m) <= int(w) for m, w in zip(chunk_max_lens, prof)):
+            s = sum(prof)
+            if best_sum is None or s < best_sum:
+                best_sum = s
+                best = prof
+    return best if best is not None else profiles[-1]
+
+
+def coarse_tier_rank(needed_len: int, boundaries: Sequence[int] = TIERED_BOUNDARIES) -> int:
+    """Map a required context length (0 for padding) to its coarse tier index for stable sorting."""
+    val = max(0, int(needed_len))
+    for rank, bound in enumerate(boundaries):
+        if val <= bound:
+            return rank
+    return len(boundaries)
 
 
 def block_geometry(
@@ -631,12 +738,15 @@ class RowBlockLayout:
     block_src: np.ndarray    # [num_blocks * block_s] int64 into [graph_rows]
     block_valid: np.ndarray  # [num_blocks, block_s] float32 (1.0 live, 0.0 masked)
     block_dst: np.ndarray    # [graph_rows] int64 into [num_blocks * block_s]
+    chunk_max_lens: tuple[int, ...] = ()
 
 
 def build_block_layout(
     layout: RowLayout,
     k: int,
     max_s: int = VERIFY_BLOCK_MAX_S,
+    slot_needed_lens: Sequence[int] | None = None,
+    tier_boundaries: Sequence[int] = TIERED_BOUNDARIES,
 ) -> RowBlockLayout:
     """Pack a ``RowLayout`` into fixed-shape ``[num_blocks, block_s]`` request-aligned blocks.
 
@@ -644,6 +754,10 @@ def build_block_layout(
     (``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1``): when ``share_pad_row=True``, all padding slots map
     to masked blocks pointing at ``graph_rows - 1`` with ``block_valid == 0.0`` while live requests
     keep their full contiguous rows packed into ``[num_blocks, block_s]``.
+
+    When ``slot_needed_lens`` (length ``padded_reqs``, 0 for padding slots) is provided, blocks are
+    stable-sorted ascending by coarse length tier so all-padding blocks land in the leading
+    8-block chunks and short requests separate from long requests, populating ``chunk_max_lens``.
     """
     num_blocks, block_s = block_geometry(
         layout.padded_reqs,
@@ -692,6 +806,39 @@ def build_block_layout(
             m += 1
             off += take
 
+    chunk_max_lens: tuple[int, ...] = ()
+    if slot_needed_lens is not None:
+        if len(slot_needed_lens) != layout.padded_reqs:
+            raise ValueError(
+                f"slot_needed_lens len {len(slot_needed_lens)} != padded_reqs {layout.padded_reqs}"
+            )
+        block_lens = [
+            int(slot_needed_lens[int(block_req[b])]) if float(block_valid[b].sum()) > 0.0 else 0
+            for b in range(num_blocks)
+        ]
+        order = sorted(
+            range(num_blocks),
+            key=lambda b: (coarse_tier_rank(block_lens[b], tier_boundaries), b),
+        )
+        inv_order = [0] * num_blocks
+        for new_b, old_b in enumerate(order):
+            inv_order[old_b] = new_b
+        order_arr = np.asarray(order, dtype=np.int64)
+        block_req = block_req[order_arr].copy()
+        block_src = block_src.reshape(num_blocks, block_s)[order_arr].reshape(-1).copy()
+        block_valid = block_valid[order_arr].copy()
+        sorted_lens = [block_lens[b] for b in order]
+        # Remap every block_dst entry from old_block * block_s + lane -> new_block * block_s + lane.
+        old_blk = block_dst // block_s
+        lane = block_dst % block_s
+        inv_arr = np.asarray(inv_order, dtype=np.int64)
+        block_dst = inv_arr[old_blk] * block_s + lane
+        if num_blocks % TIERED_CHUNK_SIZE == 0:
+            chunk_max_lens = tuple(
+                max(sorted_lens[c : c + TIERED_CHUNK_SIZE])
+                for c in range(0, num_blocks, TIERED_CHUNK_SIZE)
+            )
+
     total = layout.live_rows if layout.share_pad_row else (int(layout.cu_sampled[-1]) if layout.padded_reqs > 0 else 0)
     if total < layout.graph_rows:
         flat_valid = block_valid.reshape(-1)
@@ -706,4 +853,5 @@ def build_block_layout(
         block_src=block_src,
         block_valid=block_valid,
         block_dst=block_dst,
+        chunk_max_lens=chunk_max_lens,
     )
