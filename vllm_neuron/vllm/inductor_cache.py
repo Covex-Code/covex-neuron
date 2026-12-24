@@ -408,6 +408,10 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"] = "1"
     if os.environ.get("VLLM_NEURON_DSPARK_RING_LNC2", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_RING_LNC2"] = "1"
     if (

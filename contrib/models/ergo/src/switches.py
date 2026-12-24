@@ -181,6 +181,12 @@ SWITCHES: dict[str, Switch] = {
         "0", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark.py",
         evidence="Host CPU RAM snapshot pool size for warm DSpark ring restore; no device graph change.",
     ),
+    _P + "DSPARK_ROWS_SHARE_PAD": _graph("0", "1", "vllm_neuron/vllm/spec_decode/dspark_rows.py"),
+    _P + "DSPARK_CONFIDENCE_ADAPTIVE": _graph("0", "1", "vllm_neuron/model/qwen3/dspark_model.py"),
+    _P + "DSPARK_CONF_MIN_PROB": Switch(
+        "0.15", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark_rows.py",
+        evidence="Host-side scheduler survival-probability pruning threshold for confidence-adaptive verification.",
+    ),
 }
 
 

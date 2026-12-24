@@ -84,7 +84,11 @@ class DSparkRowsRunnerMixin:
         drafts = np.maximum(np.asarray(actual_num_tokens, dtype=np.int64) - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
-        graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+        share_pad = dspark_rows.is_share_pad_enabled()
+        n_live = len(drafts)
+        pad_slots = padded_num_reqs - n_live
+        pad_rows = (1 if pad_slots > 0 else 0) if share_pad else pad_slots
+        graph = dspark_rows.graph_rows_for(n_live + int(drafts.sum()) + pad_rows, graphs)
         if graph is None:
             raise RuntimeError(
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "
@@ -95,17 +99,19 @@ class DSparkRowsRunnerMixin:
             store = getattr(self, "_row_layout_cache", None)
             if store is None:
                 store = self._row_layout_cache = {}
-            key = (padded_num_reqs, graph, tuple(drafts_list))
+            key = (padded_num_reqs, graph, share_pad, tuple(drafts_list))
             layout = store.get(key)
             if layout is None:
                 if len(store) >= _ROW_REQ_CACHE_LIMIT:
                     store.clear()
                 layout = store[key] = dspark_rows.build_layout(
-                    drafts_list, padded_num_reqs, graph
+                    drafts_list, padded_num_reqs, graph, share_pad_row=share_pad
                 )
             self._rows_step = layout
         else:
-            self._rows_step = dspark_rows.build_layout(drafts_list, padded_num_reqs, graph)
+            self._rows_step = dspark_rows.build_layout(
+                drafts_list, padded_num_reqs, graph, share_pad_row=share_pad
+            )
         return self._rows_step
 
     def _rows_pad_slot_mapping(self, layout: dspark_rows.RowLayout, null_block_id: int) -> int:
@@ -258,6 +264,7 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             self._rows_k(),
             layout.live_rows,
             layout.num_draft.tobytes(),
@@ -284,6 +291,7 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             self._rows_k(),
             layout.num_draft.tobytes(),
         )
@@ -310,6 +318,7 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             layout.num_draft.tobytes(),
         )
         entry = store.get(key)
@@ -343,7 +352,13 @@ class DSparkRowsRunnerMixin:
 
     def _rows_graph_pairs(self, buckets, max_num_seqs: int) -> list[tuple[int, int]]:
         """Every (request bucket, graph rows) a verify step can reach: what the warm-up compiles."""
-        return dspark_rows.reachable_graphs(self._rows_k(), self._rows_graphs_cfg(), buckets, max_num_seqs)
+        return dspark_rows.reachable_graphs(
+            self._rows_k(),
+            self._rows_graphs_cfg(),
+            buckets,
+            max_num_seqs,
+            share_pad_row=dspark_rows.is_share_pad_enabled(),
+        )
 
     def _rows_graphs_for_bucket(self, batch_size: int) -> list[int]:
         """The verify graphs (row counts) a request bucket can reach; [] for a bucket that never holds a draft."""
@@ -370,7 +385,14 @@ class DSparkRowsRunnerMixin:
     ) -> dict:
         """The attention metadata the drafter's graph of ``variant`` is built with."""
         layout = (
-            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens) if variant.spec_rows else None
+            dspark_rows.build_layout(
+                [0] * batch_size,
+                batch_size,
+                variant.draft_tokens,
+                share_pad_row=dspark_rows.is_share_pad_enabled(),
+            )
+            if variant.spec_rows
+            else None
         )
         return self._build_warmup_attention_metadata(
             num_tokens=variant.draft_tokens,
