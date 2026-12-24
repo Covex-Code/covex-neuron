@@ -457,7 +457,7 @@ def test_masked_dcp_verify_mask_zeros_padded_lanes_and_preserves_live_lanes(per_
 
 
 def test_block_rows_with_decode_flat_enabled_parity(per_thread_groups, monkeypatch):
-    """DECODE_FLAT=1 must NOT route ragged block_rows into uniform flat_block (which assumes no valid mask / post-write)."""
+    """DECODE_FLAT=1 must NOT route ragged block_rows into uniform flat_block unless VERIFY_FLAT_BLOCK_ROWS=1."""
     monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_DECODE_FLAT", "1")
     case = _make_rows_case(
@@ -470,4 +470,212 @@ def test_block_rows_with_decode_flat_enabled_parity(per_thread_groups, monkeypat
         assert torch.equal(out[live_rows:], torch.zeros_like(out[live_rows:]))
         assert torch.equal(cand.k_cache[1:], ref.k_cache[1:]), f"K cache differs on rank {rank}"
         assert torch.equal(cand.v_cache[1:], ref.v_cache[1:]), f"V cache differs on rank {rank}"
+
+
+@pytest.mark.parametrize(
+    "priors,lengths,padded_reqs,graph_rows,k",
+    [
+        ([30, 61, 100, 12], [5, 3, 8, 2], 4, 32, 7),
+        ([0, 63], [4, 6], 4, 32, 7),               # padded empty request slots + block-boundary crossing
+        ([128, 31, 0, 95], [1, 8, 2, 7], 4, 32, 7),
+        ([30, 61, 100, 12], [9, 3, 8, 2], 4, 32, 8),  # K=8 split block -> safely falls back to pre_write
+    ],
+)
+def test_flat_block_rows_parity_and_skips_prewrite(
+    per_thread_groups, monkeypatch, priors, lengths, padded_reqs, graph_rows, k
+):
+    """VLLM_NEURON_ERGO_VERIFY_FLAT_BLOCK_ROWS=1 eliminates _write_block_kv & full HBM mask when 1 block/req."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_DECODE_FLAT", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_FLAT_BLOCK_ROWS", "1")
+    case = _make_rows_case(
+        priors, lengths, padded_reqs=padded_reqs, graph_rows=graph_rows, k=k, world=4, seed=23
+    )
+    prewrites = []
+    seen_masks = []
+    real_prewrite = attention_mod.ErgoAttention._write_block_kv
+    real_attn = ergo_model.NF.attention_decode
+
+    def spy_prewrite(self, *a, **kw):
+        if self.dcp_size >= 4:
+            prewrites.append(1)
+        return real_prewrite(self, *a, **kw)
+
+    def spy_attn(*a, **kw):
+        if kw.get("dcp_size", 1) >= 4 and kw["X"].shape[1] > 1:
+            seen_masks.append((tuple(kw["X"].shape), tuple(kw["attention_mask"].shape), kw.get("pos_ids") is not None))
+        return real_attn(*a, **kw)
+
+    monkeypatch.setattr(attention_mod.ErgoAttention, "_write_block_kv", spy_prewrite)
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy_attn)
+
+    results = _run_block_rows_case(case, enable_block_rows=True)
+    for rank, (ref_rows, out, ref, cand, live_rows) in enumerate(results):
+        assert torch.isfinite(out.float()).all()
+        torch.testing.assert_close(out[:live_rows].float(), _flat_ref(ref_rows).float(), atol=2e-2, rtol=2e-2)
+        assert torch.equal(out[live_rows:], torch.zeros_like(out[live_rows:]))
+        torch.testing.assert_close(cand.k_cache[1:].float(), ref.k_cache[1:].float(), atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(cand.v_cache[1:].float(), ref.v_cache[1:].float(), atol=1e-3, rtol=1e-3)
+
+    if k < 8:
+        # 1 block per request: zero _write_block_kv on candidate DCP layers & tiny [8, B, 4, 8] active mask
+        assert prewrites == [], f"flat_block_rows must skip _write_block_kv, got {len(prewrites)} calls"
+        assert len(seen_masks) == 4
+        for x_sh, mask_sh, has_pos in seen_masks:
+            assert x_sh[:2] == (padded_reqs, 8)
+            assert mask_sh == (8, padded_reqs, 4, 8)
+            assert has_pos is True
+
+
+@pytest.mark.parametrize(
+    "priors,lengths,padded_reqs,graph_rows,swa_window,swa_off_vals",
+    [
+        ([30, 0, 70, 12], [5, 3, 8, 2], 4, 32, 64, [0, 0, 16, 0]),   # crosses SWA window & uses swa_off
+        ([0, 62], [4, 7], 4, 32, 64, [0, 0, 0, 0]),                  # padded empty request slots
+        ([100, 12, 5, 80], [1, 8, 2, 6], 4, 32, 64, [32, 0, 0, 16]), # mixed lengths + offsets
+    ],
+)
+def test_swa_block_rows_parity_and_skips_prewrite(
+    per_thread_groups, monkeypatch, priors, lengths, padded_reqs, graph_rows, swa_window, swa_off_vals
+):
+    """VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA=1 runs SWA verify as [B, S] blocks with zero _write_block_kv."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "1")
+    tp1 = SimpleNamespace(world_size=1, rank_in_group=0, rank_in_group_tensor=torch.tensor(0))
+    monkeypatch.setattr(attention_mod, "get_tp_group", lambda: tp1)
+    monkeypatch.setattr(ergo_model, "get_tp_group", lambda: tp1)
+    g = torch.Generator().manual_seed(31)
+    S_BLK = 16
+    S_NB = 16  # s_prior = 256 (multiple of P_MAX=128)
+    pool_blocks = 1 + padded_reqs * S_NB
+
+    cfg = _config(1, swa_window)
+    cfg.layer_types = ["sliding_attention"]
+
+    def _make_swa_layer(wqkv, wo, qn, kn, kc, vc):
+        attn = ErgoAttention(cfg, layer_idx=0)
+        attn.dcp_size = 1
+        attn.dcp_group = None
+        attn.world_size = 1
+        attn.sliding_window = swa_window
+        attn.qkv_proj_weight.data.copy_(wqkv)
+        attn.o_proj_weight.data.copy_(wo)
+        attn.q_norm_weight.data.copy_(qn)
+        attn.k_norm_weight.data.copy_(kn)
+        attn.k_cache = kc.clone()
+        attn.v_cache = vc.clone()
+        return attn
+
+    wqkv = (torch.randn(H, 3 * D, generator=g) / (H**0.5)).bfloat16()
+    wo = (torch.randn(D, H, generator=g) / (D**0.5)).bfloat16()
+    qn = torch.ones(D, dtype=torch.bfloat16)
+    kn = torch.ones(D, dtype=torch.bfloat16)
+    kc0 = (torch.randn(pool_blocks, 1, S_BLK, D, generator=g) * 0.4).bfloat16()
+    vc0 = (torch.randn(pool_blocks, 1, S_BLK, D, generator=g) * 0.4).bfloat16()
+
+    ref_layer = _make_swa_layer(wqkv, wo, qn, kn, kc0, vc0)
+    cand_layer = _make_swa_layer(wqkv, wo, qn, kn, kc0, vc0)
+
+    drafts = [l - 1 for l in lengths]
+    lay = dspark_rows.build_layout(drafts, padded_reqs, graph_rows)
+    bl = dspark_rows.build_block_layout(lay, k=7)
+
+    # Build flat hidden states, positions, cos/sin, slot_mapping, block_table, swa_off
+    x = (torch.randn(graph_rows, H, generator=g) * 0.5).bfloat16()
+    positions = torch.zeros(graph_rows, dtype=torch.long)
+    slot_mapping = torch.zeros(graph_rows, dtype=torch.long)
+    block_table = torch.zeros(padded_reqs, S_NB, dtype=torch.int32)
+    for b in range(padded_reqs):
+        block_table[b] = torch.arange(1 + b * S_NB, 1 + (b + 1) * S_NB, dtype=torch.int32)
+    swa_off = torch.tensor(swa_off_vals, dtype=torch.long)
+
+    row = 0
+    for b, (p, l) in enumerate(zip(priors, lengths)):
+        for j in range(l):
+            pos = p + j
+            positions[row] = pos
+            rel = pos - swa_off_vals[b]
+            blk_id = int(block_table[b, rel // S_BLK])
+            slot_mapping[row] = blk_id * S_BLK + (rel % S_BLK)
+            row += 1
+    assert row == lay.live_rows
+
+    theta = positions.float().unsqueeze(1) * torch.linspace(0.01, 0.2, D // 2).unsqueeze(0)
+    cos = torch.cat([theta.cos(), theta.cos()], dim=-1).bfloat16()
+    sin = torch.cat([theta.sin(), theta.sin()], dim=-1).bfloat16()
+
+    base_md = {
+        "slot_mapping": slot_mapping,
+        "block_size": S_BLK,
+        "block_table_tensor": block_table,
+        "swa_kv_pos_offset": swa_off,
+        "verify_row_req": torch.from_numpy(lay.row_req),
+        "verify_row_valid_mask": torch.arange(graph_rows) < lay.live_rows,
+    }
+    # Reference: SWA rows (no verify_block_* tensors)
+    ref_out = ref_layer.forward_decode(x, positions, (cos, sin), {ref_layer.layer_name: dict(base_md)})
+
+    # Candidate: SWA grouped-block verify
+    cand_md = dict(
+        base_md,
+        verify_block_src=torch.from_numpy(bl.block_src),
+        verify_block_valid=torch.from_numpy(bl.block_valid),
+        verify_block_dst=torch.from_numpy(bl.block_dst),
+    )
+    prewrites = []
+    calls = []
+    real_attn = ergo_model.NF.attention_decode
+
+    def fail_prewrite(self, *a, **kw):
+        prewrites.append(1)
+
+    def spy_attn(*a, **kw):
+        calls.append((tuple(kw["X"].shape), kw.get("attention_mask"), kw.get("pos_ids") is not None, kw.get("swa_start_pos_ids") is not None))
+        return real_attn(*a, **kw)
+
+    monkeypatch.setattr(attention_mod.ErgoAttention, "_write_block_kv", fail_prewrite)
+    monkeypatch.setattr(ergo_model.NF, "attention_decode", spy_attn)
+
+    cand_out = cand_layer.forward_decode(x, positions, (cos, sin), {cand_layer.layer_name: cand_md})
+
+    assert prewrites == [], "SWA grouped-block verify must skip redundant _write_block_kv"
+    assert calls == [((padded_reqs, 8, H), None, True, True)]
+    assert torch.isfinite(cand_out.float()).all()
+    torch.testing.assert_close(cand_out[: lay.live_rows].float(), ref_out[: lay.live_rows].float(), atol=2e-2, rtol=2e-2)
+    assert torch.equal(cand_out[lay.live_rows :], torch.zeros_like(cand_out[lay.live_rows :]))
+    torch.testing.assert_close(cand_layer.k_cache[1:].float(), ref_layer.k_cache[1:].float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(cand_layer.v_cache[1:].float(), ref_layer.v_cache[1:].float(), atol=2e-2, rtol=2e-2)
+
+    # Also verify fullgraph=True torch.compile tracing for SWA grouped-block verify
+    compiled = torch.compile(
+        lambda x_in, p_in, c_in, s_in, sm, bt, off, rr, vm, bs, bv, bd: cand_layer.forward_decode(
+            x_in,
+            p_in,
+            (c_in, s_in),
+            {
+                cand_layer.layer_name: {
+                    "slot_mapping": sm,
+                    "block_size": S_BLK,
+                    "block_table_tensor": bt,
+                    "swa_kv_pos_offset": off,
+                    "verify_row_req": rr,
+                    "verify_row_valid_mask": vm,
+                    "verify_block_src": bs,
+                    "verify_block_valid": bv,
+                    "verify_block_dst": bd,
+                }
+            },
+        ),
+        backend="eager",
+        fullgraph=True,
+    )
+    cand_layer.k_cache = kc0.clone()
+    cand_layer.v_cache = vc0.clone()
+    traced_out = compiled(
+        x, positions, cos, sin, slot_mapping, block_table, swa_off,
+        cand_md["verify_row_req"], cand_md["verify_row_valid_mask"],
+        cand_md["verify_block_src"], cand_md["verify_block_valid"], cand_md["verify_block_dst"],
+    )
+    torch.testing.assert_close(traced_out.float(), cand_out.float(), atol=1e-4, rtol=1e-4)
+
 

@@ -100,6 +100,8 @@ SWITCHES: dict[str, Switch] = {
     _E + "MXFP4_CTE_OPT": _graph("0", "1", "moe.py"),
     _E + "MXFP4_VERIFY_CHUNK_T": _graph("0", "4", "moe.py"),
     _E + "VERIFY_BLOCK_ROWS": _graph("0", "1", "attention.py"),
+    _E + "VERIFY_BLOCK_SWA": _graph("0", "1", "attention.py"),
+    _E + "VERIFY_FLAT_BLOCK_ROWS": _graph("0", "1", "attention.py"),
     _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_CLAMP_NARROW": _graph("0", "1", "attention.py", FP8_WRITE),

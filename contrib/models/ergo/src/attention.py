@@ -162,6 +162,30 @@ def verify_block_rows_enabled() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "0") == "1"
 
 
+def verify_block_swa_enabled() -> bool:
+    """Opt-in grouped-block SWA verify attention for ``VLLM_NEURON_DSPARK_ROWS`` steps (default off).
+
+    When ``VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA=1`` (alongside ``VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS=1``),
+    the 48 sliding-window layers also pack ragged row-budget verify steps into ``[B, block_s]``
+    request-aligned blocks when each request fits in one block (``num_blocks == padded_reqs``, e.g.
+    ``K <= 7, block_s = 8``), cutting SWA KV reads up to 8x and eliminating duplicate ``_write_block_kv``
+    KV projections + RoPE across all 48 SWA layers. Read at trace time.
+    """
+    return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "0") == "1"
+
+
+def verify_flat_block_rows_enabled() -> bool:
+    """Opt-in on-chip flat mask + post-read KV write for grouped-block DCP verify (default off).
+
+    When ``VLLM_NEURON_ERGO_VERIFY_FLAT_BLOCK_ROWS=1`` (alongside ``VERIFY_BLOCK_ROWS=1`` and
+    ``DECODE_FLAT=1``), the 16 global DCP layers use on-chip ``gen_mask_tkg`` prior masks and
+    post-read KV writeback whenever each request fits in one block (``num_blocks == padded_reqs``),
+    eliminating the full-width HBM verify mask (~134 MB / 2.15 GB reads/step at ``32:256``) and
+    duplicate ``_write_block_kv`` projections across all 16 global layers. Read at trace time.
+    """
+    return os.environ.get("VLLM_NEURON_ERGO_VERIFY_FLAT_BLOCK_ROWS", "0") == "1"
+
+
 # nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
 _BLOCK_VERIFY_MAX_S = 8
 # With fewer than 4 DCP ranks attention_decode resolves the CP output collective to REDUCE_SCATTER, and nkilib 2.34's
@@ -973,17 +997,23 @@ class ErgoAttention(nn.Module):
         attn_metadata[key] = masks
         return masks
 
-    def _dcp_verify_flat_state(self, positions, attn_metadata, chunks, B, S, block_size):
-        """On-chip flat block-verify inputs for ``DECODE_FLAT=1`` + ``VERIFY_ATTN=block``.
+    def _dcp_verify_flat_state(self, positions, attn_metadata, chunks, B, S, block_size, valid=None):
+        """On-chip flat block-verify inputs for ``DECODE_FLAT=1`` + ``VERIFY_ATTN=block`` (and
+        ``VERIFY_FLAT_BLOCK_ROWS=1`` for single-block-per-request grouped-block rows).
 
         Prior KV strictly before the block (``< pos[:, 0]``) is shared by all ``S`` queries of a
         request, so ``pos_ids = local_filled(pos[:, 0])`` lets ``gen_mask_tkg`` build the prior
         mask on-chip with zero HBM mask allocation. The ``S`` active tokens of the block come
         directly from ``attention_block_tkg``'s own QKV projection (eliminating the redundant
-        pre-read ``_write_block_kv``), gated by ``triu[k, q] * owner(pos[b, k])`` so each active
-        token is counted once across the DCP group. Shared by all global layers of a step.
+        pre-read ``_write_block_kv``), gated by ``triu[k, q] * owner(pos[b, k])`` (and ``valid[b, k]``
+        when ragged lanes are present) so each active token is counted once across the DCP group.
+        Shared by all global layers of a step.
         """
-        key = f"{_DCP_FLAT_KEY}_block_{S}_" + "_".join(map(str, chunks))
+        key = (
+            f"{_DCP_FLAT_KEY}_block_{S}_"
+            + "_".join(map(str, chunks))
+            + ("_v" if valid is not None else "")
+        )
         cached = attn_metadata.get(key)
         if cached is not None:
             return cached
@@ -1006,7 +1036,14 @@ class ErgoAttention(nn.Module):
             lf0 = full0 * block_size + torch.clamp(rem0 - R * block_size, min=0, max=block_size)
             pos_int = pos_bs.to(torch.int32).clamp(min=0)
             owner_k = (((pos_int >> b_shift) & (W - 1)).to(torch.float32) == R).to(torch.uint8)  # [B, S]
-            bound = (((p0_int + (vblock - 1)) >> v_shift) * block_size).max()
+            if valid is not None:
+                v_bs = valid.view(B, S)
+                p0_bound = torch.where(v_bs[:, 0] > 0, p0_int, torch.zeros_like(p0_int))
+                lf0 = torch.where(v_bs[:, 0] > 0, lf0, torch.zeros_like(lf0))
+                owner_k = owner_k * (v_bs > 0).to(torch.uint8)
+            else:
+                p0_bound = p0_int
+            bound = (((p0_bound + (vblock - 1)) >> v_shift) * block_size).max()
         else:
             p0_f = pos0.to(torch.float32)
             full0 = torch.div(p0_f, vblock, rounding_mode="trunc")
@@ -1015,7 +1052,14 @@ class ErgoAttention(nn.Module):
             pos_f = pos_bs.to(torch.float32)
             rem_k = pos_f - torch.div(pos_f, vblock, rounding_mode="trunc") * vblock
             owner_k = (torch.div(rem_k, block_size, rounding_mode="trunc") % W == R).to(torch.uint8)
-            bound = (torch.div(p0_f + (vblock - 1), vblock, rounding_mode="trunc") * block_size).max()
+            if valid is not None:
+                v_bs = valid.view(B, S)
+                p0_bound = torch.where(v_bs[:, 0] > 0, p0_f, torch.zeros_like(p0_f))
+                lf0 = torch.where(v_bs[:, 0] > 0, lf0, torch.zeros_like(lf0))
+                owner_k = owner_k * (v_bs > 0).to(torch.uint8)
+            else:
+                p0_bound = p0_f
+            bound = (torch.div(p0_bound + (vblock - 1), vblock, rounding_mode="trunc") * block_size).max()
         pos_k = lf0.unsqueeze(1).expand(B, S).contiguous()  # [B, S] float32
         q_heads = self.num_heads_per_rank * W
         triu = torch.triu(torch.ones(S, S, dtype=torch.uint8, device=positions.device))  # [S_k, S_q]
@@ -1069,13 +1113,14 @@ class ErgoAttention(nn.Module):
         # slot of each row.
         row_req = md.get("verify_row_req")
         B = block_table.shape[0]
+        orig_B = B
         tokens, hidden = hidden_states.shape
         swa_off = md.get("swa_kv_pos_offset")
         block_src = md.get("verify_block_src")
         block_valid = md.get("verify_block_valid")
         block_dst = md.get("verify_block_dst")
         block_req = md.get("verify_block_req")
-        block_rows = (
+        dcp_block_rows = (
             row_req is not None
             and verify_block_rows_enabled()
             and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
@@ -1085,6 +1130,22 @@ class ErgoAttention(nn.Module):
             and block_valid.shape[1] <= _BLOCK_VERIFY_MAX_S
             and block_valid.shape[0] < tokens
         )
+        swa_block_rows = (
+            row_req is not None
+            and verify_block_rows_enabled()
+            and verify_block_swa_enabled()
+            and self.sliding_window is not None
+            and self.dcp_size == 1
+            and not self.fp8_packed
+            and block_src is not None
+            and block_valid is not None
+            and block_dst is not None
+            and block_req is None
+            and block_valid.shape[0] == orig_B
+            and block_valid.shape[1] <= _BLOCK_VERIFY_MAX_S
+            and block_valid.shape[0] < tokens
+        )
+        block_rows = dcp_block_rows or swa_block_rows
         if row_req is not None and not block_rows:  # every row is a one-token row with its request's table (and window offset)
             row_idx = row_req.to(torch.int64)
             block_table = self._verify_rows_table(attn_metadata, block_table, 1, row_req)
@@ -1117,23 +1178,29 @@ class ErgoAttention(nn.Module):
         # K01: with VLLM_NEURON_ERGO_VERIFY_ATTN=block the block stays B requests of S tokens (S <= 8): one call
         # reads each request's KV once and merges once, instead of S times. With
         # VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS=1, ragged VLLM_NEURON_DSPARK_ROWS steps pack each request's tokens into
-        # fixed [M, S] blocks (masked on unused lanes) with the same single-pass KV read and merge. The block's K/V
-        # are still written first, so a later token reads the earlier ones from the cache exactly as a row does.
+        # fixed [M, S] blocks (masked on unused lanes) with the same single-pass KV read and merge.
         verify = (self.dcp_size > 1 and S > 1) or row_req is not None
-        block = block_rows or (
+        block = dcp_block_rows or (
             verify
             and row_req is None
             and verify_attn_mode() == "block"
             and S <= _BLOCK_VERIFY_MAX_S
             and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
         )
-        # Flat block-verify (DECODE_FLAT=1 + VERIFY_ATTN=block): generates prior mask on-chip from
-        # pos[:, 0], attends active tokens via triu*owner_k directly from the kernel's own QKV
-        # projection, and writes K/V after the read — eliminating _write_block_kv AND the full HBM mask.
-        # Only for uniform block verify (not ragged block_rows, which packs padded lanes & pre-writes K/V).
-        flat_block = block and not block_rows and decode_flat()
-        rows = verify and not block
-        pre_write = verify and not flat_block
+        # Flat block-verify (DECODE_FLAT=1 + VERIFY_ATTN=block, or VERIFY_FLAT_BLOCK_ROWS=1 when
+        # each request fits in one block): generates prior mask on-chip from pos[:, 0], attends
+        # active tokens via triu*owner_k directly from the kernel's own QKV projection, and writes
+        # K/V after the read — eliminating _write_block_kv AND the full HBM mask.
+        flat_block_rows = (
+            dcp_block_rows
+            and verify_flat_block_rows_enabled()
+            and decode_flat()
+            and block_req is None
+            and B == orig_B
+        )
+        flat_block = (block and not block_rows and decode_flat()) or flat_block_rows
+        rows = verify and not block and not swa_block_rows
+        pre_write = verify and not flat_block and not swa_block_rows
         if pre_write:
             self._write_block_kv(hidden_states, slot_mapping, block_size, position_embeddings if row_req is not None else None)
         if rows and S > 1:
@@ -1166,8 +1233,15 @@ class ErgoAttention(nn.Module):
                 pos_ids = pos_ids - off.view(B, 1).expand(B, S).reshape(1, B * S)
                 pos_ids = torch.clamp(pos_ids, min=0)
             start_pos = torch.clamp(pos_ids - self.sliding_window + 1, min=0)
-        pos_k = pos_ids.view(B, S).to(torch.float32)
-        swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
+        if swa_block_rows:
+            # SWA grouped-block verify: prior KV strictly before the block is < pos_rel[:, 0];
+            # per-lane swa_k sets each query's window start; active keys 0..j come from attention_decode.
+            pos_rel = pos_ids.view(B, S)
+            pos_k = pos_rel[:, 0:1].expand(B, S).contiguous().to(torch.float32)
+            swa_k = start_pos.view(B, S).to(torch.float32)
+        else:
+            pos_k = pos_ids.view(B, S).to(torch.float32)
+            swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
         s_prior = block_table.shape[1] * block_size
         # Verify rows can outgrow one kernel batch tile (see dcp_row_chunks): run them in row chunks.
@@ -1175,7 +1249,7 @@ class ErgoAttention(nn.Module):
         # chunks are independent and their outputs ([rows, hidden] each) concatenate in row order. A block of
         # S tokens per request is chunked by requests with the same rule (s_active = S).
         chunks = [B]
-        if rows or block or self.dcp_size > 1:
+        if self.dcp_size > 1:
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         masks = None
         owner_k = ctx_bound = None
@@ -1186,7 +1260,10 @@ class ErgoAttention(nn.Module):
         if self.dcp_size > 1:
             assert S == 1 or block, "DCP decode takes one token per row"
             if flat_block:
-                pos_k, masks, bound = self._dcp_verify_flat_state(positions, attn_metadata, chunks, B, S, block_size)
+                pos_k, masks, bound = self._dcp_verify_flat_state(
+                    pos_src, attn_metadata, chunks, B, S, block_size,
+                    valid=block_valid if block_rows else None,
+                )
                 if s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
                     heads = self.num_heads_per_rank * self.dcp_size
                     if max(chunks) * heads * S < _BOUND_Q_ROWS_LIMIT:
@@ -1257,10 +1334,14 @@ class ErgoAttention(nn.Module):
             valid_mask = md.get("verify_row_valid_mask")
             if valid_mask is not None:
                 out = torch.where(valid_mask.unsqueeze(-1), out, torch.zeros_like(out))
-        if not pre_write:  # plain decode or flat block-verify writes K/V after the read
+        if not pre_write:  # plain decode, flat block-verify, or SWA grouped-block verify writes K/V after the read
             # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
             k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
             v_rows = V_new.reshape(B * S, self.head_dim)
+            if block_rows:
+                dst_idx = block_dst.to(torch.int64)
+                k_rows = k_rows.index_select(0, dst_idx)
+                v_rows = v_rows.index_select(0, dst_idx)
             self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
         if self.world_size > 1:
             if getattr(self, "fp32_collectives", False):

@@ -235,6 +235,13 @@ class DSparkRowsRunnerMixin:
         """Whether grouped-block DCP verify attention is enabled for ``VLLM_NEURON_DSPARK_ROWS``."""
         return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "0") == "1"
 
+    def _rows_verify_block_swa_enabled(self) -> bool:
+        """Whether grouped-block SWA verify attention is also enabled for ``VLLM_NEURON_DSPARK_ROWS``."""
+        return (
+            self._rows_verify_block_enabled()
+            and os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "0") == "1"
+        )
+
     def _rows_block_tensors(
         self, layout: dspark_rows.RowLayout, device
     ) -> dict[str, torch.Tensor]:

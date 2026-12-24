@@ -6563,7 +6563,7 @@ class NeuronModelRunner(
                 )
                 if valid_mask is not None:
                     attn_metadata_i["verify_row_valid_mask"] = valid_mask
-                if group_cp > 1:
+                if group_cp > 1 or self._rows_verify_block_swa_enabled():
                     block_tensors = self._rows_block_tensors_for(
                         total_num_scheduled_tokens,
                         self.device,
@@ -6790,7 +6790,7 @@ class NeuronModelRunner(
             if rows_layout is not None:
                 attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(rows_layout, device)
                 attn_metadata_i["verify_row_valid_mask"] = self._rows_valid_mask_tensor(rows_layout, device)
-                if group_cp > 1 and self._rows_verify_block_enabled():
+                if (group_cp > 1 and self._rows_verify_block_enabled()) or self._rows_verify_block_swa_enabled():
                     attn_metadata_i.update(self._rows_block_tensors(rows_layout, device))
 
             for layer_name in kv_cache_group_spec.layer_names:
