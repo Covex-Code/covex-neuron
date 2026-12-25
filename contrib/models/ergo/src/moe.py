@@ -664,6 +664,20 @@ class ErgoMoE(nn.Module):
                 )
                 self.up_row_s = up_row_cpu.to(dev) if dev.type != "cpu" else up_row_cpu
                 self.dn_row_s = dn_row_cpu.to(dev) if dev.type != "cpu" else dn_row_cpu
+                if os.environ.get("VLLM_NEURON_ERGO_DISPATCH_AUDIT_LOG", "").strip():
+                    import json
+
+                    cfg_rec = {
+                        "layer_idx": self.layer_idx,
+                        "num_local": int(self.num_local),
+                        "impl": os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower(),
+                        "post_scale": bool(self.mxfp4_post_scale),
+                        "mid_t": bool(self.mxfp4_mid_t),
+                        "verify_chunk_t": int(self.mxfp4_verify_chunk_t),
+                        "e5m2_eligible": bool(self._mx_e5m2_eligible),
+                        "vector_frac": float(mxfp4_e5m2_vector_frac()),
+                    }
+                    logger.info("[ergo-mxfp4-config] %s", json.dumps(cfg_rec, sort_keys=True))
             return
         self.up_scale_cte = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1).contiguous()
 

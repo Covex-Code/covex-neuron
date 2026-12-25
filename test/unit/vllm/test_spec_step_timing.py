@@ -5,6 +5,7 @@ import json
 import types
 
 import pytest
+import torch
 
 from vllm_neuron.vllm.spec_decode import step_timing
 
@@ -61,10 +62,9 @@ def _reset_active():
 
 def _install(tmp_path, clock, monkeypatch):
     runner = _Runner(clock)
-    # The clock and the sync are injected, so the timer reads fake time.
     real = step_timing.StepTimer
     monkeypatch.setattr(
-        step_timing, "StepTimer", lambda path: real(path, clock=clock, sync=lambda: None)
+        step_timing, "StepTimer", lambda path, **kw: real(path, clock=clock, sync=lambda: None, **kw)
     )
     timer = step_timing.install(runner, path=str(tmp_path / "steps"))
     return runner, timer
@@ -130,27 +130,135 @@ def test_a_synchronous_runner_that_finishes_inside_execute_model_writes_one_line
     clock = _Clock()
     runner = _SyncRunner(clock)
     real = step_timing.StepTimer
-    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=clock, sync=lambda: None))
+    monkeypatch.setattr(
+        step_timing, "StepTimer", lambda path, **kw: real(path, clock=clock, sync=lambda: None, **kw)
+    )
     timer = step_timing.install(runner, path=str(tmp_path / "sync"))
     assert runner.execute_model(None) == "output"
     assert len(open(timer.path).read().splitlines()) == 1
 
 
-def test_verify_audit_fields_and_frozen7_record_replay(tmp_path, monkeypatch):
-    """Verify per-step B/P/actual_k/valid_rows/committed_tokens/hashes and frozen7 K7->K3/K7 replay."""
-    drafts_file = tmp_path / "frozen7_drafts.jsonl"
+def test_r002_pre_verify_state_observed_layout_and_consumed_draft_attribution(tmp_path, monkeypatch):
+    """Verify R002 guarantees:
+    1. pre_verify_state_hash depends ONLY on pre-verify inputs (unequal K3/K7 outputs keep same hash!).
+    2. observed_graph_rows/observed_padded_reqs/observed_live_rows come directly from forward rows_layout.
+    3. consumed_draft_gen_ms attributes Step 0's proposal time to Step 1 (not Step 1's own draft_ms).
+    """
 
-    class _AuditedRunner:
-        def __init__(self, clock, k: int):
+    class _ObservedRunner:
+        def __init__(self, clock, k: int, sampled_out: list[list[int]], draft_ms: float):
             self.clock = clock
+            self.k = k
+            self.sampled_out = sampled_out
+            self.draft_ms = draft_ms
             self.drafter = types.SimpleNamespace(num_speculative_tokens=k)
-            self.input_batch = types.SimpleNamespace(num_reqs=2, padded_num_reqs=2)
+            self.input_batch = types.SimpleNamespace(num_reqs=2, padded_num_reqs=2, req_ids=["r0", "r1"])
             self.device = None
+
+        def _execute_model_forward(self, input_ids, positions, intermediate_tensors, attn_metadata, spec_decode_metadata):
+            self.clock.advance_ms(20)
+            return input_ids
+
+        def _sample(self, x):
+            self.clock.advance_ms(1.5)
+            return x
+
+        def _propose_draft_token_ids(self, scheduler_output, sampled_token_ids):
+            self.clock.advance_ms(self.draft_ms)
+            return [[100 + i for i in range(self.k)], [200 + i for i in range(self.k)]]
+
+        def execute_model(self, scheduler_output):
+            spec_toks = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+            if spec_toks:
+                g_rows = 2 * (self.k + 1)
+                # Anchor tokens at positions 0 and (k+1) are IDENTICAL regardless of K!
+                ids = torch.tensor([42] + list(spec_toks["r0"]) + [77] + list(spec_toks["r1"]), dtype=torch.int64)
+                pos = torch.tensor([10 + i for i in range(self.k + 1)] + [20 + i for i in range(self.k + 1)], dtype=torch.int64)
+                rl = types.SimpleNamespace(
+                    graph_rows=g_rows,
+                    padded_reqs=2,
+                    live=torch.ones(g_rows, dtype=torch.bool),
+                    cu_sampled=torch.tensor([self.k + 1, 2 * (self.k + 1)]),
+                    num_draft=torch.tensor([self.k, self.k]),
+                )
+                spec_md = types.SimpleNamespace(rows_layout=rl)
+            else:
+                ids = torch.tensor([[42, 43], [77, 78]], dtype=torch.int64)
+                pos = torch.tensor([[10, 11], [20, 21]], dtype=torch.int64)
+                spec_md = None
+            attn_md = {"l0": {"block_table_tensor": torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)}}
+            self._sample(self._execute_model_forward(ids, pos, None, attn_md, spec_md))
+            self.last_drafts = self._propose_draft_token_ids(scheduler_output, self.sampled_out)
+            return types.SimpleNamespace(sampled_token_ids=self.sampled_out)
+
+        def sample_tokens(self, _):
+            return None
+
+    monkeypatch.setenv("EXP002_R2_RUN_ID", "run1")
+    monkeypatch.setenv("EXP002_R2_MODE", "ondemand")
+    monkeypatch.setenv("EXP002_R2_BATCH_ID", "b0")
+    monkeypatch.setenv("EXP002_R2_PAIR_ID", "p0")
+    monkeypatch.setenv("EXP002_R2_REPEAT_ID", "0")
+    monkeypatch.setenv("EXP002_R2_EVENT_ID", "s1")
+    monkeypatch.setenv("EXP002_R2_INPUT_ID", "in0")
+    monkeypatch.setenv("EXP002_R2_KV_ID", "kv0")
+    monkeypatch.setenv("EXP002_R2_RNG_ID", "rng0")
+
+    real = step_timing.StepTimer
+
+    # Run K=3 (commits 3 tokens) and K=7 (commits 7 tokens) from IDENTICAL pre-verify state!
+    rows_by_k = {}
+    for k, sampled_out, d_ms in [(3, [[11, 12], [21]], 6.0), (7, [[11, 12, 13, 14], [21, 22, 23]], 11.0)]:
+        clk = _Clock()
+        monkeypatch.setattr(step_timing, "StepTimer", lambda path, **kw: real(path, clock=clk, sync=lambda: None, **kw))
+        r = _ObservedRunner(clk, k=k, sampled_out=sampled_out, draft_ms=d_ms)
+        t = step_timing.install(r, path=str(tmp_path / f"obs_k{k}"))
+        # Step 0: prefill produces drafts in d_ms
+        r.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={}))
+        # Step 1: verify consumes Step 0's drafts and produces NEXT step's drafts
+        r.draft_ms = 99.0  # distinct next-step draft time — MUST NOT leak into consumed_draft_gen_ms!
+        r.execute_model(
+            types.SimpleNamespace(
+                scheduled_spec_decode_tokens={"r0": r.last_drafts[0], "r1": r.last_drafts[1]}
+            )
+        )
+        rows_by_k[k] = [json.loads(line) for line in open(t.path)]
+
+    r3, r7 = rows_by_k[3][1], rows_by_k[7][1]
+    assert r3["pre_verify_state_hash"] == r7["pre_verify_state_hash"]
+    assert r3["output_hash_diag"] != r7["output_hash_diag"]
+    assert r3["committed_tokens"] == 3 and r7["committed_tokens"] == 7
+    assert r3["observed_graph_rows"] == 8 and r3["observed_padded_reqs"] == 2 and r3["observed_live_rows"] == 8
+    assert r7["observed_graph_rows"] == 16 and r7["observed_padded_reqs"] == 2 and r7["observed_live_rows"] == 16
+    assert r3["layout_conflict"] is False and r7["layout_conflict"] is False
+    # Consumed draft cost is Step 0's proposal time (6.0 / 11.0), NOT Step 1's 99.0!
+    assert r3["consumed_draft_gen_ms"] == pytest.approx(6.0)
+    assert r7["consumed_draft_gen_ms"] == pytest.approx(11.0)
+    assert r3["draft_ms"] == pytest.approx(99.0)
+
+
+def test_r002_frozen7_bank_record_replay_cpu_int32_and_disarm(tmp_path, monkeypatch):
+    """Verify immutable key-addressed frozen7 bank:
+    - record validates width==7 and writes JSON bank
+    - replay slices [:3] / [:7], returns CPU int32 tensor when runner.device is set, shares parent_id & prefix3
+    - disarms cleanly after max_events=1 so verify step's post-sample proposal does NOT crash
+    - rejects mismatched pre-verify key and non-7 source rows
+    """
+    bank_file = tmp_path / "frozen7_bank.json"
+
+    class _BankRunner:
+        def __init__(self, clock, k: int, anchor0: int = 42, with_device: bool = False):
+            self.clock = clock
+            self.k = k
+            self.anchor0 = anchor0
+            self.drafter = types.SimpleNamespace(num_speculative_tokens=k)
+            self.input_batch = types.SimpleNamespace(num_reqs=2, padded_num_reqs=2, req_ids=["r0", "r1"])
+            self.device = torch.device("cpu") if with_device else None
             self.propose_calls = 0
 
-        def _execute_model_forward(self, x):
-            self.clock.advance_ms(20)
-            return x
+        def _execute_model_forward(self, input_ids, positions, intermediate_tensors, attn_metadata, spec_decode_metadata):
+            self.clock.advance_ms(15)
+            return input_ids
 
         def _sample(self, x):
             self.clock.advance_ms(1)
@@ -158,74 +266,114 @@ def test_verify_audit_fields_and_frozen7_record_replay(tmp_path, monkeypatch):
 
         def _propose_draft_token_ids(self, scheduler_output, sampled_token_ids):
             self.propose_calls += 1
-            self.clock.advance_ms(8)
-            return [[100 + i for i in range(self.drafter.num_speculative_tokens)],
-                    [200 + i for i in range(self.drafter.num_speculative_tokens)]]
+            self.clock.advance_ms(7)
+            return [[100 + i for i in range(self.k)], [200 + i for i in range(self.k)]]
 
         def execute_model(self, scheduler_output):
-            self._sample(self._execute_model_forward(scheduler_output))
-            sampled = [[11, 12], [21]]  # 3 committed tokens total
-            self.last_drafts = self._propose_draft_token_ids(scheduler_output, sampled)
-            return types.SimpleNamespace(sampled_token_ids=sampled)
+            spec_toks = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+            if spec_toks:
+                ids = torch.tensor([self.anchor0] + list(spec_toks["r0"]) + [77] + list(spec_toks["r1"]), dtype=torch.int64)
+                pos = torch.tensor(
+                    [10 + i for i in range(self.k + 1)] + [20 + i for i in range(self.k + 1)],
+                    dtype=torch.int64,
+                )
+                rl = types.SimpleNamespace(
+                    graph_rows=len(ids), padded_reqs=2, live=torch.ones(len(ids), dtype=torch.bool),
+                    cu_sampled=torch.tensor([self.k + 1, 2 * (self.k + 1)]), num_draft=torch.tensor([self.k, self.k]),
+                )
+                spec_md = types.SimpleNamespace(rows_layout=rl)
+            else:
+                ids = torch.tensor([[self.anchor0, 43], [77, 78]], dtype=torch.int64)
+                pos = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+                spec_md = None
+            self._sample(self._execute_model_forward(ids, pos, None, {}, spec_md))
+            self.last_drafts = self._propose_draft_token_ids(scheduler_output, [[11], [21]])
+            return types.SimpleNamespace(sampled_token_ids=[[11, 12], [21]] if self.k == 3 else [[11, 12, 13], [21, 22]])
 
         def sample_tokens(self, _):
             return None
 
-    sched_k7 = types.SimpleNamespace(
-        scheduled_spec_decode_tokens={"r0": list(range(7)), "r1": list(range(7))}
-    )
-    sched_k3 = types.SimpleNamespace(
-        scheduled_spec_decode_tokens={"r0": list(range(3)), "r1": list(range(3))}
-    )
-
+    monkeypatch.setenv("EXP002_R2_BATCH_ID", "b0")
+    monkeypatch.setenv("EXP002_R2_KV_ID", "kv0")
+    monkeypatch.setenv("EXP002_R2_INPUT_ID", "in0")
+    monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_FILE", str(bank_file))
+    monkeypatch.setenv("VLLM_NEURON_EXP002_MAX_EVENTS", "1")
     real = step_timing.StepTimer
 
-    # 1. Record mode at K=7
-    c_rec = _Clock()
-    monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_FILE", str(drafts_file))
+    # 1. Record at K=7 during Step 0 (prefill); Step 1 verify disarms cleanly without overwriting bank
     monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_MODE", "record")
-    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_rec, sync=lambda: None))
-    r_rec = _AuditedRunner(c_rec, k=7)
-    t_rec = step_timing.install(r_rec, path=str(tmp_path / "rec"))
-    r_rec.execute_model(sched_k7)
-    assert r_rec.propose_calls == 1
-    rec_row = json.loads(open(t_rec.path).read().splitlines()[0])
-    assert rec_row["kind"] == "verify" and rec_row["B"] == 2 and rec_row["P"] == 2
-    assert rec_row["actual_k"] == 7 and rec_row["min_k"] == 7
-    assert rec_row["valid_rows"] == 16 and rec_row["graph_rows"] == 16
-    assert rec_row["committed_tokens"] == 3 and rec_row["draft_mode"] == "frozen7_record"
-    assert rec_row["frozen_draft_id"] and rec_row["anchor_hash"] and rec_row["draft_hash"]
+    c_rec = _Clock()
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path, **kw: real(path, clock=c_rec, sync=lambda: None, **kw))
+    r_rec = _BankRunner(c_rec, k=7)
+    step_timing.install(r_rec, path=str(tmp_path / "rec"))
+    r_rec.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={}))
+    assert bank_file.is_file()
+    bank_before = bank_file.read_text(encoding="utf-8")
+    # Verify step runs while bank is disarmed (must NOT overwrite or crash)
+    r_rec.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={"r0": r_rec.last_drafts[0], "r1": r_rec.last_drafts[1]}))
+    assert bank_file.read_text(encoding="utf-8") == bank_before
 
-    # 2. Replay mode at K=3 (skips live drafter, slices exact [:3], shares identical frozen_draft_id)
-    c_k3 = _Clock()
+    # 2. Replay at K=3 (with runner.device set -> MUST return CPU torch.int32 tensor!) and K=7
     monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_MODE", "replay")
-    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_k3, sync=lambda: None))
-    r_k3 = _AuditedRunner(c_k3, k=3)
-    t_k3 = step_timing.install(r_k3, path=str(tmp_path / "rep_k3"))
-    r_k3.execute_model(sched_k3)
-    assert r_k3.propose_calls == 0  # live drafter skipped!
-    assert r_k3.last_drafts == [[100, 101, 102], [200, 201, 202]]
-    k3_row = json.loads(open(t_k3.path).read().splitlines()[0])
-    assert k3_row["draft_mode"] == "frozen7_replay"
-    assert k3_row["frozen_draft_id"] == rec_row["frozen_draft_id"]
-    assert k3_row["anchor_hash"] == rec_row["anchor_hash"]
-    assert k3_row["draft_ms"] == 0.0 and k3_row["verify_ms"] == pytest.approx(20.0)
+    verify_rows = {}
+    for k in (3, 7):
+        clk = _Clock()
+        monkeypatch.setattr(step_timing, "StepTimer", lambda path, **kw: real(path, clock=clk, sync=lambda: None, **kw))
+        r_rep = _BankRunner(clk, k=k, with_device=True)
+        t_rep = step_timing.install(r_rep, path=str(tmp_path / f"rep_k{k}"))
+        # Step 0 prefill replays frozen drafts (skips live proposer!)
+        r_rep.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={}))
+        assert r_rep.propose_calls == 0
+        assert isinstance(r_rep.last_drafts, torch.Tensor)
+        assert r_rep.last_drafts.dtype == torch.int32 and r_rep.last_drafts.device.type == "cpu"
+        assert r_rep.last_drafts.tolist() == [[100 + i for i in range(k)], [200 + i for i in range(k)]]
+        # Step 1 verify consumes those exact drafts and disarms cleanly on post-sample proposal
+        drafts_list = r_rep.last_drafts.tolist()
+        r_rep.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={"r0": drafts_list[0], "r1": drafts_list[1]}))
+        verify_rows[k] = [json.loads(line) for line in open(t_rep.path)][1]
 
-    # 3. Replay mode at K=7 shares exact same frozen_draft_id and returns all 7 tokens
-    c_k7 = _Clock()
-    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_k7, sync=lambda: None))
-    r_k7 = _AuditedRunner(c_k7, k=7)
-    t_k7 = step_timing.install(r_k7, path=str(tmp_path / "rep_k7"))
-    r_k7.execute_model(sched_k7)
-    assert r_k7.propose_calls == 0
-    assert r_k7.last_drafts == [list(range(100, 107)), list(range(200, 207))]
-    k7_row = json.loads(open(t_k7.path).read().splitlines()[0])
-    assert k7_row["frozen_draft_id"] == rec_row["frozen_draft_id"]
+    v3, v7 = verify_rows[3], verify_rows[7]
+    assert v3["pre_verify_state_hash"] == v7["pre_verify_state_hash"]
+    assert v3["consumed_draft_parent_id"] == v7["consumed_draft_parent_id"] != ""
+    assert v3["consumed_draft_prefix3_hash"] == v7["consumed_draft_prefix3_hash"] != ""
+    assert v3["committed_tokens"] == 3 and v7["committed_tokens"] == 5
 
-    # 4. Anchor mismatch in replay raises RuntimeError (catches initial-KV divergence!)
-    c_bad = _Clock()
-    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_bad, sync=lambda: None))
-    r_bad = _AuditedRunner(c_bad, k=3)
+    # 3. Divergent pre-verify anchor raises RuntimeError on replay lookup!
+    clk_bad = _Clock()
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path, **kw: real(path, clock=clk_bad, sync=lambda: None, **kw))
+    r_bad = _BankRunner(clk_bad, k=3, anchor0=999)
     step_timing.install(r_bad, path=str(tmp_path / "rep_bad"))
-    with pytest.raises(RuntimeError, match="anchor mismatch"):
-        r_bad._propose_draft_token_ids(sched_k3, [[999], [888]])
+    with pytest.raises(RuntimeError, match="key not found"):
+        r_bad.execute_model(types.SimpleNamespace(scheduled_spec_decode_tokens={}))
+
+    # 4. Recording non-7 drafts is rejected loudly!
+    bad_bank = step_timing._Frozen7DraftBank(str(tmp_path / "bad.json"), mode="record", rank=0)
+    with pytest.raises(RuntimeError, match="length 7"):
+        bad_bank.record("b0", "h0", "r0", [[1, 2, 3], [4, 5, 6]], ["r0", "r1"])
+
+
+def test_r002_strict_lite_completion_fence_raises_on_error():
+    """Verify strict_fence=True raises loudly when dependent device tensor fence fails."""
+
+    class _BrokenDeviceTensor:
+        device = types.SimpleNamespace(type="neuron")
+
+        def numel(self):
+            return 4
+
+        def detach(self):
+            return self
+
+        def reshape(self, *args):
+            return self
+
+        def __getitem__(self, item):
+            return self
+
+        def cpu(self):
+            raise OSError("simulated NeuronTensorImpl::Await failure")
+
+    with pytest.raises(RuntimeError, match="Lite tensor completion fence failed"):
+        step_timing._lite_completion_fence(_BrokenDeviceTensor(), strict=True)
+    # Non-strict mode returns explicit "fence_failed" marker (never silently claims ok!)
+    assert step_timing._lite_completion_fence(_BrokenDeviceTensor(), strict=False) == "fence_failed"
