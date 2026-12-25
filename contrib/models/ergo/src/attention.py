@@ -876,6 +876,7 @@ class ErgoAttention(nn.Module):
         s_prior,
         valid=None,
         chunk_s_priors=None,
+        tier_tag_len=None,
     ):
         """Masks of a verify block of S tokens per request, one per kernel call (``chunks`` requests each).
 
@@ -888,6 +889,8 @@ class ErgoAttention(nn.Module):
         layers of a step.
         """
         tier_tag = "" if chunk_s_priors is None else ("_t_" + "_".join(map(str, chunk_s_priors)))
+        if tier_tag_len is not None:
+            tier_tag += f"_p{tier_tag_len}"
         key = f"{_DCP_MASK_KEY}_block_{S}_" + "_".join(map(str, chunks)) + ("_v" if valid is not None else "") + tier_tag
         cached = attn_metadata.get(key)
         if cached is not None:
@@ -1109,8 +1112,14 @@ class ErgoAttention(nn.Module):
         if rows or block:
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         chunk_s_priors: tuple[int, ...] | None = None
+        tier_tag_len: int | None = None
         if block_rows_global and verify_block_tiered_enabled():
             raw_widths = md.get("verify_chunk_widths")
+            tier_tag = md.get("verify_tier_tag")
+            if tier_tag is not None:
+                # Read the 1D shape so TorchDynamo (including portable guard filter) records
+                # a tensor-shape guard distinguishing each tier profile.
+                tier_tag_len = int(tier_tag.shape[0])
             if raw_widths is not None:
                 # Match TIERED_CHUNK_SIZE=8 chunking when dcp_row_chunks permits >= 8 blocks/call
                 # (e.g., K <= 3 with block_s=4 or small s_prior). Never exceed dcp_row_chunks's limit.
@@ -1121,10 +1130,11 @@ class ErgoAttention(nn.Module):
                 ):
                     chunks = [8] * len(raw_widths)
                 if len(raw_widths) == len(chunks):
+                    align = max(block_size, 128)
                     chunk_s_priors = tuple(
                         0
                         if int(w) <= 0
-                        else min(s_prior, ((int(w) // self.dcp_size) // block_size) * block_size)
+                        else min(s_prior, (((int(w) // self.dcp_size) + align - 1) // align) * align)
                         for w in raw_widths
                     )
         masks = None
@@ -1140,6 +1150,7 @@ class ErgoAttention(nn.Module):
                     pos_src, attn_metadata, chunks, B, S, block_size, s_prior,
                     valid=block_valid if block_rows else None,
                     chunk_s_priors=chunk_s_priors,
+                    tier_tag_len=tier_tag_len,
                 )
             elif flat:
                 pos_k, owner_k, bound = self._dcp_flat_state(positions, attn_metadata, B, S, block_size)

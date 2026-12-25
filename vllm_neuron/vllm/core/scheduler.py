@@ -2110,7 +2110,9 @@ class NeuronScheduler(Scheduler):
                         else 0.7 * prev_rate + 0.3 * obs_rate
                     )
 
-        if getattr(self, "interleave_itl_guard", False):
+        if getattr(self, "interleave_itl_guard", False) or getattr(
+            self, "_control_file", None
+        ):
             now_itl = self._clock()
             req_ids_itl = getattr(model_runner_output, "req_ids", None) or ()
             sampled_itl = getattr(model_runner_output, "sampled_token_ids", None) or ()

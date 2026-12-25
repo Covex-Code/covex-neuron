@@ -276,10 +276,10 @@ class DSparkRowsRunnerMixin:
         )
         tiered_profiles = (
             dspark_rows.tiered_profiles_for_bucket(num_blocks_est, int(ctx_bucket))
-            if (slot_needed_lens is not None and ctx_bucket is not None)
+            if (ctx_bucket is not None and (slot_needed_lens is not None or verify_chunk_widths is not None))
             else ()
         )
-        use_slot_lens = slot_needed_lens if tiered_profiles else None
+        use_slot_lens = slot_needed_lens if (slot_needed_lens is not None and tiered_profiles) else None
         bl = dspark_rows.build_block_layout(
             layout,
             self._rows_k(),
@@ -299,6 +299,15 @@ class DSparkRowsRunnerMixin:
             out["verify_block_req"] = torch.from_numpy(bl.block_req).to(device)
         if widths is not None:
             out["verify_chunk_widths"] = widths
+            # Shape-encoded 1D tag (1..len(profiles) bytes, distinct per profile and per
+            # KV group) so TorchDynamo (including VLLM_NEURON_PRECOMPILE_GUARD_FILTER=portable)
+            # and NEFF cache keys always distinguish every tier profile by input tensor shape.
+            prof_idx = (
+                tiered_profiles.index(widths) + 1
+                if widths in tiered_profiles
+                else 1
+            )
+            out["verify_tier_tag"] = torch.zeros(prof_idx, dtype=torch.int8, device=device)
         return out
 
     def _rows_block_tensors_for(

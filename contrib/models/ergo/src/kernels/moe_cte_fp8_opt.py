@@ -94,12 +94,13 @@ def fp8_cte_opt_sbuf_bytes(
         (2 * H) if use_b256 else H,
         (max_nb + 1) * Ih,
     )
+    ep_w = min(1024, Hh)
     y_part_w = max(
+        ep_w,
         hc128 // 2,
         0 if b256_in_pool else (hc256 if use_b256 else 0),
         hc512 if use_b512 else 0,
     )
-    ep_w = min(1024, Hh)
     g_row_w = max(ep_w, hc128 // 2)
     w_buf_cols = max(ug * Ih, dg * max_hc)
     scale_fp32_w = max(Ih, max_hc)
@@ -253,12 +254,13 @@ def ergo_moe_cte_fp8_opt_kernel(
         (2 * H) if use_b256 else H,
         (max_nb + 1) * Ih,
     )
+    ep_w = min(1024, Hh)
     y_part_w = max(
+        ep_w,
         hc128 // 2,
         0 if b256_in_pool else (hc256 if use_b256 else 0),
         hc512 if use_b512 else 0,
     )
-    ep_w = min(1024, Hh)
     g_row_w = max(ep_w, hc128 // 2)
 
     fp32_pool = nl.ndarray((P, fp32_pool_w), dtype=nl.float32, buffer=nl.sbuf)
@@ -475,7 +477,6 @@ def ergo_moe_cte_fp8_opt_kernel(
                 [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(nq)]
                 for _ in range(nb)
             ]
-        tp = nl.ndarray((P, P), dtype=bf, buffer=nl.psum)
 
         for b in range(NSU):
             if not full_x_gather:
@@ -514,6 +515,7 @@ def ergo_moe_cte_fp8_opt_kernel(
                     if persist_up_psum:
                         for jj in range(ug):
                             col0 = bx_base + (g * ug + jj) * P
+                            tp = nl.ndarray((P, P), dtype=bf, buffer=nl.psum)
                             nisa.nc_transpose(dst=tp, data=bf16_pool[0:P, col0 : col0 + P])
                             nisa.tensor_copy(dst=x_t, src=tp)
                             for q in range(nq):
@@ -527,6 +529,7 @@ def ergo_moe_cte_fp8_opt_kernel(
                         ps_up = [nl.ndarray((P, CT_N), dtype=nl.float32, buffer=nl.psum) for _ in range(nq)]
                         for jj in range(ug):
                             col0 = bx_base + (g * ug + jj) * P
+                            tp = nl.ndarray((P, P), dtype=bf, buffer=nl.psum)
                             nisa.nc_transpose(dst=tp, data=bf16_pool[0:P, col0 : col0 + P])
                             nisa.tensor_copy(dst=x_t, src=tp)
                             for q in range(nq):
@@ -560,6 +563,7 @@ def ergo_moe_cte_fp8_opt_kernel(
             nisa.activation(dst=hp, op=nl.relu, data=hp)
             nisa.activation(dst=h_tmp, op=nl.square, data=hp)
             for ti in range(IT):
+                tp = nl.ndarray((P, P), dtype=bf, buffer=nl.psum)
                 nisa.nc_transpose(dst=tp, data=h_tmp[0:P, ti * P : (ti + 1) * P])
                 nisa.tensor_copy(
                     dst=bf16_pool[0:P, bt * Ih + ti * P : bt * Ih + (ti + 1) * P],

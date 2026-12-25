@@ -363,8 +363,29 @@ def test_tiered_layout_sort_bijection_and_cache_stability(monkeypatch):
         assert set(warm_t.keys()) == set(live_t.keys())
         if padded_reqs == 8:
             assert "verify_chunk_widths" not in live_t
+            assert "verify_tier_tag" not in live_t
         else:
             assert "verify_chunk_widths" in live_t
+            assert "verify_tier_tag" in live_t
+            # Distinct tensor shape per tier profile (survives portable guard filter / NEFF keys)
+            tag_shapes = {
+                runner._rows_block_tensors(
+                    warm_lay,
+                    torch.device("cpu"),
+                    ctx_bucket=ctx,
+                    verify_chunk_widths=p,
+                )["verify_tier_tag"].shape
+                for p in profs
+            }
+            assert len(tag_shapes) == len(profs)
+            # Warmup and runtime emit the exact same verify_tier_tag shape for the same profile
+            matched_warm = runner._rows_block_tensors(
+                warm_lay,
+                torch.device("cpu"),
+                ctx_bucket=ctx,
+                verify_chunk_widths=live_t["verify_chunk_widths"],
+            )
+            assert matched_warm["verify_tier_tag"].shape == live_t["verify_tier_tag"].shape
             # Cache hit on small length bump inside the same coarse tier!
             live_lens_2 = [10032] * (padded_reqs - 2) + [0, 0]
             live_t_2 = runner._rows_block_tensors_for(

@@ -6573,7 +6573,11 @@ class NeuronModelRunner(
                 if attach_blocks:
                     slot_needed_lens = None
                     tiered_ctx_bucket = None
-                    if group_cp > 1 and self._rows_verify_block_tiered_enabled():
+                    if (
+                        group_cp >= 4
+                        and self._rows_verify_block_tiered_enabled()
+                        and self.neuron_config.decode_context_length_buckets is not None
+                    ):
                         tiered_ctx_bucket = (
                             int(blk_table_tensor.shape[1]) * block_size * group_cp
                         )
@@ -6837,11 +6841,12 @@ class NeuronModelRunner(
                         self._rows_block_tensors(
                             rows_layout,
                             device,
+                            ctx_bucket=(ctx_bucket if group_cp >= 4 else None),
                             verify_chunk_widths=(
-                                verify_chunk_widths if group_cp > 1 else None
+                                verify_chunk_widths if group_cp >= 4 else None
                             ),
                             force_block_req=bool(
-                                group_cp > 1 and verify_chunk_widths is not None
+                                group_cp >= 4 and verify_chunk_widths is not None
                             ),
                         )
                     )
