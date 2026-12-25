@@ -5,21 +5,27 @@ Without the switch a verify step has ``bucket x (K + 1)`` rows: every request dr
 verify graph has a fixed number of rows (one graph per entry of the list, for example ``32,64,128``), and the
 scheduler shares those rows among the running requests each step:
 
-* the rows of a step are the live requests' rows, one row for each padding request of the request bucket, and
-  padding after them; the graph takes the smallest listed row count that holds them;
+* the rows of a step are the live requests' rows, one row for each padding request of the request bucket (or one
+  shared tail padding row when ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1``), and padding after them; the graph takes
+  the smallest listed row count that holds them;
 * every request gets the same number of drafts while they fit; when they do not, the requests whose last block
   was fully accepted come first, and a request left without drafts decodes plain in the same step;
+* with ``VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1``, :func:`plan_step_confidence` allocates rows by cumulative
+  draft survival probability weighted by P90-ITL priority and downshifts graphs when tail rows are low-yield;
 * when no request would get a draft (more requests than rows), the step is the plain decode step.
 
-This module holds the pure parts: parsing, the sharing rule, the list of graphs a server can reach, and the
-index arrays of one step. The scheduler (``vllm_neuron/vllm/core/scheduler.py``) cuts each request's drafts with
-:func:`plan_step`; the runner builds the step with :func:`build_layout`.
+This module holds the pure parts: parsing, the sharing rule, the list of graphs a server can reach, the index
+arrays of one step, and the grouped-block packing (:func:`build_block_layout`) for
+``VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS=1``. The scheduler (``vllm_neuron/vllm/core/scheduler.py``) cuts each
+request's drafts with :func:`plan_step` or :func:`plan_step_confidence`; the runner builds the step with
+:func:`build_layout`.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -28,6 +34,30 @@ import numpy as np
 MAX_ROWS = 128
 
 ENV = "VLLM_NEURON_DSPARK_ROWS"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def is_share_pad_enabled(environ=None) -> bool:
+    """Whether ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1`` is enabled (default off)."""
+    env = os.environ if environ is None else environ
+    return str(env.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")).strip().lower() in _TRUTHY
+
+
+def is_confidence_adaptive_enabled(environ=None) -> bool:
+    """Whether ``VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1`` is enabled (default off)."""
+    env = os.environ if environ is None else environ
+    return str(env.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")).strip().lower() in _TRUTHY
+
+
+def confidence_min_prob(environ=None) -> float:
+    """Minimum cumulative survival probability kept by confidence-adaptive verify (default 0.15)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_DSPARK_CONF_MIN_PROB", "0.15")).strip()
+    try:
+        val = float(raw) if raw else 0.15
+    except ValueError:
+        val = 0.15
+    return min(0.99, max(0.0, val))
 
 
 def parse_rows(text: str) -> tuple[int, ...]:
@@ -143,6 +173,7 @@ def plan_step(
     graphs: Sequence[int],
     buckets: Sequence[int],
     rank: Sequence[int] | None = None,
+    share_pad_row: bool = False,
 ) -> RowPlan | None:
     """Plan a verify step: how many drafts each request takes, and which graph runs it. None = plain decode step.
 
@@ -150,9 +181,10 @@ def plan_step(
     use, ``graphs`` the listed row counts, ``buckets`` the request buckets, ``rank`` the request indices best first
     (default: in order; the best are the requests whose last block was fully accepted).
 
-    The rows of the step are one per live request plus its drafts, one per padding request of the bucket, and
-    padding up to the graph. The graph is the smallest listed row count that holds every wanted draft; when even
-    the largest cannot, the requests share the rows of the largest (:func:`share_rows`).
+    The rows of the step are one per live request plus its drafts, one per padding request of the bucket (or one
+    shared tail row when ``share_pad_row=True``), and padding up to the graph. The graph is the smallest listed
+    row count that holds every wanted draft; when even the largest cannot, the requests share the rows of the
+    largest (:func:`share_rows`).
 
     Example (graphs 32, 64, 128; K = 7; buckets 1, 2, 4, 8, 16, 32):
         >>> g, b = (32, 64, 128), (1, 2, 4, 8, 16, 32)
@@ -169,7 +201,7 @@ def plan_step(
     if n == 0 or not graphs:
         return None
     padded = padded_requests(n, buckets)
-    pad_rows = padded - n
+    pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
     caps = [min(k, max(0, int(a))) for a in avail]
     if sum(caps) == 0:
         return None
@@ -191,12 +223,193 @@ def plan_step(
     return RowPlan(graph, padded, tuple(drafts))
 
 
-def reachable_graphs(k: int, graphs: Sequence[int], buckets: Sequence[int], max_num_seqs: int) -> list[tuple[int, int]]:
+def survival_probs(cap: int, conf: Sequence[float] | None) -> list[float]:
+    """Cumulative draft survival probabilities ``S_j = prod_{m <= j} clamp(c_m, 0.01, 0.99)``.
+
+    When ``conf`` is ``None`` or empty (first step before a request has a confidence output),
+    falls back to a neutral geometric decay ``0.75 ** (j + 1)``.
+    """
+    cap = max(0, int(cap))
+    if cap == 0:
+        return []
+    if not conf:
+        p = 1.0
+        out: list[float] = []
+        for _ in range(cap):
+            p *= 0.75
+            out.append(p)
+        return out
+    p = 1.0
+    out = []
+    last_c = 0.75
+    for j in range(cap):
+        c = float(conf[j]) if j < len(conf) else last_c
+        if not np.isfinite(c):
+            c = 0.5
+        c = min(0.99, max(0.01, c))
+        last_c = c
+        p *= c
+        out.append(p)
+    return out
+
+
+def allocate_confidence_rows(
+    caps: Sequence[int],
+    survivals: Sequence[Sequence[float]],
+    free: int,
+    itl_weights: Sequence[float] | None = None,
+) -> list[int]:
+    """Exact greedy max-marginal-gain draft allocation across requests.
+
+    Maximizes ``sum_i w_i * sum_{j < d_i} S_{i,j}`` subject to ``sum_i d_i <= free`` and
+    ``0 <= d_i <= caps[i]``. Because ``S_{i,j}`` is non-increasing in ``j``, greedy selection
+    of the highest weighted marginal survival gain is globally optimal.
+    """
+    n = len(caps)
+    free = max(0, int(free))
+    out = [0] * n
+    if n == 0 or free == 0:
+        return out
+    weights = [max(0.01, float(w)) for w in itl_weights] if itl_weights is not None else [1.0] * n
+    budget = min(free, sum(max(0, int(c)) for c in caps))
+    for _ in range(budget):
+        best_i = -1
+        best_key = (-1.0, 0, 0)
+        for i in range(n):
+            d = out[i]
+            if d >= caps[i]:
+                continue
+            gain = weights[i] * float(survivals[i][d])
+            key = (gain, -d, -i)
+            if key > best_key:
+                best_key = key
+                best_i = i
+        if best_i < 0:
+            break
+        out[best_i] += 1
+    return out
+
+
+def plan_step_confidence(
+    avail: Sequence[int],
+    confidences: Sequence[Sequence[float] | None],
+    k: int,
+    graphs: Sequence[int],
+    buckets: Sequence[int],
+    *,
+    itl_weights: Sequence[float] | None = None,
+    graph_costs: Mapping[int, float] | None = None,
+    min_prob: float = 0.15,
+    share_pad_row: bool = False,
+) -> RowPlan | None:
+    """CoRe-Draft confidence-adaptive verify planner over ``VLLM_NEURON_DSPARK_ROWS``.
+
+    Uses per-token cumulative survival probabilities ``S_{i,j}`` from DSpark's confidence head
+    (weighted by P90-ITL priority ``itl_weights``) to:
+      1. Prune low-probability tail drafts with ``S_{i,j} < min_prob``;
+      2. Allocate verify rows to maximize expected weighted accepted tokens for each candidate graph ``g``;
+      3. Select the graph ``g`` maximizing expected weighted tokens per unit step latency
+         ``R(g) / C(g)`` (downshifting e.g. 128->64 or 64->32 when extra tail rows are low-yield).
+
+    Composes directly with ``VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS=1`` (compact ``RowLayout`` packed by
+    :func:`build_block_layout`) and ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1``.
+    """
+    n = len(avail)
+    if n == 0 or not graphs:
+        return None
+    padded = padded_requests(n, buckets)
+    caps = [min(k, max(0, int(a))) for a in avail]
+    if sum(caps) == 0:
+        return None
+    weights = [max(0.01, float(w)) for w in itl_weights] if itl_weights is not None else [1.0] * n
+    thresh = min(0.99, max(0.0, float(min_prob)))
+
+    survivals: list[list[float]] = []
+    eff_caps: list[int] = []
+    for i in range(n):
+        c_vec = confidences[i] if i < len(confidences) else None
+        s_vec = survival_probs(caps[i], c_vec)
+        survivals.append(s_vec)
+        ec = 0
+        for p in s_vec:
+            if p >= thresh:
+                ec += 1
+            else:
+                break
+        eff_caps.append(ec)
+
+    if sum(eff_caps) == 0:
+        return None
+
+    pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
+    feasible_graphs = [g for g in graphs if (g - pad_rows - n) >= 1]
+    if not feasible_graphs:
+        return None
+
+    # Dimensionless latency prior (~6% per 32 verify rows). When graph_costs has measured
+    # latencies (e.g. seconds) for only a subset of candidate graphs, anchor unobserved
+    # graphs onto the SAME unit scale instead of mixing measured seconds (e.g. 0.17s) with
+    # unitless fallback costs (e.g. 1.32), which would permanently lock onto the first
+    # observed smaller graph.
+    def _prior_cost(g_val: int) -> float:
+        return 1.0 + 0.002 * float(g_val)
+
+    observed: dict[int, float] = {}
+    if graph_costs is not None:
+        for g in feasible_graphs:
+            val = graph_costs.get(g)
+            if val is not None and float(val) > 0.0:
+                observed[g] = float(val)
+
+    if observed:
+        ratios = sorted(observed[g] / _prior_cost(g) for g in observed)
+        anchor_scale = ratios[len(ratios) // 2]
+    else:
+        anchor_scale = 1.0
+
+    best_plan: RowPlan | None = None
+    best_rate = -1.0
+    prev_cost = 0.0
+
+    for g in feasible_graphs:
+        raw_cost = observed[g] if g in observed else anchor_scale * _prior_cost(g)
+        # Keep candidate graph costs strictly non-decreasing so noisy timing EMAs never prefer a
+        # larger graph for identical draft counts.
+        cost = max(raw_cost, prev_cost * 1.01) if prev_cost > 0.0 else raw_cost
+        prev_cost = cost
+
+        free = g - pad_rows - n
+        drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
+        if sum(drafts) == 0:
+            continue
+
+        reward = sum(
+            weights[i] * (1.0 + sum(survivals[i][: drafts[i]]))
+            for i in range(n)
+        )
+        rate = reward / cost
+        if rate > best_rate:
+            best_rate = rate
+            best_plan = RowPlan(g, padded, tuple(drafts))
+
+        if all(drafts[i] >= eff_caps[i] for i in range(n)):
+            break
+
+    return best_plan
+
+
+def reachable_graphs(
+    k: int,
+    graphs: Sequence[int],
+    buckets: Sequence[int],
+    max_num_seqs: int,
+    share_pad_row: bool = False,
+) -> list[tuple[int, int]]:
     """Every ``(request bucket, graph rows)`` pair a verify step can take: what the warm-up compiles.
 
     A step with ``n`` live requests has between ``n + 1`` (one draft) and ``min(n * (K + 1), budget)`` rows, plus
-    the padding requests' rows; the graphs it can take are the listed row counts from the smallest that holds the
-    first to the smallest that holds the last.
+    the padding requests' rows (or 1 shared row when ``share_pad_row=True``); the graphs it can take are the
+    listed row counts from the smallest that holds the first to the smallest that holds the last.
 
     Example:
         >>> reachable_graphs(7, (32, 64, 128), (1, 2, 4, 8, 16, 32), 32)
@@ -208,7 +421,7 @@ def reachable_graphs(k: int, graphs: Sequence[int], buckets: Sequence[int], max_
     top = graphs[-1]
     for n in range(1, max_num_seqs + 1):
         padded = padded_requests(n, buckets)
-        pad_rows = padded - n
+        pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
         lo = n + 1 + pad_rows
         hi = min(n * (k + 1) + pad_rows, top)
         if lo > hi:
@@ -228,8 +441,10 @@ class RowLayout:
     ``num_draft`` [padded_reqs]: drafts of each slot (0 for padding slots).
     ``cu_draft`` / ``cu_sampled`` [padded_reqs]: running totals of drafts and of ``drafts + 1``.
     ``bonus`` [padded_reqs]: the row of each slot's last sampled token.
-    ``target`` [graph_rows - padded_reqs]: the row of each draft's target token (padding entries name row 0).
+    ``target`` [graph_rows - padded_reqs] (or ``[graph_rows - 1]`` when ``share_pad_row=True``): the row of each
+        draft's target token (padding entries name row 0).
     ``live_rows``: rows of the live requests; the rest are the padding slots' rows and padding.
+    ``share_pad_row``: whether all padding slots share the single tail padding row ``graph_rows - 1``.
     """
 
     graph_rows: int
@@ -241,6 +456,7 @@ class RowLayout:
     bonus: np.ndarray
     target: np.ndarray
     live_rows: int
+    share_pad_row: bool = False
 
     def draft_source_indices(self, k: int) -> np.ndarray:
         """Flat gather indices ``[graph_rows]`` int64 into a ``[padded_reqs, 1 + k]`` draft tensor.
@@ -251,19 +467,27 @@ class RowLayout:
         stride = 1 + int(k)
         src = np.zeros(self.graph_rows, dtype=np.int64)
         pos = 0
+        limit = self.live_rows if self.share_pad_row else self.graph_rows
         for i in range(self.padded_reqs):
             cnt = int(self.num_draft[i]) + 1
+            if pos + cnt > limit:
+                break
             src[pos : pos + cnt] = i * stride + np.arange(cnt, dtype=np.int64)
             pos += cnt
         return src
 
 
-def build_layout(drafts: Sequence[int], padded_reqs: int, graph_rows: int) -> RowLayout:
+def build_layout(
+    drafts: Sequence[int],
+    padded_reqs: int,
+    graph_rows: int,
+    share_pad_row: bool = False,
+) -> RowLayout:
     """Index arrays of a step whose live requests hold ``drafts[i]`` drafts each, on a graph of ``graph_rows``.
 
     Rows run request after request (a request's rows are its anchor and its drafts), then one row for each padding
-    slot, then padding rows. Every row is sampled, so the sampler sees ``graph_rows`` rows, and the rejection
-    sampler gets one slot per bucket entry.
+    slot (or one shared tail row ``graph_rows - 1`` when ``share_pad_row=True``), then padding rows. Every row is
+    sampled, so the sampler sees ``graph_rows`` rows, and the rejection sampler gets one slot per bucket entry.
 
     Raises:
         ValueError: The rows do not fit the graph.
@@ -283,23 +507,48 @@ def build_layout(drafts: Sequence[int], padded_reqs: int, graph_rows: int) -> Ro
     num_draft = np.zeros(padded_reqs, dtype=np.int64)
     num_draft[:n] = np.asarray(drafts, dtype=np.int64)
     counts = num_draft + 1  # one row for a padding slot too
-    total = int(counts.sum())
-    if total > graph_rows:
-        raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
-    live = n + int(num_draft.sum())
-    row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
-    row_req[:total] = np.repeat(np.arange(padded_reqs, dtype=np.int32), counts)
     cu_draft = np.cumsum(num_draft)
     cu_sampled = np.cumsum(counts)
-    bonus = cu_sampled - 1
-    target = np.zeros(max(graph_rows - padded_reqs, 0), dtype=np.int64)
+    if share_pad_row:
+        cu_sampled = np.minimum(cu_sampled, graph_rows)
+    live = n + int(num_draft.sum())
+    if share_pad_row:
+        pad_rows = 1 if n < padded_reqs else 0
+        total = live + pad_rows
+        if total > graph_rows:
+            raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
+        row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
+        row_req[:live] = np.repeat(np.arange(n, dtype=np.int32), counts[:n])
+        bonus = np.full(padded_reqs, graph_rows - 1, dtype=np.int64)
+        bonus[:n] = cu_sampled[:n] - 1
+        target_len = max(graph_rows - 1, 0)
+    else:
+        total = int(counts.sum())
+        if total > graph_rows:
+            raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
+        row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
+        row_req[:total] = np.repeat(np.arange(padded_reqs, dtype=np.int32), counts)
+        bonus = cu_sampled - 1
+        target_len = max(graph_rows - padded_reqs, 0)
+    target = np.zeros(target_len, dtype=np.int64)
     t = 0
     for i in range(n):
         d = int(num_draft[i])
         start = int(cu_sampled[i]) - d - 1
         target[t : t + d] = np.arange(start, start + d)
         t += d
-    return RowLayout(graph_rows, padded_reqs, row_req, num_draft, cu_draft, cu_sampled, bonus, target, live)
+    return RowLayout(
+        graph_rows,
+        padded_reqs,
+        row_req,
+        num_draft,
+        cu_draft,
+        cu_sampled,
+        bonus,
+        target,
+        live,
+        share_pad_row=share_pad_row,
+    )
 
 
 def validate_config(vllm_config) -> bool:
@@ -333,6 +582,113 @@ def validate_config(vllm_config) -> bool:
 
 # Maximum active query tokens per request supported by nkilib attention_block_tkg.
 VERIFY_BLOCK_MAX_S = 8
+# Request-block chunk width for length-stratified tiered global DCP verify (matches dcp_row_chunks).
+TIERED_CHUNK_SIZE = 8
+# Coarse sequence-length tier boundaries (global tokens) for stable block-sort caching.
+TIERED_BOUNDARIES = (0, 65536, 131072, 262144)
+
+
+def tiered_profiles_for_bucket(
+    num_blocks: int, ctx_bucket: int
+) -> tuple[tuple[int, ...], ...]:
+    """Return the small static menu of per-chunk global context-width profiles for
+    ``(num_blocks, ctx_bucket)`` under ``VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED=1``.
+
+    Only applies when ``num_blocks >= 16`` and divisible by ``TIERED_CHUNK_SIZE`` (8) and
+    ``ctx_bucket >= 131072``. Every profile has length ``num_blocks // 8``, ascending widths
+    in ``{0, 65536, 131072, 262144, ctx_bucket}`` with ``max(profile) == ctx_bucket`` (so
+    each profile belongs uniquely to ``ctx_bucket``'s ``block_table_tensor`` width), and the
+    final entry is always the uniform fallback ``(ctx_bucket,) * n_chunks``.
+    """
+    if (
+        num_blocks < 2 * TIERED_CHUNK_SIZE
+        or num_blocks % TIERED_CHUNK_SIZE != 0
+        or ctx_bucket < 131072
+    ):
+        return ()
+    n_chunks = num_blocks // TIERED_CHUNK_SIZE
+    full = (int(ctx_bucket),) * n_chunks
+    if n_chunks == 2:
+        raw = [
+            (0, ctx_bucket),
+            (131072, ctx_bucket) if ctx_bucket > 131072 else (65536, ctx_bucket),
+            full,
+        ]
+    elif n_chunks == 3:
+        if ctx_bucket >= 524288:
+            raw = [
+                (0, 131072, ctx_bucket),
+                (131072, 262144, ctx_bucket),
+                full,
+            ]
+        elif ctx_bucket >= 262144:
+            raw = [
+                (0, 131072, ctx_bucket),
+                (131072, 131072, ctx_bucket),
+                full,
+            ]
+        else:
+            raw = [(0, 65536, ctx_bucket), full]
+    elif n_chunks == 4:
+        if ctx_bucket >= 524288:
+            raw = [
+                (0, 131072, 262144, ctx_bucket),
+                (65536, 131072, 262144, ctx_bucket),
+                (131072, 262144, ctx_bucket, ctx_bucket),
+                full,
+            ]
+        elif ctx_bucket >= 262144:
+            raw = [
+                (0, 131072, 262144, ctx_bucket),
+                (65536, 131072, 262144, ctx_bucket),
+                full,
+            ]
+        else:
+            raw = [(0, 65536, ctx_bucket, ctx_bucket), full]
+    else:
+        raw = [
+            (0,) * (n_chunks - 2) + (min(131072, ctx_bucket), ctx_bucket),
+            full,
+        ]
+    # Deduplicate while preserving order and guaranteeing every entry <= ctx_bucket.
+    out: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for prof in raw:
+        norm = tuple(min(int(w), int(ctx_bucket)) for w in prof)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def select_tier_profile(
+    chunk_max_lens: Sequence[int],
+    profiles: Sequence[tuple[int, ...]],
+) -> tuple[int, ...]:
+    """Select the minimum-total-width profile from ``profiles`` whose per-chunk capacities
+    cover every chunk's required length ``chunk_max_lens[c] <= profile[c]``."""
+    if not profiles:
+        return ()
+    best: tuple[int, ...] | None = None
+    best_sum: int | None = None
+    for prof in profiles:
+        if len(prof) != len(chunk_max_lens):
+            continue
+        if all(int(m) <= int(w) for m, w in zip(chunk_max_lens, prof)):
+            s = sum(prof)
+            if best_sum is None or s < best_sum:
+                best_sum = s
+                best = prof
+    return best if best is not None else profiles[-1]
+
+
+def coarse_tier_rank(needed_len: int, boundaries: Sequence[int] = TIERED_BOUNDARIES) -> int:
+    """Map a required context length (0 for padding) to its coarse tier index for stable sorting."""
+    val = max(0, int(needed_len))
+    for rank, bound in enumerate(boundaries):
+        if val <= bound:
+            return rank
+    return len(boundaries)
 
 
 def block_geometry(
@@ -340,11 +696,12 @@ def block_geometry(
     graph_rows: int,
     k: int,
     max_s: int = VERIFY_BLOCK_MAX_S,
+    share_pad_row: bool = False,
 ) -> tuple[int, int]:
     """Fixed ``(num_blocks, block_s)`` for grouped-block DCP verify on ``(padded_reqs, graph_rows)``.
 
-    Depends only on ``(padded_reqs, graph_rows, k)`` so warmup and every runtime step on the
-    same row graph keep identical static tensor shapes.
+    Depends only on ``(padded_reqs, graph_rows, k, share_pad_row)`` so warmup and every runtime step
+    on the same row graph keep identical static tensor shapes.
 
     ``block_s`` rounds up to a power of two in ``{2, 4, 8}`` (capped at ``max_s``) so
     ``q_heads * block_s`` divides ``P_MAX`` (128) cleanly on DCP=8. Every request slot of
@@ -358,9 +715,10 @@ def block_geometry(
         )
     raw_s = min(max(int(k) + 1, 2), int(max_s))
     block_s = 2 if raw_s <= 2 else (4 if raw_s <= 4 else min(8, int(max_s)))
+    extra_budget = max(0, graph_rows - 1) if share_pad_row else max(0, graph_rows - padded_reqs)
     extra = min(
         padded_reqs * (int(k) // block_s),
-        max(0, graph_rows - padded_reqs) // block_s,
+        extra_budget // block_s,
     )
     return padded_reqs + extra, block_s
 
@@ -380,16 +738,33 @@ class RowBlockLayout:
     block_src: np.ndarray    # [num_blocks * block_s] int64 into [graph_rows]
     block_valid: np.ndarray  # [num_blocks, block_s] float32 (1.0 live, 0.0 masked)
     block_dst: np.ndarray    # [graph_rows] int64 into [num_blocks * block_s]
+    chunk_max_lens: tuple[int, ...] = ()
 
 
 def build_block_layout(
     layout: RowLayout,
     k: int,
     max_s: int = VERIFY_BLOCK_MAX_S,
+    slot_needed_lens: Sequence[int] | None = None,
+    tier_boundaries: Sequence[int] = TIERED_BOUNDARIES,
 ) -> RowBlockLayout:
-    """Pack a ``RowLayout`` into fixed-shape ``[num_blocks, block_s]`` request-aligned blocks."""
+    """Pack a ``RowLayout`` into fixed-shape ``[num_blocks, block_s]`` request-aligned blocks.
+
+    Supports both stock per-slot padding (``share_pad_row=False``) and shared tail padding
+    (``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1``): when ``share_pad_row=True``, all padding slots map
+    to masked blocks pointing at ``graph_rows - 1`` with ``block_valid == 0.0`` while live requests
+    keep their full contiguous rows packed into ``[num_blocks, block_s]``.
+
+    When ``slot_needed_lens`` (length ``padded_reqs``, 0 for padding slots) is provided, blocks are
+    stable-sorted ascending by coarse length tier so all-padding blocks land in the leading
+    8-block chunks and short requests separate from long requests, populating ``chunk_max_lens``.
+    """
     num_blocks, block_s = block_geometry(
-        layout.padded_reqs, layout.graph_rows, k, max_s=max_s
+        layout.padded_reqs,
+        layout.graph_rows,
+        k,
+        max_s=max_s,
+        share_pad_row=layout.share_pad_row,
     )
     block_req = np.full(num_blocks, layout.padded_reqs - 1, dtype=np.int64)
     block_src = np.zeros(num_blocks * block_s, dtype=np.int64)
@@ -397,9 +772,22 @@ def build_block_layout(
     block_dst = np.zeros(layout.graph_rows, dtype=np.int64)
 
     m = 0
+    pos = 0
     for i in range(layout.padded_reqs):
         cnt = int(layout.num_draft[i]) + 1
-        start = int(layout.cu_sampled[i]) - cnt
+        if layout.share_pad_row and pos >= layout.live_rows:
+            if m >= num_blocks:
+                raise ValueError(
+                    f"row layout (padded_reqs={layout.padded_reqs}, graph_rows={layout.graph_rows}, "
+                    f"k={k}, share_pad_row=True) exceeded num_blocks={num_blocks}"
+                )
+            block_req[m] = i
+            block_src[m * block_s] = layout.graph_rows - 1
+            block_valid[m, 0] = 0.0
+            m += 1
+            continue
+        start = pos
+        pos += cnt
         off = 0
         while off < cnt:
             if m >= num_blocks:
@@ -418,7 +806,40 @@ def build_block_layout(
             m += 1
             off += take
 
-    total = int(layout.cu_sampled[-1]) if layout.padded_reqs > 0 else 0
+    chunk_max_lens: tuple[int, ...] = ()
+    if slot_needed_lens is not None:
+        if len(slot_needed_lens) != layout.padded_reqs:
+            raise ValueError(
+                f"slot_needed_lens len {len(slot_needed_lens)} != padded_reqs {layout.padded_reqs}"
+            )
+        block_lens = [
+            int(slot_needed_lens[int(block_req[b])]) if float(block_valid[b].sum()) > 0.0 else 0
+            for b in range(num_blocks)
+        ]
+        order = sorted(
+            range(num_blocks),
+            key=lambda b: (coarse_tier_rank(block_lens[b], tier_boundaries), b),
+        )
+        inv_order = [0] * num_blocks
+        for new_b, old_b in enumerate(order):
+            inv_order[old_b] = new_b
+        order_arr = np.asarray(order, dtype=np.int64)
+        block_req = block_req[order_arr].copy()
+        block_src = block_src.reshape(num_blocks, block_s)[order_arr].reshape(-1).copy()
+        block_valid = block_valid[order_arr].copy()
+        sorted_lens = [block_lens[b] for b in order]
+        # Remap every block_dst entry from old_block * block_s + lane -> new_block * block_s + lane.
+        old_blk = block_dst // block_s
+        lane = block_dst % block_s
+        inv_arr = np.asarray(inv_order, dtype=np.int64)
+        block_dst = inv_arr[old_blk] * block_s + lane
+        if num_blocks % TIERED_CHUNK_SIZE == 0:
+            chunk_max_lens = tuple(
+                max(sorted_lens[c : c + TIERED_CHUNK_SIZE])
+                for c in range(0, num_blocks, TIERED_CHUNK_SIZE)
+            )
+
+    total = layout.live_rows if layout.share_pad_row else (int(layout.cu_sampled[-1]) if layout.padded_reqs > 0 else 0)
     if total < layout.graph_rows:
         flat_valid = block_valid.reshape(-1)
         zero_slots = np.flatnonzero(flat_valid == 0.0)
@@ -432,4 +853,5 @@ def build_block_layout(
         block_src=block_src,
         block_valid=block_valid,
         block_dst=block_dst,
+        chunk_max_lens=chunk_max_lens,
     )

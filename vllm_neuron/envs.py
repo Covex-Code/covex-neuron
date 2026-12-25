@@ -53,6 +53,13 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
     VLLM_NEURON_WAITING_SKIP_S: Optional[str] = None
     VLLM_NEURON_PREFILL_PASS_TOKENS: Optional[str] = None
+    # Per-request projected-ITL interleave guard + risk-gated prefill sub-chunking.
+    # Default off (0); host-only scheduler options (hot-toggleable via control file).
+    VLLM_NEURON_INTERLEAVE_ITL_GUARD: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -191,6 +198,20 @@ if TYPE_CHECKING:
     # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
     # filled). Same math on the same BF16 ring.
     VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # 1 = split DSpark NKI ring attention tiles across both LNC=2 NeuronCores (even/odd tiles + SBUF sendrecv
+    # online-softmax merge) instead of running both cores redundantly. Requires VLLM_NEURON_DSPARK_RING_KERNEL=1
+    # and LNC=2. Default 0 preserves the existing single-core-write kernel.
+    VLLM_NEURON_DSPARK_RING_LNC2: int = 0
+    # 1 = keep finished requests' DSpark KV rings warm in an LRU pool keyed by deterministic prompt-prefix
+    # hashes so multi-turn prefix-cache hits inherit the parent turn's warm 32K draft ring instead of wiping it.
+    # Default 0 preserves FIFO slot allocation and unconditional free_slot().
+    VLLM_NEURON_DSPARK_RING_PREFIX_CACHE: int = 0
+    # Optional extra standby HBM ring slots for VLLM_NEURON_DSPARK_RING_PREFIX_CACHE=1 (0 = reuse max_num_seqs
+    # slots with zero extra HBM). Accounted in backbone.ring_bytes() for KV budget sizing.
+    VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS: int = 0
+    # Optional Host-RAM warm DSpark ring cache capacity in slots (0 = off; lives in CPU RAM with zero HBM cost).
+    # Requires VLLM_NEURON_DSPARK_RING_PREFIX_CACHE=1.
+    VLLM_NEURON_DSPARK_RING_HOST_SLOTS: int = 0
     # 1 = each ring slot lives on one group of ranks instead of all of them. With more ranks than draft KV heads
     # (64 ranks, 8 heads) every KV head is replicated on ranks / heads = 8 ranks, and so was its whole ring. Now a
     # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
@@ -206,6 +227,15 @@ if TYPE_CHECKING:
     # graph for each. The scheduler shares the rows among the running requests each step instead of every request
     # drafting K. Empty = off (bucket x (K + 1) rows). Replaces VLLM_NEURON_DSPARK_K_TABLE (the two do not combine).
     VLLM_NEURON_DSPARK_ROWS: str = ""
+    # 1 = map all padding slots in a VLLM_NEURON_DSPARK_ROWS verify graph to one shared tail padding row
+    # (graph_rows - 1), reclaiming up to (padded_reqs - n_running - 1) draft rows per step. Default 0.
+    VLLM_NEURON_DSPARK_ROWS_SHARE_PAD: int = 0
+    # 1 = enable DSpark's shipped confidence_head.proj and CoRe-Draft confidence-adaptive verify row/graph
+    # allocation with P90-ITL priority weighting under VLLM_NEURON_DSPARK_ROWS. Default 0.
+    VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE: int = 0
+    # Minimum cumulative survival probability kept by VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1 before pruning
+    # low-yield tail drafts (float in [0.0, 0.99], default 0.15).
+    VLLM_NEURON_DSPARK_CONF_MIN_PROB: float = 0.15
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -457,6 +487,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
     ),
+    "VLLM_NEURON_DSPARK_RING_LNC2": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_LNC2", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_PREFIX_CACHE": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_PREFIX_CACHE", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_HOST_SLOTS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_HOST_SLOTS", "0")
+    ),
     "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
     ),
@@ -465,6 +507,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
     "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
+    "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")
+    ),
+    "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")
+    ),
+    "VLLM_NEURON_DSPARK_CONF_MIN_PROB": lambda: float(
+        os.getenv("VLLM_NEURON_DSPARK_CONF_MIN_PROB", "0.15")
+    ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),
@@ -513,6 +564,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens may run between the chunks of a longer prompt (default 0: off).
     "VLLM_NEURON_PREFILL_PASS_TOKENS": lambda: os.getenv(
         "VLLM_NEURON_PREFILL_PASS_TOKENS"
+    ),
+    # Opportunity-yielding projected-ITL interleave guard + risk-gated prefill sub-chunking (off by default).
+    "VLLM_NEURON_INTERLEAVE_ITL_GUARD": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_ITL_GUARD"
+    ),
+    "VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL"
+    ),
+    "VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS"
+    ),
+    "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS"
+    ),
+    "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY"
     ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"

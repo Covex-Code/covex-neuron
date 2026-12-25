@@ -292,7 +292,10 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_EXPERTS_MXFP4",
         "VLLM_NEURON_ERGO_MXFP4_POST_SCALE",
         "VLLM_NEURON_ERGO_MXFP4_CTE_OPT",
+        "VLLM_NEURON_ERGO_FP8_CTE_OPT",
         "VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS",
+        "VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA",
+        "VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED",
         "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
         "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
         "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
@@ -408,6 +411,19 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_RING_LNC2", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_RING_LNC2"] = "1"
+    if (
+        int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
+        and getattr(spec, "method", None) == "dspark"
+    ):
+        switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = os.environ[
+            "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"
+        ].strip()
     if switches:  # absent when unset, so the default fingerprint does not change
         inputs["model_switches"] = switches
     return inputs

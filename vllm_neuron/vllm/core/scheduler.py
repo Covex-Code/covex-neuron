@@ -425,6 +425,9 @@ class NeuronScheduler(Scheduler):
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
         self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
+        self._rows_graph_time_ema: dict[tuple[int, int], float] = {}
+        self._pending_step_rows_graph: dict[int, tuple[int, int]] = {}
+        self._last_planned_rows_graph: tuple[int, int] | None = None
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -589,6 +592,27 @@ class NeuronScheduler(Scheduler):
             "waiting_order_boost": _scheduler_option(
                 neuron_config, "waiting_order_boost", 1000.0
             ),
+            # interleave_itl_guard: opt-in (default False) per-request projected-ITL
+            # closed-loop interleave controller with opportunity-yielding (yield early
+            # when no active decode would cross target), risk-deferring (hold up to
+            # interleave_max_decode_steps when a young OSL<=guard_osl request would
+            # cross target), P25 acceptance-length sizing, and optional risk-gated
+            # prefill sub-chunking (interleave_subchunk_tokens, e.g. 512 or 1024).
+            "interleave_itl_guard": _scheduler_option(
+                neuron_config, "interleave_itl_guard", False
+            ),
+            "interleave_itl_guard_osl": _scheduler_option(
+                neuron_config, "interleave_itl_guard_osl", 200
+            ),
+            "interleave_max_decode_steps": _scheduler_option(
+                neuron_config, "interleave_max_decode_steps", 24
+            ),
+            "interleave_subchunk_tokens": _scheduler_option(
+                neuron_config, "interleave_subchunk_tokens", 0
+            ),
+            "interleave_min_decode_concurrency": _scheduler_option(
+                neuron_config, "interleave_min_decode_concurrency", 1
+            ),
         }
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
@@ -634,10 +658,13 @@ class NeuronScheduler(Scheduler):
         self.max_decode_steps_per_prefill = 16
         # EMA (weight 0.2 on the new value) of measured step seconds per kind.
         self._step_time_ema: dict[str, float] = {}
+        # Per-prefill-bucket EMA of measured prefill step seconds (used by interleave_itl_guard).
+        self._prefill_bucket_time_ema: dict[int, float] = {}
         # Tokens a request gets from one decode step (1 without drafts), averaged.
         self._decode_tokens_ema: float | None = None
-        # id(SchedulerOutput) -> (kind, time it was scheduled), until its output.
-        self._pending_step_kinds: dict[int, tuple[str, float]] = {}
+        # id(SchedulerOutput) -> (kind, time it was scheduled, prefill_bucket), until its output.
+        self._pending_step_kinds: dict[int, tuple[str, float, int]] = {}
+        self._subchunk_warned: bool = False
         self._last_output_time: float | None = None
         self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
@@ -748,6 +775,48 @@ class NeuronScheduler(Scheduler):
         ):
             if not value >= 0:
                 raise ValueError(f"{key} must be >= 0, got {value}")
+        raw_itl_guard = options.get("interleave_itl_guard", False)
+        if isinstance(raw_itl_guard, bool):
+            itl_guard = raw_itl_guard
+        elif isinstance(raw_itl_guard, (int, float)) and raw_itl_guard in (0, 1):
+            itl_guard = bool(raw_itl_guard)
+        else:
+            sval = str(raw_itl_guard).strip().lower()
+            if sval in ("1", "true", "yes", "on"):
+                itl_guard = True
+            elif sval in ("0", "false", "no", "off", ""):
+                itl_guard = False
+            else:
+                raise ValueError(
+                    f"interleave_itl_guard must be boolean (0/1/true/false), got {raw_itl_guard!r}"
+                )
+        itl_guard_osl = int(options.get("interleave_itl_guard_osl", 200))
+        if itl_guard_osl < 1:
+            raise ValueError(
+                f"interleave_itl_guard_osl must be >= 1, got {itl_guard_osl}"
+            )
+        itl_max_steps = int(options.get("interleave_max_decode_steps", 24))
+        if itl_max_steps < m:
+            raise ValueError(
+                f"interleave_max_decode_steps ({itl_max_steps}) must be >= "
+                f"decode_steps_per_prefill ({m})"
+            )
+        itl_subchunk = int(options.get("interleave_subchunk_tokens", 0))
+        if itl_subchunk < 0:
+            raise ValueError(
+                f"interleave_subchunk_tokens must be >= 0, got {itl_subchunk}"
+            )
+        dcp_stride = getattr(self, "_dcp_stride", 1)
+        if itl_subchunk > 0 and dcp_stride > 1 and itl_subchunk % dcp_stride != 0:
+            raise ValueError(
+                f"interleave_subchunk_tokens ({itl_subchunk}) must be a multiple of "
+                f"DCP stride ({dcp_stride})"
+            )
+        itl_min_conc = int(options.get("interleave_min_decode_concurrency", 1))
+        if itl_min_conc < 1:
+            raise ValueError(
+                f"interleave_min_decode_concurrency must be >= 1, got {itl_min_conc}"
+            )
         self.prefill_chunks_per_decode_step = n
         self.decode_steps_per_prefill = m
         self.decode_target_s = target_ms / 1e3
@@ -759,6 +828,11 @@ class NeuronScheduler(Scheduler):
         self.waiting_order_boost = order_boost
         self.waiting_skip_s = skip_s
         self.prefill_pass_tokens = pass_tokens
+        self.interleave_itl_guard = itl_guard
+        self.interleave_itl_guard_osl = itl_guard_osl
+        self.interleave_max_decode_steps = itl_max_steps
+        self.interleave_subchunk_tokens = itl_subchunk
+        self.interleave_min_decode_concurrency = itl_min_conc
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -831,7 +905,11 @@ class NeuronScheduler(Scheduler):
 
     def _measures_step_times(self) -> bool:
         return bool(
-            self.decode_target_s or self.ttft_guard_target_s or self._control_file
+            self.decode_target_s
+            or self.ttft_guard_target_s
+            or self._control_file
+            or getattr(self, "interleave_itl_guard", False)
+            or (self._rows_graphs and dspark_rows.is_confidence_adaptive_enabled())
         )
 
     def _track_waiting(self) -> None:
@@ -1535,6 +1613,8 @@ class NeuronScheduler(Scheduler):
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
             self.decode_target_s,
+            self.interleave_itl_guard,
+            self.interleave_subchunk_tokens,
         )
         try:
             for line in text.splitlines():
@@ -1562,12 +1642,15 @@ class NeuronScheduler(Scheduler):
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
             self.decode_target_s,
+            self.interleave_itl_guard,
+            self.interleave_subchunk_tokens,
         )
         if new != old:
             # A new turn starts under the new options.
             self._prefill_steps_since_decode = 0
             self._interleave_decode_steps = 0
             self._logged_decode_steps = None
+            self._subchunk_warned = False
         logger.info(
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
@@ -1621,9 +1704,25 @@ class NeuronScheduler(Scheduler):
             if scheduler_output.total_num_scheduled_tokens - num_drafts > num_reqs
             else "decode"
         )
+        prefill_bucket = 0
+        if kind == "prefill":
+            buckets = getattr(self, "num_batched_tokens_buckets", None)
+            tot = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
+            if buckets and tot > 0:
+                prefill_bucket = next((b for b in buckets if b >= tot), buckets[-1])
         if len(self._pending_step_kinds) > 64:  # outputs that never came back
             self._pending_step_kinds.clear()
-        self._pending_step_kinds[id(scheduler_output)] = (kind, self._clock())
+        self._pending_step_kinds[id(scheduler_output)] = (
+            kind,
+            self._clock(),
+            prefill_bucket,
+        )
+        planned_graph = self._last_planned_rows_graph
+        self._last_planned_rows_graph = None
+        if planned_graph is not None and kind == "decode":
+            if len(self._pending_step_rows_graph) > 64:
+                self._pending_step_rows_graph.clear()
+            self._pending_step_rows_graph[id(scheduler_output)] = planned_graph
 
     def _note_step_done(self, scheduler_output, model_runner_output=None) -> None:
         """decode_target_ms: a step's time is from when it could start (it was
@@ -1633,8 +1732,13 @@ class NeuronScheduler(Scheduler):
         it gave a request: a verify step gives the accepted drafts and one more."""
         now = self._clock()
         entry = self._pending_step_kinds.pop(id(scheduler_output), None)
+        rows_graph = self._pending_step_rows_graph.pop(id(scheduler_output), None)
         if entry is not None:
-            kind, scheduled_at = entry
+            if len(entry) == 3:
+                kind, scheduled_at, prefill_bucket = entry
+            else:
+                kind, scheduled_at = entry
+                prefill_bucket = 0
             start = scheduled_at
             if self._last_output_time is not None:
                 start = max(start, self._last_output_time)
@@ -1643,6 +1747,16 @@ class NeuronScheduler(Scheduler):
             self._step_time_ema[kind] = (
                 seconds if prev is None else 0.8 * prev + 0.2 * seconds
             )
+            if kind == "prefill" and prefill_bucket > 0 and seconds > 0:
+                pb_prev = self._prefill_bucket_time_ema.get(prefill_bucket)
+                self._prefill_bucket_time_ema[prefill_bucket] = (
+                    seconds if pb_prev is None else 0.8 * pb_prev + 0.2 * seconds
+                )
+            if rows_graph is not None and kind == "decode" and seconds > 0:
+                g_prev = self._rows_graph_time_ema.get(rows_graph)
+                self._rows_graph_time_ema[rows_graph] = (
+                    seconds if g_prev is None else 0.8 * g_prev + 0.2 * seconds
+                )
             sampled = getattr(model_runner_output, "sampled_token_ids", None)
             if kind == "decode" and sampled:
                 tokens = max(1.0, sum(len(ids) for ids in sampled) / len(sampled))
@@ -1684,6 +1798,178 @@ class NeuronScheduler(Scheduler):
                     tokens,
                 )
         return steps
+
+    def _projected_itl_after(
+        self, req: Request, now: float, delta_t: float
+    ) -> float | None:
+        """Projected per-request ITL (seconds/token) if paused by ``delta_t`` right now.
+
+        Clamps the token denominator to >= 3 so 1-step ``--async-scheduling`` lag on
+        brand-new requests does not cause single-step jitter.
+        """
+        first_ts = getattr(req, "_itl_guard_first_tok_ts", None)
+        if first_ts is None:
+            return None
+        elapsed = max(0.0, now - float(first_ts))
+        denom = max(3, int(getattr(req, "num_output_tokens", 0)) - 1)
+        return (elapsed + max(0.0, delta_t)) / float(denom)
+
+    def _interleave_prefill_duration_s(self) -> float | None:
+        """Estimated full-chunk prefill duration in seconds (largest bucket EMA if available)."""
+        buckets = getattr(self, "num_batched_tokens_buckets", None)
+        if buckets:
+            full_ema = self._prefill_bucket_time_ema.get(max(buckets))
+            if full_ema is not None and full_ema > 0.0:
+                return full_ema
+        return self._step_time_ema.get("prefill")
+
+    def _interleave_p25_al(self, running_decodes: list[Request]) -> float:
+        """Lower-quantile (P25) accepted tokens/decode-step across active decodes.
+
+        Avoids Jensen's-inequality underestimation from arithmetic-mean ``_decode_tokens_ema``
+        when high-acceptance mature requests share the batch with lower-acceptance short ones.
+        """
+        als = sorted(
+            float(al)
+            for r in running_decodes
+            if (al := getattr(r, "_itl_guard_al_ema", None)) is not None and al > 0.0
+        )
+        if als:
+            return max(1.0, als[len(als) // 4])
+        return max(1.0, float(self._decode_tokens_ema or 1.0))
+
+    def _interleave_decode_should_end(self, running_decodes: list[Request]) -> bool:
+        """Decide whether the current interleaved decode turn should yield to prefill.
+
+        When ``interleave_itl_guard`` is off (default), matches upstream
+        ``self._interleave_decode_steps >= self._decode_steps_this_turn()`` exactly.
+        When enabled with an active target:
+          1. Opportunity-yielding: if NO active decode request would cross ``target``
+             under a full prefill chunk, yield early after ``max(floor, 2)`` steps to
+             drain prefills and recover TTFT / decode concurrency.
+          2. Risk-deferring: if any young request (``OSL <= interleave_itl_guard_osl``)
+             would cross ``target`` under a full prefill chunk (and ``ttft_guard`` is not
+             active and concurrency >= ``interleave_min_decode_concurrency``), hold the
+             decode turn up to ``interleave_max_decode_steps``.
+          3. Otherwise, use the P25-acceptance-length target step budget.
+        """
+        if not getattr(self, "interleave_itl_guard", False):
+            return self._interleave_decode_steps >= self._decode_steps_this_turn()
+        target = (
+            self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
+        )
+        pre_full = self._interleave_prefill_duration_s()
+        dec = self._step_time_ema.get("decode")
+        if not target or pre_full is None or dec is None:
+            return self._interleave_decode_steps >= self._decode_steps_this_turn()
+
+        now = self._clock()
+        guard_osl = self.interleave_itl_guard_osl
+        any_at_risk = False
+        young_at_risk = False
+        has_measured_req = False
+        for req in running_decodes:
+            proj = self._projected_itl_after(req, now, pre_full)
+            if proj is None:
+                continue
+            has_measured_req = True
+            if proj > target:
+                any_at_risk = True
+                if int(getattr(req, "num_output_tokens", 0)) <= guard_osl:
+                    young_at_risk = True
+
+        # 1. Opportunity-yielding: every measured active decode safely absorbs a full chunk.
+        if has_measured_req and not any_at_risk:
+            yield_floor = max(self.decode_steps_per_prefill, 2)
+            return self._interleave_decode_steps >= yield_floor
+
+        # 2. Risk-deferring: hold decode turn up to interleave_max_decode_steps to protect
+        #    young short-OSL requests from prefill phase-quantization spikes.
+        if (
+            young_at_risk
+            and not self._ttft_guard_on
+            and len(running_decodes) >= self.interleave_min_decode_concurrency
+        ):
+            return self._interleave_decode_steps >= self.interleave_max_decode_steps
+
+        # 3. Baseline P25-acceptance-length step budget.
+        al_p25 = self._interleave_p25_al(running_decodes)
+        need = (
+            self.prefill_chunks_per_decode_step
+            * pre_full
+            / max(0.25 * dec, target * al_p25 - dec)
+        )
+        m_base = max(
+            self.decode_steps_per_prefill,
+            min(self.interleave_max_decode_steps, math.ceil(need)),
+        )
+        return self._interleave_decode_steps >= m_base
+
+    def _interleave_prefill_chunk_cap(
+        self, prefill_only_step: bool, running_holdback: list[Request]
+    ) -> int | None:
+        """Return a DCP-aligned compiled sub-chunk token cap when a prefill step must
+        interrupt at-risk young decode requests, or ``None`` for a full chunk."""
+        if (
+            not prefill_only_step
+            or not getattr(self, "interleave_itl_guard", False)
+            or getattr(self, "interleave_subchunk_tokens", 0) <= 0
+            or getattr(self, "_pack", 1) > 1
+            or not running_holdback
+        ):
+            return None
+        target = (
+            self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
+        )
+        if not target:
+            return None
+        pre_full = self._interleave_prefill_duration_s()
+        if pre_full is None:
+            return None
+
+        max_budget = int(self.scheduler_config.max_num_batched_tokens)
+        dcp_stride = max(1, int(getattr(self, "_dcp_stride", 1)))
+        requested = int(self.interleave_subchunk_tokens)
+        buckets = sorted(getattr(self, "num_batched_tokens_buckets", None) or ())
+        if buckets:
+            cap = next(
+                (
+                    b
+                    for b in buckets
+                    if b >= requested and b < max_budget and b % dcp_stride == 0
+                ),
+                None,
+            )
+            if cap is None:
+                if not getattr(self, "_subchunk_warned", False):
+                    logger.warning(
+                        "interleave_subchunk_tokens=%d has no compiled smaller DCP-aligned "
+                        "prefill bucket in %s (dcp_stride=%d); keeping full chunk %d. "
+                        "Set VLLM_NEURON_PREFILL_TAIL_BUCKETS=%d to enable sub-chunking.",
+                        requested,
+                        buckets,
+                        dcp_stride,
+                        max_budget,
+                        requested,
+                    )
+                    self._subchunk_warned = True
+                return None
+        else:
+            if requested >= max_budget or requested % dcp_stride != 0:
+                return None
+            cap = requested
+
+        now = self._clock()
+        guard_osl = self.interleave_itl_guard_osl
+        for req in running_holdback:
+            if self._is_prefill_request(req):
+                continue
+            if int(getattr(req, "num_output_tokens", 0)) > guard_osl:
+                continue
+            proj = self._projected_itl_after(req, now, pre_full)
+            if proj is not None and proj > target:
+                return cap
+        return None
 
     def _open_step_trace(self, path: str) -> "StepTrace | None":
         if not path:
@@ -1791,6 +2077,69 @@ class NeuronScheduler(Scheduler):
         self._grammar_output_cache = None
         if self._measures_step_times():
             self._note_step_done(scheduler_output, model_runner_output)
+
+        if self._rows_graphs and dspark_rows.is_confidence_adaptive_enabled():
+            now = self._clock()
+            draft_conf = getattr(model_runner_output, "draft_confidences", None)
+            if isinstance(draft_conf, dict):
+                for req_id, probs in draft_conf.items():
+                    req = self.requests.get(req_id)
+                    if req is not None:
+                        req._dspark_conf = probs
+            req_ids_out = getattr(model_runner_output, "req_ids", None) or ()
+            sampled_out = getattr(model_runner_output, "sampled_token_ids", None) or ()
+            spec_sent_map = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+            for req_id, tok_ids in zip(req_ids_out, sampled_out):
+                if not tok_ids:
+                    continue
+                req = self.requests.get(req_id)
+                if req is None:
+                    continue
+                if getattr(req, "_dspark_decode_started_at", None) is None:
+                    req._dspark_decode_started_at = now
+                # Only update per-draft acceptance-rate EMA on actual verify steps where drafts
+                # were sent (never on prefill or plain decode steps where len(tok_ids) == 1).
+                sent_drafts = len(spec_sent_map.get(req_id, ()))
+                if sent_drafts > 0:
+                    accepted = min(sent_drafts, max(0, len(tok_ids) - 1))
+                    obs_rate = float(accepted) / float(sent_drafts)
+                    prev_rate = getattr(req, "_dspark_acc_ema", None)
+                    req._dspark_acc_ema = (
+                        0.7 * 0.78 + 0.3 * obs_rate
+                        if prev_rate is None
+                        else 0.7 * prev_rate + 0.3 * obs_rate
+                    )
+
+        if getattr(self, "interleave_itl_guard", False) or getattr(
+            self, "_control_file", None
+        ):
+            now_itl = self._clock()
+            req_ids_itl = getattr(model_runner_output, "req_ids", None) or ()
+            sampled_itl = getattr(model_runner_output, "sampled_token_ids", None) or ()
+            spec_sent_itl = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+            num_sched_itl = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+            for req_id, tok_ids in zip(req_ids_itl, sampled_itl):
+                if not tok_ids:
+                    continue
+                req = self.requests.get(req_id)
+                if req is None:
+                    continue
+                first_ts = getattr(req, "_itl_guard_first_tok_ts", None)
+                if first_ts is None:
+                    req._itl_guard_first_tok_ts = now_itl
+                else:
+                    # Decode step (after first token was already emitted): track per-request
+                    # accepted tokens per step (never contaminate with prefill steps).
+                    n_spec = len(spec_sent_itl.get(req_id, ()))
+                    n_sched = int(num_sched_itl.get(req_id, 1))
+                    if n_sched - n_spec <= 1:
+                        tok_cnt = float(max(1, len(tok_ids)))
+                        prev_al = getattr(req, "_itl_guard_al_ema", None)
+                        req._itl_guard_al_ema = (
+                            tok_cnt
+                            if prev_al is None
+                            else 0.7 * prev_al + 0.3 * tok_cnt
+                        )
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
@@ -3783,8 +4132,11 @@ class NeuronScheduler(Scheduler):
             self._share_verify_rows()
         self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
         hidden_from_pass = self._hide_from_pass() if self._pass_only else None
+        chunk_cap = self._interleave_prefill_chunk_cap(
+            prefill_only_step, running_holdback
+        )
         try:
-            with self._prefill_chunk_budget(prefill_only_step):
+            with self._prefill_chunk_budget(prefill_only_step, chunk_cap=chunk_cap):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
             if hidden_from_pass is not None:
@@ -3859,9 +4211,9 @@ class NeuronScheduler(Scheduler):
                 self._note_step_scheduled(scheduler_output)
             if interleave_decode_step:
                 # The decodes' turn lasts decode_steps_per_prefill steps (more
-                # with decode_target_ms).
+                # with decode_target_ms / interleave_itl_guard).
                 self._interleave_decode_steps += 1
-                if self._interleave_decode_steps >= self._decode_steps_this_turn():
+                if self._interleave_decode_should_end(running_decodes):
                     self._prefill_steps_since_decode = 0
                     self._interleave_decode_steps = 0
             elif self._state == SchedulerState.ACTIVE_DECODE:
@@ -3923,8 +4275,71 @@ class NeuronScheduler(Scheduler):
             whole = sent > 0 and r.num_output_tokens - outputs - 1 == sent
             keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
         rank = sorted(range(len(running)), key=keys.__getitem__)
-        plan = dspark_rows.plan_step(
-            avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
+        share_pad = dspark_rows.is_share_pad_enabled()
+        if dspark_rows.is_confidence_adaptive_enabled():
+            now = self._clock()
+            confidences = []
+            itls = []
+            for r in running:
+                c_vec = getattr(r, "_dspark_conf", None)
+                if c_vec is None:
+                    acc_rate = getattr(r, "_dspark_acc_ema", None)
+                    if acc_rate is not None:
+                        # Floor fallback conditional survival at 0.55 so a transient rejection
+                        # streak dials down tail drafts without ever starving a request to 0-1
+                        # drafts where it cannot recover.
+                        p = min(0.95, max(0.55, float(acc_rate)))
+                        c_vec = [p] * self.num_spec_tokens
+                confidences.append(c_vec)
+                started = getattr(r, "_dspark_decode_started_at", None)
+                if started is not None and r.num_output_tokens > 0:
+                    itls.append(max(1e-4, (now - started) / float(r.num_output_tokens)))
+                else:
+                    itls.append(None)
+            valid_itls = sorted(v for v in itls if v is not None)
+            med_itl = valid_itls[len(valid_itls) // 2] if valid_itls else None
+            itl_weights = []
+            for r, req_itl in zip(running, itls):
+                out_toks = max(0, int(r.num_output_tokens))
+                short_boost = (
+                    1.25
+                    if out_toks < 64
+                    else (1.0 + 0.25 * max(0.0, (256.0 - out_toks) / 192.0))
+                )
+                lag_boost = (
+                    min(1.6, max(1.0, req_itl / med_itl))
+                    if (req_itl is not None and med_itl is not None and med_itl > 0.0)
+                    else 1.0
+                )
+                itl_weights.append(short_boost * lag_boost)
+            padded_bucket = dspark_rows.padded_requests(len(running), self.num_seqs_buckets)
+            bucket_costs = {
+                g: t
+                for (pb, g), t in self._rows_graph_time_ema.items()
+                if pb == padded_bucket
+            }
+            plan = dspark_rows.plan_step_confidence(
+                avail,
+                confidences,
+                self.num_spec_tokens,
+                self._rows_graphs,
+                self.num_seqs_buckets,
+                itl_weights=itl_weights,
+                graph_costs=bucket_costs or None,
+                min_prob=dspark_rows.confidence_min_prob(),
+                share_pad_row=share_pad,
+            )
+        else:
+            plan = dspark_rows.plan_step(
+                avail,
+                self.num_spec_tokens,
+                self._rows_graphs,
+                self.num_seqs_buckets,
+                rank,
+                share_pad_row=share_pad,
+            )
+        self._last_planned_rows_graph = (
+            (plan.padded_reqs, plan.graph_rows) if plan is not None else None
         )
         drafts = plan.drafts if plan is not None else (0,) * len(running)
         self._rows_cut = []
@@ -3969,35 +4384,30 @@ class NeuronScheduler(Scheduler):
         return spec.max_num_new_slots_for_drafting if spec is not None else 0
 
     @contextmanager
-    def _prefill_chunk_budget(self, prefill_only_step: bool):
-        """Give a prefill-only step the same chunk budget as a server without drafting.
-
-        The base scheduler cuts a chunk to ``max_num_batched_tokens`` less the drafting
-        slots (2048 - 6 = 2042 for DSpark), which keeps room for the draft rows that a
-        decode batch adds to its step. A step that holds prefill requests only (decodes
-        are hidden, and a prompt chunk is never padded with drafts) adds no such rows,
-        and the step pads to the same bucket either way. With the slots kept free, the
-        first chunk of a long prompt ends at 2042 and the next one starts there. With DCP
-        every prefill chunk must start on the ownership stride (DCP size times KV block
-        size: 8 * 32 = 256), and the model runner refuses 2042. This raises the base
-        scheduler's input budget by the slots for the one call, so a chunk is the
-        configured budget again (2048), as without speculation. It never shortens a
-        chunk, so a final chunk and a prompt of fewer than 256 tokens run as before. A
-        decode step and an interleaved decode step keep the base budget.
-
-        Args:
-            prefill_only_step: True when the base scheduler sees prefill requests only.
-        """
+    def _prefill_chunk_budget(
+        self, prefill_only_step: bool, chunk_cap: int | None = None
+    ):
+        """Give a prefill-only step the same chunk budget as a server without drafting,
+        or temporarily cap it to a DCP-aligned compiled sub-chunk ``chunk_cap`` when
+        ``interleave_itl_guard`` protects at-risk young decode requests."""
         slots = self._drafting_slots() if prefill_only_step else 0
+        config = self.scheduler_config
+        orig_budget = config.max_num_batched_tokens
+        if prefill_only_step and chunk_cap is not None and 0 < chunk_cap < orig_budget:
+            config.max_num_batched_tokens = chunk_cap + slots
+            try:
+                yield
+            finally:
+                config.max_num_batched_tokens = orig_budget
+            return
         if slots <= 0:
             yield
             return
-        config = self.scheduler_config
-        config.max_num_batched_tokens += slots
+        config.max_num_batched_tokens = orig_budget + slots
         try:
             yield
         finally:
-            config.max_num_batched_tokens -= slots
+            config.max_num_batched_tokens = orig_budget
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""

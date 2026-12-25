@@ -127,6 +127,13 @@ def fused_shared_expert() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT", "0").strip() == "1"
 
 
+def fp8_cte_opt() -> bool:
+    """``VLLM_NEURON_ERGO_FP8_CTE_OPT=1``: run the adaptive weight-stationary multi-block
+    (``B=128/256/512``) + in-kernel compaction FP8 prefill MoE kernel
+    (``kernels/moe_cte_fp8_opt.py``) with SA-3 FP32 accumulation (off by default)."""
+    return os.environ.get("VLLM_NEURON_ERGO_FP8_CTE_OPT", "0").strip() == "1"
+
+
 def compute_expected_max_busy_experts(
     T: int, num_experts: int = 256, top_k: int = 8, num_ranks: int = 64
 ) -> float:
@@ -766,8 +773,32 @@ class ErgoMoE(nn.Module):
 
     def _routed_blocksparse(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
-        import vllm_neuron.functional as NF
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        if (
+            fp8_cte_opt()
+            and x.shape[1] >= 1024
+            and x.shape[1] % 1024 == 0
+            and self.up_weight.shape[2] >= 1024
+            and self.up_weight.shape[2] % 1024 == 0
+        ):
+            from .kernels.moe_cte_fp8_opt import ergo_moe_cte_fp8_opt_kernel
+
+            out = wrap_nki(ergo_moe_cte_fp8_opt_kernel)[2](
+                hidden_states=x,
+                comb=comb.contiguous(),
+                up_weight=self.up_weight,
+                up_scale=self.up_scale,
+                down_weight=self.down_weight,
+                down_scale=self.down_scale,
+                expert_norm=self.expert_norm,
+                eps=self.eps,
+                dge=tkg_dge_mode(),
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
+
+        import vllm_neuron.functional as NF
 
         from .kernels.moe_cte import ergo_moe_cte_b128_kernel, ergo_moe_cte_kernel
 
