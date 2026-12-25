@@ -201,6 +201,42 @@ def _rope_perm(head_dim: int) -> torch.Tensor:
     return torch.cat([torch.arange(0, head_dim, 2, device=cpu), torch.arange(1, head_dim, 2, device=cpu)])
 
 
+# neuronx-cc 2.29 Vector DGE lowering decomposes a dim-0 index_select into descending
+# power-of-2 partition tiles (<= 128). When a single gather exceeds 128 rows with
+# multiple remainder tiles (e.g. 216 = 128+64+16+8 or 248 = 128+64+32+16+8 for
+# padded_reqs=24, K=8, block_s=8), the compiler can place a remainder tile's index
+# tensor at partition 64 instead of 0 and abort with [NCC_EBIR026]. Splitting into
+# exact power-of-2 chunks <= 128 ensures every gather lowers as one partition-0 tile,
+# while leaving power-of-2 lengths <= 128 as a single unchanged index_select.
+_SAFE_GATHER_MAX_CHUNK = 128
+
+
+def _pow2_gather_chunks(n: int, max_chunk: int = _SAFE_GATHER_MAX_CHUNK) -> tuple[int, ...]:
+    """Decompose ``n > 0`` into descending powers of 2, each at most ``max_chunk``."""
+    if n <= 0:
+        return ()
+    chunks: list[int] = []
+    rem = int(n)
+    while rem >= max_chunk:
+        chunks.append(max_chunk)
+        rem -= max_chunk
+    bit = max_chunk >> 1
+    while rem > 0 and bit > 0:
+        if rem >= bit:
+            chunks.append(bit)
+            rem -= bit
+        bit >>= 1
+    return tuple(chunks)
+
+
+def _safe_index_select_0(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """``x.index_select(0, index)`` chunked into powers of 2 <= 128 to avoid ``[NCC_EBIR026]``."""
+    n = int(index.shape[0])
+    if n <= _SAFE_GATHER_MAX_CHUNK and (n & (n - 1)) == 0:
+        return x.index_select(0, index)
+    return torch.cat([x.index_select(0, s) for s in index.split(_pow2_gather_chunks(n))], dim=0)
+
+
 class ErgoAttention(nn.Module):
     """GQA 64 Q / 8 KV heads, head_dim 128, QK-norm, TP head sharding.
 
@@ -1013,14 +1049,14 @@ class ErgoAttention(nn.Module):
             row_idx = row_req.to(torch.int64)
             block_table = self._verify_rows_table(attn_metadata, block_table, 1, row_req)
             if swa_off is not None:
-                swa_off = swa_off.index_select(0, row_idx)
+                swa_off = _safe_index_select_0(swa_off, row_idx)
             B = tokens
         if block_rows:
             if block_req is not None:
                 req_idx = block_req.to(torch.int64)
-                block_table = block_table.index_select(0, req_idx)
+                block_table = _safe_index_select_0(block_table, req_idx)
                 if swa_off is not None:
-                    swa_off = swa_off.index_select(0, req_idx)
+                    swa_off = _safe_index_select_0(swa_off, req_idx)
             B, S = int(block_valid.shape[0]), int(block_valid.shape[1])
         else:
             S = tokens // B
@@ -1074,9 +1110,9 @@ class ErgoAttention(nn.Module):
                 sin_k = torch.zeros((half_d, B, S), dtype=self.dtype, device=hidden_states.device)
             else:
                 cos, sin = self._rope(position_embeddings)
-                cos_k = cos.index_select(0, src_idx)[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
-                sin_k = sin.index_select(0, src_idx)[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
-            pos_src = positions.index_select(0, src_idx)
+                cos_k = _safe_index_select_0(cos, src_idx)[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+                sin_k = _safe_index_select_0(sin, src_idx)[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+            pos_src = _safe_index_select_0(positions, src_idx)
             if block_rows_swa:
                 # Set unused lanes' position to lane 0 (the block's anchor position) so
                 # attention_decode's min_pos = pos_ids.min(dim=1) equals the exact anchor
@@ -1186,7 +1222,7 @@ class ErgoAttention(nn.Module):
         # calls of the step read, and once a batch runs in several calls (the loop bound: calls of 8 rows) the device
         # compiler materialised it as a copy of the whole pool.
         k_cache, v_cache = self.k_cache, self.v_cache
-        x_in = hidden_states.index_select(0, src_idx) if block_rows else hidden_states
+        x_in = _safe_index_select_0(hidden_states, src_idx) if block_rows else hidden_states
         x3 = x_in.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
@@ -1227,15 +1263,15 @@ class ErgoAttention(nn.Module):
                 K_new, V_new = torch.cat(ks, dim=1), torch.cat(vs, dim=0)
         if block_rows:
             dst_idx = block_dst.to(torch.int64)
-            out = out.index_select(0, dst_idx)
+            out = _safe_index_select_0(out, dst_idx)
             valid_mask = md.get("verify_row_valid_mask")
             if valid_mask is not None:
                 out = torch.where(valid_mask.unsqueeze(-1), out, torch.zeros_like(out))
         if swa_single_pass:
             # Single-pass SWA KV write: gather active K_new/V_new back to flat row order
             # via block_dst (padding rows point to null block 0 via slot_mapping).
-            k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim).index_select(0, dst_idx)
-            v_rows = V_new.reshape(B * S, self.head_dim).index_select(0, dst_idx)
+            k_rows = _safe_index_select_0(K_new.permute(1, 2, 0).reshape(B * S, self.head_dim), dst_idx)
+            v_rows = _safe_index_select_0(V_new.reshape(B * S, self.head_dim), dst_idx)
             self._write_kv(k_rows, v_rows, slot_mapping, block_size, verify_rows=True)
         elif not verify:  # a verify block already wrote its K/V before the read
             # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
@@ -1252,7 +1288,7 @@ class ErgoAttention(nn.Module):
         """Block table of a verify step's one-token rows: each request's table once for each of its ``S`` rows, or,
         with ``row_req`` (VLLM_NEURON_DSPARK_ROWS: the request slot of each row), the table of each row's request."""
         if row_req is not None:
-            return block_table.index_select(0, row_req.to(torch.int64))
+            return _safe_index_select_0(block_table, row_req.to(torch.int64))
         return block_table.repeat_interleave(S, dim=0)
 
     def _attention_decode_call(

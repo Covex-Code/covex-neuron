@@ -603,3 +603,227 @@ def test_batch4_compile_cache_fingerprints(monkeypatch):
         monkeypatch.setenv(flag, "1")
         assert IC.compute_fingerprint(IC.build_fingerprint_inputs(cfg, None)) == base
         monkeypatch.delenv(flag)
+
+
+# ---------------------------------------------------------------------------
+# 5. [NCC_EBIR026] regression: power-of-2 <= 128 gather chunking for
+#    non-power-of-2 / >128 block_rows gathers (e.g. padded_reqs=24, K=8)
+# ---------------------------------------------------------------------------
+
+
+def test_pow2_gather_chunks_and_safe_index_select(monkeypatch):
+    assert attention_mod._pow2_gather_chunks(0) == ()
+    assert attention_mod._pow2_gather_chunks(216) == (128, 64, 16, 8)
+    assert attention_mod._pow2_gather_chunks(248) == (128, 64, 32, 16, 8)
+    assert attention_mod._pow2_gather_chunks(88) == (64, 16, 8)
+    assert attention_mod._pow2_gather_chunks(120) == (64, 32, 16, 8)
+    assert attention_mod._pow2_gather_chunks(27) == (16, 8, 2, 1)
+    assert attention_mod._pow2_gather_chunks(31) == (16, 8, 4, 2, 1)
+    assert attention_mod._pow2_gather_chunks(256) == (128, 128)
+
+    for n in (1, 2, 4, 8, 16, 24, 27, 31, 32, 64, 88, 120, 128, 192, 216, 248, 256, 300):
+        chunks = attention_mod._pow2_gather_chunks(n)
+        assert sum(chunks) == n
+        assert all(1 <= c <= 128 and (c & (c - 1)) == 0 for c in chunks)
+
+    g = torch.Generator().manual_seed(123)
+    x2d = torch.randn(64, 32, generator=g, dtype=torch.bfloat16)
+    x1d = torch.arange(64, dtype=torch.int32)
+
+    seen_lens: list[int] = []
+    orig_is = torch.Tensor.index_select
+
+    def _spy_index_select(self, dim, index):
+        if dim == 0:
+            seen_lens.append(int(index.shape[0]))
+        return orig_is(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", _spy_index_select)
+
+    for n in (32, 64, 128, 216, 248, 256):
+        seen_lens.clear()
+        idx = torch.randint(0, 64, (n,), generator=g, dtype=torch.int64)
+        got2d = attention_mod._safe_index_select_0(x2d, idx)
+        got1d = attention_mod._safe_index_select_0(x1d, idx)
+        assert torch.equal(got2d, orig_is(x2d, 0, idx))
+        assert torch.equal(got1d, orig_is(x1d, 0, idx))
+        assert all(1 <= m <= 128 and (m & (m - 1)) == 0 for m in seen_lens), seen_lens
+        if n <= 128 and (n & (n - 1)) == 0:
+            # Fast path: single unchanged index_select per tensor
+            assert seen_lens == [n, n]
+
+
+@pytest.mark.parametrize("graph_rows,expected_blocks", [(32, 27), (64, 31)])
+def test_verify_block_rows_padded24_k8_no_unsafe_gather(
+    per_thread_groups, monkeypatch, graph_rows, expected_blocks
+):
+    """Exact failing Trn2 shape: padded_reqs=24, K=8, share_pad_row=True -> 27/31 blocks
+    (216/248 rows). Verifies every dim-0 index_select stays power-of-2 <= 128 and both
+    SWA and global DCP outputs match reference."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "1")
+
+    seen_lens: list[int] = []
+    orig_is = torch.Tensor.index_select
+
+    def _spy_index_select(self, dim, index):
+        if dim == 0:
+            seen_lens.append(int(index.shape[0]))
+        return orig_is(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", _spy_index_select)
+
+    # SWA path with padded_reqs=24, K=8, share_pad_row=True.
+    # Spy strictly around candidate forward_decode (not the reference token loop).
+    priors = [4, 19, 9, 25]
+    sizes = [9, 6, 9, 4] if graph_rows == 32 else [9, 9, 9, 9]
+    orig_fd = ErgoAttention.forward_decode
+
+    def _spied_fd(self, *args, **kwargs):
+        if self.sliding_window is not None and len(args[0]) == graph_rows:
+            seen_lens.clear()
+        return orig_fd(self, *args, **kwargs)
+
+    monkeypatch.setattr(ErgoAttention, "forward_decode", _spied_fd)
+    max_err, ck, rk, cv, rv, wb_calls, bl = _run_swa_block_case(
+        priors=priors,
+        sizes=sizes,
+        padded_reqs=24,
+        graph_rows=graph_rows,
+        k=8,
+        window=16,
+        share_pad_row=True,
+    )
+    assert bl.num_blocks == expected_blocks
+    assert bl.block_src.shape[0] == expected_blocks * 8
+    assert wb_calls == 1
+    assert max_err < 1.5e-2, f"SWA padded24 K=8 mismatch: {max_err}"
+    assert torch.allclose(ck[1:].float(), rk[1:].float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(cv[1:].float(), rv[1:].float(), atol=2e-2, rtol=2e-2)
+    # Every dim-0 gather in forward_decode MUST be power-of-2 <= 128
+    assert seen_lens, "Expected index_select calls during block_rows decode"
+    unsafe = [m for m in seen_lens if m > 128 or (m & (m - 1)) != 0]
+    assert not unsafe, f"Found unsafe dim-0 index_select lengths (NCC_EBIR026 risk): {unsafe}"
+    # Confirm we actually executed the chunked 216/248-row gather (includes 128 and 64)
+    assert 128 in seen_lens and 64 in seen_lens, seen_lens
+
+
+def test_verify_block_rows_global_dcp_padded24_k8(per_thread_groups, monkeypatch):
+    """Multi-rank DCP=4 global block_rows verify at padded_reqs=24, K=8, share_pad_row=True,
+    graph_rows=32 (27 blocks = 216 rows -> chunks [8,8,8,2,1]): no unsafe gather & exact parity."""
+    monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
+    monkeypatch.delenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED", raising=False)
+
+    world = 4
+    padded_reqs = 24
+    graph_rows = 32
+    k = 8
+    priors = [4, 15, 9, 20]
+    sizes = [9, 6, 9, 4]
+    n_live = len(priors)
+    table_cols = 8  # 8 * 32 = 256 local slots
+
+    g = torch.Generator().manual_seed(777)
+    table = torch.zeros(padded_reqs, table_cols, dtype=torch.int32)
+    for b in range(n_live):
+        table[b] = torch.arange(1 + b * table_cols, 1 + (b + 1) * table_cols)
+    prior_kv = [
+        (
+            torch.randn(n, D, generator=g).to(torch.bfloat16),
+            torch.randn(n, D, generator=g).to(torch.bfloat16),
+        )
+        for n in priors
+    ]
+    xs = [torch.randn(s, H, generator=g).to(torch.bfloat16) for s in sizes]
+    layout = dspark_rows.build_layout([s - 1 for s in sizes], padded_reqs, graph_rows, share_pad_row=True)
+    bl = dspark_rows.build_block_layout(layout, k)
+    assert bl.num_blocks == 27 and bl.block_src.shape[0] == 216
+
+    comm, results, errors = _Comm(world), [None] * world, []
+
+    def worker(rank):
+        try:
+            _local.group = _Group(comm, rank)
+            wq, wk, wv, wo, qn, kn = _weights(77, world)
+            cfg = _config(world, None)
+            rope = ergo_model.ErgoRotaryEmbedding(cfg)
+            rope.materialize()
+
+            def fresh():
+                attn = ErgoAttention(cfg, layer_idx=3)
+                attn.qkv_proj_weight = torch.nn.Parameter(torch.cat([wq[rank], wk, wv], 1).to(torch.bfloat16))
+                attn.o_proj_weight = torch.nn.Parameter(wo[rank].to(torch.bfloat16))
+                attn.q_norm_weight = torch.nn.Parameter(qn.to(torch.bfloat16))
+                attn.k_norm_weight = torch.nn.Parameter(kn.to(torch.bfloat16))
+                nb = 1 + n_live * table_cols
+                attn.k_cache = torch.zeros(nb, 1, BLOCK, D, dtype=torch.bfloat16)
+                attn.v_cache = torch.zeros(nb, 1, BLOCK, D, dtype=torch.bfloat16)
+                for b, n in enumerate(priors):
+                    kk, vv = prior_kv[b]
+                    attn._write_kv(kk, vv, _slots(range(n), [b] * n, table, rank, attn.dcp_size), BLOCK)
+                return attn
+
+            ref = fresh()
+            ref_rows = [[None] * s for s in sizes]
+            for j in range(max(sizes)):
+                live = [b for b in range(n_live) if j < sizes[b]]
+                pos = [priors[b] + j for b in live]
+                cos, sin = rope(torch.tensor(pos), torch.bfloat16)
+                sub_table = table[live]
+                slots = _slots(pos, list(range(len(live))), sub_table, rank, ref.dcp_size)
+                out = ref.forward_decode(
+                    torch.stack([xs[b][j] for b in live]),
+                    torch.tensor(pos, dtype=torch.int32),
+                    (cos, sin),
+                    _metadata(ref, slots, sub_table),
+                )
+                for idx, b in enumerate(live):
+                    ref_rows[b][j] = out[idx]
+
+            cand = fresh()
+            x_flat = torch.zeros(graph_rows, H, dtype=torch.bfloat16)
+            pos_flat = torch.zeros(graph_rows, dtype=torch.int32)
+            slot_flat = torch.full((graph_rows,), -1, dtype=torch.int64)
+            row_to_ref = {}
+            r_cursor = 0
+            for b in range(n_live):
+                for j in range(sizes[b]):
+                    r = r_cursor
+                    r_cursor += 1
+                    p = priors[b] + j
+                    x_flat[r] = xs[b][j]
+                    pos_flat[r] = p
+                    slot_flat[r] = _slots([p], [b], table, rank, cand.dcp_size)[0]
+                    row_to_ref[r] = ref_rows[b][j]
+
+            cos_f, sin_f = rope(pos_flat.to(torch.long), torch.bfloat16)
+            md = _metadata(cand, slot_flat, table)
+            lmd = md[cand.layer_name]
+            lmd["verify_row_req"] = torch.from_numpy(layout.row_req)
+            lmd["verify_block_src"] = torch.from_numpy(bl.block_src)
+            lmd["verify_block_valid"] = torch.from_numpy(bl.block_valid)
+            lmd["verify_block_dst"] = torch.from_numpy(bl.block_dst)
+            lmd["verify_block_req"] = torch.from_numpy(bl.block_req)
+
+            got = cand.forward_decode(x_flat, pos_flat, (cos_f, sin_f), md)
+            max_err = max(
+                (got[r].float() - expected.float()).abs().max().item()
+                for r, expected in row_to_ref.items()
+            )
+            results[rank] = (
+                max_err,
+                torch.equal(cand.k_cache[1:], ref.k_cache[1:]),
+                torch.equal(cand.v_cache[1:], ref.v_cache[1:]),
+            )
+        except BaseException as exc:
+            errors.append((rank, exc))
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    for rank, (max_err, k_eq, v_eq) in enumerate(results):
+        assert max_err < 1.5e-2, f"rank {rank} max_err={max_err}"
+        assert k_eq and v_eq, f"rank {rank} KV cache mismatch"
