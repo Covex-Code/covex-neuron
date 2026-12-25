@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Installs this folder's src/ as the glm_loop_neuron package and registers
+# GlmLoopForConditionalGeneration with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/glm_loop
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-glm-loop"
+version = "0.1.0"
+description = "GLM-5.4 (GlmLoopForConditionalGeneration) text-only contrib skeleton for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside a vllm-neuron environment
+
+# vLLM calls register() in every process (API server, engine, workers).
+[project.entry-points."vllm.general_plugins"]
+glm_loop = "glm_loop_neuron:register"
+
+[tool.setuptools]
+package-dir = {"glm_loop_neuron" = "src"}
+packages = ["glm_loop_neuron"]
