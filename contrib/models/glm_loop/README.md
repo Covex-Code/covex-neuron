@@ -5,13 +5,16 @@ Reference checkpoint: [`zai-org/GLM-5.4`](https://huggingface.co/zai-org/GLM-5.4
 MXFP8 mixture-of-experts multimodal model with ~32B active parameters and a
 weight-shared looped middle decoder.
 
-> **Status: P0 skeleton (2026-12-25).** This folder currently provides the
-> config parser, loop layout, HF `AutoConfig` + vLLM `ModelRegistry` plugin
-> registration, the weight index reader and the exact expected-weight plan.
-> The model forward pass (MLA + DSA indexer, MoE, looped decoder execution,
-> MXFP8 kernels, vision encoder) is **not implemented yet** and lands in
-> P1–P4; see [Roadmap](#roadmap). `forward` raises `NotImplementedError`.
-> Do not expect `vllm serve` to generate tokens from this commit.
+> **Status: P0 skeleton + P1 attention/indexer parity (2026-12-25).** This folder
+> provides the config parser, loop layout, HF `AutoConfig` + vLLM `ModelRegistry`
+> registration, the weight index reader/expected-weight plan, the MXFP8/BF16
+> dequantization loader, and CPU parity implementations of one layer's MLA
+> attention + DSA indexer (including shared-indexer top-K reuse and the absorbed
+> MLA form). The full model forward pass (MoE, looped decoder execution, LM head,
+> Neuron kernels, vision encoder) is **not implemented yet** and lands in
+> P2–P4; see [Roadmap](#roadmap). `GlmLoopForConditionalGeneration.forward`
+> still raises `NotImplementedError`; use `attention.GlmLoopMLA` for the P1
+> parity path. Do not expect `vllm serve` to generate tokens from this commit.
 
 ## Architecture (from the released config.json)
 
@@ -78,15 +81,45 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/config.py` | HF config classes (`GlmLoopHFConfig`, `GlmLoopTextHFConfig`, `GlmLoopVisionHFConfig`), `GlmLoopLayout`, `GlmLoopTextConfig`, `GlmLoopConfig` validation/parsing |
 | `src/weight_index.py` | `WeightIndex`, `read_safetensors_header`, `expected_weight_specs`, `quantization_name`, `native_parameter_name` |
 | `src/factory.py` | `GlmLoopForConditionalGeneration` factory, `validate`, TP-size validation |
-| `src/model.py` | P0 skeleton: CPU weight loading against the plan; forward raises until P1/P2 |
-| `test/unit/` | 30 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration |
+| `src/model.py` | P0 skeleton: CPU weight loading against the plan; forward raises until P2 |
+| `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
+| `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
+| `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
+| `test/unit/` | 47 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity |
+
+## P1 implementation (2026-12-25)
+
+- **MRoPE (`src/rope.py`):** interleaved complex layout: adjacent channel pairs
+  are rotated with the T/H/W axis map from `mrope_section` (all three axes use
+  the token position for text) and written as `[real halves..., imag halves...]`.
+  The indexer applies the same rotation to its leading 64 channels, then a
+  normalized Hadamard transform (`scale = 128**-0.5`) to both query and key.
+  The transform is orthogonal, so `q·k` is unchanged in exact arithmetic.
+- **MLA (`src/attention.py: GlmLoopMLA`):**
+  `q_a_proj → RMSNorm(eps=rms_norm_eps) → q_b_proj`; `kv_a_proj_with_mqa →
+  RMSNorm → kv_b_proj`; RoPE on `q_rot`/`k_rot`; causal sparse softmax over the
+  top-K selected keys; `o_proj`. `absorbed=True` folds `kv_b_proj`'s key rows
+  into the query and its value rows after the latent attention; CPU parity
+  against the explicit path is tested. Shared-indexer layers (`indexer_types:
+  shared`) own no indexer and require `prev_topk_indices`.
+- **DSA indexer (`src/attention.py: GlmLoopIndexer`):** `wq_b(q_resid)` gives 32
+  heads × 128; `wk(x)` + LayerNorm(eps=1e-6) gives a shared key; scores are
+  `sum_h (weights_proj(x)_h * 32**-0.5) * relu(q_h·k * 128**-0.5)`, causal
+  masked then top-`min(index_topk, tokens)`. Matches the GLM-5.4 reference
+  (Automodel/tokenspeed/xLLM) operation order; CPU tests compare against an
+  independent brute-force reference.
+- **MXFP8/BF16 loader (`src/loader.py`):** dequantizes `F8_E4M3` block scales
+  from `U8` UE8M0 `*_scale_inv` (`weight * 2**(scale_byte - 127)` per 32-column
+  block) and converts a checkpoint-like state dict into full-precision tensors
+  that `GlmLoopMLA.load_weights` consumes.
 
 ## Run tests
 
-The P0 tests are CPU-only (no Neuron device, no weights):
+The P0/P1 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
+# 47 passed
 ```
 
 ## Install (for later phases)
@@ -102,8 +135,8 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | Phase | Scope | Status |
 |---|---|---|
 | **P0** | Base/skeleton: config parser, HF config registration, loop layout, weight index + expected-weight plan, plugin/factory registration, CPU tests | **DONE (skeleton)** |
-| **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | Next |
-| **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | Planned |
+| **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
+| **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | Next |
 | **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | Planned |
 | **P4** | Vision encoder + projector, long-context DSA performance, optional MTP | Planned |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
