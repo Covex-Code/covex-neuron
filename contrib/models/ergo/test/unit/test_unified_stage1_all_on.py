@@ -269,3 +269,38 @@ def test_all_on_mxfp4_mid_t_eplb_e5_dispatch_buckets(monkeypatch, tmp_path):
         x = torch.zeros(T, cfg.hidden_size, dtype=torch.bfloat16)
         m.forward_routed(x)
         assert calls == [(expected, T, 5)], f"T={T}: expected {(expected, T, 5)}, got {calls}"
+
+
+def test_mxfp4_pm_fused_tm4_rows_impl_dispatches_t128_and_t256(monkeypatch, tmp_path):
+    """VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL=pm_fused_tm4 dispatches both T=128 (K=3) and T=256 (K=7)
+    to _routed_tkg_mx_pm_fused(chunk_t=4) while keeping T=512 on prefill CTE."""
+    cfg, _, _ = _make_eplb_moe_fixture(tmp_path, world=4, E=16, H=64, I=128)
+    monkeypatch.delenv("VLLM_NEURON_ERGO_EXPERT_PERM_PATH", raising=False)
+    monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "pm_fused_tm4")
+    monkeypatch.setattr(moe_mod, "_EXPERTS_MXFP4", True)
+    monkeypatch.setattr(moe_mod, "_MXFP4_POST_SCALE", True)
+    monkeypatch.setattr(moe_mod, "_MXFP4_MID_T", False)
+    monkeypatch.setattr(moe_mod, "_MXFP4_VERIFY_CHUNK_T", 0)
+    monkeypatch.setattr(moe_mod, "_REFERENCE", False)
+    grp0 = _MockGroup(0, 4)
+    monkeypatch.setattr(moe_mod, "get_tp_group", lambda: grp0)
+
+    m = ErgoMoE(cfg, layer_idx=1)
+    seen: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(
+        m,
+        "_routed_tkg_mx_pm_fused",
+        lambda x, comb, chunk_t, max_chunks=None: (
+            seen.append(("pm_fused", x.shape[0], chunk_t)),
+            torch.zeros_like(x, dtype=torch.float32),
+        )[1],
+    )
+    monkeypatch.setattr(
+        m,
+        "_routed_blocksparse_mx",
+        lambda x, comb: (seen.append(("cte", x.shape[0], 0)), torch.zeros_like(x, dtype=torch.float32))[1],
+    )
+    for T, expected in [(128, ("pm_fused", 128, 4)), (256, ("pm_fused", 256, 4)), (512, ("cte", 512, 0))]:
+        seen.clear()
+        m.forward_routed(torch.zeros(T, cfg.hidden_size, dtype=torch.bfloat16))
+        assert seen == [expected], f"T={T}: expected {[expected]}, got {seen}"

@@ -815,6 +815,8 @@ class ErgoMoE(nn.Module):
             #   1.25-3.58x faster than pm_fused_tm4, 2.32-2.39x faster than 1d_rows_32, and
             #   1.24x faster than 8-bit FP8 HBM at T=256 real routing) with 0 zeroed blocks.
             impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
+            if impl == "pm_fused_tm4":
+                return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=4)
             if T <= _MX_PM_FUSED_MAX_T and impl != "e5m2":
                 chunk_t = 2 if T <= 8 else 4
                 return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=chunk_t)
