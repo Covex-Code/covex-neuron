@@ -260,10 +260,41 @@ def test_full_ergo_zero_spill_trn2_compile_eplb_e5_hybrid16():
         scale_engine="split",
         vector_frac=0.8125,
     )
+    from ergo_neuron.kernels.moe_tkg_mx_mid_t import ergo_moe_tkg_mx_mid_t_kernel
+
+    cte4096_in = dict(
+        hidden_states=np.zeros((4096, H), dtype=ml_dtypes.bfloat16),
+        comb=np.zeros((4096, E), dtype=np.float32),
+        up_codes=np.zeros((E, 2, H, Iq), dtype=np.uint8),
+        up_sc=np.zeros((E, 2, H // 32, Ih), dtype=np.uint8),
+        dn_codes=np.zeros((E, I, H // 2), dtype=np.uint8),
+        dn_sc=np.zeros((E, I // 32, H), dtype=np.uint8),
+        expert_norm=np.ones((E, H), dtype=np.float32),
+        eps=1e-6,
+        gp_frac=0.0,
+    )
+    mid128_in = dict(
+        x=np.zeros((128, H), dtype=ml_dtypes.bfloat16),
+        comb=np.zeros((128, E), dtype=np.float32),
+        up_codes=cte4096_in["up_codes"],
+        up_sc=cte4096_in["up_sc"],
+        dn_codes=cte4096_in["dn_codes"],
+        dn_sc=cte4096_in["dn_sc"],
+        expert_norm=cte4096_in["expert_norm"],
+        eps=1e-6,
+        dge="auto",
+        nbuf=4,
+        nconv=2,
+        scalar_scale=True,
+    )
+    mid256_in = {**mid128_in, "x": np.zeros((256, H), dtype=ml_dtypes.bfloat16), "comb": np.zeros((256, E), dtype=np.float32)}
     frontend = fe.resolve_frontend_cls()()
     for label, fn, kw in [
         ("rows16_eplb_e5", ergo_moe_tkg_mx_rows_kernel.func, rows16_in),
         ("e5m2_v3_eplb_e5", ergo_moe_tkg_mx_e5m2_rows_kernel.func, e5_in),
+        ("cte_opt_T4096_eplb_e5", ergo_moe_cte_mx_opt_kernel.func, cte4096_in),
+        ("mid_t_T128_eplb_e5", ergo_moe_tkg_mx_mid_t_kernel.func, mid128_in),
+        ("mid_t_T256_eplb_e5", ergo_moe_tkg_mx_mid_t_kernel.func, mid256_in),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"test_nki_{label}_") as wd:
             copts = drv.CompileOptions(target="trn2", lnc=2, artifacts_dir=wd, nki_alloc_fallback=False)

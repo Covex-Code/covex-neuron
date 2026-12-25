@@ -43,6 +43,9 @@ def _enable_all_on_unified_env(monkeypatch, eplb_path: str) -> None:
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_MID_T", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_FUSED_NORM_GATE", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_FUSED_ROUTER", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_HIERARCHICAL_AR", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "hybrid16")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "0.8125")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "0.1875")
@@ -211,6 +214,9 @@ def test_all_on_unified_switches_isolate_inductor_cache_key(monkeypatch, tmp_pat
         ("VLLM_NEURON_ERGO_MXFP4_MID_T", "0"),
         ("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "0"),
         ("VLLM_NEURON_ERGO_FUSED_NORM_GATE", "0"),
+        ("VLLM_NEURON_ERGO_FUSED_ROUTER", "0"),
+        ("VLLM_NEURON_ERGO_FUSED_SHARED_EXPERT", "0"),
+        ("VLLM_NEURON_ERGO_HIERARCHICAL_AR", "0"),
         ("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "e5m2_v3"),
         ("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "1.0"),
         ("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "0.0"),
