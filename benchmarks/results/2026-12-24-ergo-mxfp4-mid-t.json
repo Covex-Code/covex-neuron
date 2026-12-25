@@ -1,0 +1,158 @@
+{
+  "date": "2026-12-24",
+  "model": "Amazon-FMR/Ergo",
+  "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+  "drafter_model": "Amazon-FMR/Ergo-dspark",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "measured_commit_sha": "14c8066",
+  "rebased_commit_sha": "379dbf8",
+  "base_main_commit_sha": "2d91d35cc4628b5f6ad4d9d3f2bf404236ae91fa",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "change": {
+    "env_var": "VLLM_NEURON_ERGO_MXFP4_MID_T",
+    "default": "0",
+    "candidate": "1 (weight-stationary adaptive mid-T MXFP4 MoE kernel for 16 <= T <= 256 with in-kernel nonzero_with_count compaction, dynamic 1..4 / B=32 / B=64..128 per-expert schedules, and LNC=2 sendrecv fused FP32 RMSNorm + accumulation; 0 zeroed blocks)"
+  },
+  "status": "internal, unofficial; same-instance C24 1-hour A/B validation of opt-in weight-stationary mid-T MXFP4 MoE kernel (flag default-OFF), not a 6-point headline curve promotion",
+  "scorer": "benchmarks/agentx/score.py (--chips 16)",
+  "sanitized_records": {
+    "c24": "2026-12-24-ergo-mxfp4-mid-t/c24/profile_export.jsonl",
+    "base_c24": "2026-12-24-ergo-mxfp4-mid-t/base_c24/profile_export.jsonl"
+  },
+  "dspark_window_record": {
+    "draft_kv_dtype": "bfloat16",
+    "draft_weight_dtype": "bfloat16",
+    "effective_window": 32768,
+    "meets_shipped_window": true,
+    "ring_bytes_per_core": 336150656,
+    "ring_len": 32776,
+    "ring_slots": 24,
+    "shipped_window": 32768
+  },
+  "kv_cache_tokens": 7755999,
+  "kv_cache_dtype": "bfloat16",
+  "model_weights_gib_per_core": 10.23,
+  "zeroed_mxfp4_blocks": 0,
+  "accuracy": {
+    "gsm8k_reasoning_off": {
+      "correct": 1243,
+      "total": 1319,
+      "accuracy_pct": 94.24,
+      "errors": 0,
+      "truncated": 1
+    },
+    "needle_in_a_haystack": {
+      "passed": 12,
+      "total": 12,
+      "max_context_tokens": 403046,
+      "repeat_identical": true
+    },
+    "echo": {
+      "pass": true,
+      "echo_30k": 1.0,
+      "echo_128k": 1.0
+    },
+    "tokenizer_mismatches": 0,
+    "hardware_kstage_checks": "28/28 PASS (T=16,32,64,128,256; rel_err < 1e-4 vs FP64; SA-2 far blocks PASS; SA-3 FP32 acc PASS)"
+  },
+  "same_instance_c24_ab": {
+    "candidate_mxfp4_mid_t_1": {
+      "duration_s": 3628.6,
+      "profiling_requests_ok": 575,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 15,
+      "warmup_requests_error": 36,
+      "peak_concurrent_requests": 30,
+      "requests_per_min": 9.508,
+      "mean_input_tokens": 111476,
+      "mean_output_tokens": 620,
+      "p90_interactivity_tok_s_per_user": 3.396,
+      "mean_interactivity_tok_s_per_user": 5.03,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.906,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 4.147,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 2.502,
+      "total_tok_s_per_chip": 1110.2,
+      "output_tok_s_per_chip": 6.143,
+      "input_tok_s": 17664.7,
+      "output_tok_s": 98.29,
+      "ttft_p50_s": 7.64,
+      "ttft_p90_s": 64.97,
+      "e2e_p50_s": 71.38,
+      "e2e_p90_s": 331.96,
+      "itl_p50_ms": 188.55,
+      "itl_p90_ms": 294.455,
+      "total_tokens_per_usd_millions": {
+        "sa": 6.891,
+        "aws_capacity_block": 1.788
+      },
+      "prefix_cache_hit_pct": 94.3,
+      "kv_usage_pct": 36.2
+    },
+    "baseline_verify_chunk_t_4": {
+      "duration_s": 3626.9,
+      "profiling_requests_ok": 452,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 17,
+      "warmup_requests_error": 34,
+      "peak_concurrent_requests": 30,
+      "requests_per_min": 7.478,
+      "mean_input_tokens": 108905,
+      "mean_output_tokens": 580,
+      "p90_interactivity_tok_s_per_user": 2.531,
+      "mean_interactivity_tok_s_per_user": 3.62,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.422,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 2.94,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 1.851,
+      "total_tok_s_per_chip": 852.8,
+      "output_tok_s_per_chip": 4.522,
+      "input_tok_s": 13572.3,
+      "output_tok_s": 72.34,
+      "ttft_p50_s": 9.92,
+      "ttft_p90_s": 89.05,
+      "e2e_p50_s": 90.34,
+      "e2e_p90_s": 411.83,
+      "itl_p50_ms": 268.69,
+      "itl_p90_ms": 395.154,
+      "total_tokens_per_usd_millions": {
+        "sa": 5.293,
+        "aws_capacity_block": 1.374
+      },
+      "prefix_cache_hit_pct": 94.0,
+      "kv_usage_pct": 37.9
+    },
+    "delta_pct": {
+      "total_tok_s_per_chip": 30.2,
+      "output_tok_s_per_chip": 35.8,
+      "p90_interactivity_tok_s_per_user": 34.2,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 34.0,
+      "itl_p50_ms": -29.8,
+      "itl_p90_ms": -25.5,
+      "ttft_p50_s": -23.0,
+      "ttft_p90_s": -27.0,
+      "e2e_p50_s": -21.0,
+      "e2e_p90_s": -19.4,
+      "profiling_requests_ok": 27.2
+    }
+  },
+  "controlled_gate_ms_per_tok": {
+    "32k_c1": { "base": 42.7, "cand": 42.68, "delta_pct": -0.1 },
+    "131k_c1": { "base": 61.4, "cand": 61.52, "delta_pct": 0.2 },
+    "32k_c8": { "base": 274.1, "cand": 237.28, "delta_pct": -13.4 },
+    "131k_c8": { "base": 298.61, "cand": 226.22, "delta_pct": -24.2 },
+    "32k_c24": { "base": 699.52, "cand": 384.57, "delta_pct": -45.0 },
+    "80k_c24": { "base": 764.79, "cand": 409.78, "delta_pct": -46.4 }
+  }
+}

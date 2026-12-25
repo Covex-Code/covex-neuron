@@ -40,6 +40,9 @@ def _enable_all_on_unified_env(monkeypatch, eplb_path: str) -> None:
     monkeypatch.setenv("VLLM_NEURON_ERGO_EXPERTS_MXFP4", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_POST_SCALE", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_CTE_OPT", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_MID_T", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "1")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_FUSED_NORM_GATE", "1")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "hybrid16")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "0.8125")
     monkeypatch.setenv("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "0.1875")
@@ -205,6 +208,9 @@ def test_all_on_unified_switches_isolate_inductor_cache_key(monkeypatch, tmp_pat
         ("VLLM_NEURON_ERGO_PREFILL_SEG_PACK", "0"),
         ("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "0"),
         ("VLLM_NEURON_ERGO_VERIFY_FLAT_BLOCK_ROWS", "0"),
+        ("VLLM_NEURON_ERGO_MXFP4_MID_T", "0"),
+        ("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "0"),
+        ("VLLM_NEURON_ERGO_FUSED_NORM_GATE", "0"),
         ("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", "e5m2_v3"),
         ("VLLM_NEURON_ERGO_MXFP4_E5M2_VECTOR_FRAC", "1.0"),
         ("VLLM_NEURON_ERGO_MXFP4_CTE_GP_FRAC", "0.0"),
@@ -218,3 +224,42 @@ def test_all_on_unified_switches_isolate_inductor_cache_key(monkeypatch, tmp_pat
                 mp.setenv(env_k, alt_v)
             alt = _model_graph_switches()
             assert alt != base, f"Toggling {env_k}={alt_v!r} failed to change inductor cache key!"
+
+
+def test_all_on_mxfp4_mid_t_eplb_e5_dispatch_buckets(monkeypatch, tmp_path):
+    """MXFP4_MID_T=1 + EPLB E=5 routes T=8->tkg, T=16..256->mid_t, T=512->cte."""
+    cfg, plan_path, _ = _make_eplb_moe_fixture(tmp_path, world=4, E=16, H=64, I=128)
+    _enable_all_on_unified_env(monkeypatch, str(plan_path))
+    monkeypatch.setattr(moe_mod, "_EXPERTS_MXFP4", True)
+    monkeypatch.setattr(moe_mod, "_MXFP4_POST_SCALE", True)
+    monkeypatch.setattr(moe_mod, "_MXFP4_MID_T", True)
+    monkeypatch.setattr(moe_mod, "_REFERENCE", False)
+    grp0 = _MockGroup(0, 4)
+    monkeypatch.setattr(moe_mod, "get_tp_group", lambda: grp0)
+
+    m = ErgoMoE(cfg, layer_idx=1)
+    assert m.has_redundant_experts and m.num_local == 5
+    assert m.mxfp4_mid_t is True
+
+    calls: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(
+        m,
+        "_routed_tkg_mx",
+        lambda x, comb: (calls.append(("tkg", x.shape[0], comb.shape[1])), torch.zeros_like(x, dtype=torch.float32))[1],
+    )
+    monkeypatch.setattr(
+        m,
+        "_routed_mx_mid_t",
+        lambda x, comb: (calls.append(("mid_t", x.shape[0], comb.shape[1])), torch.zeros_like(x, dtype=torch.float32))[1],
+    )
+    monkeypatch.setattr(
+        m,
+        "_routed_blocksparse_mx",
+        lambda x, comb: (calls.append(("cte", x.shape[0], comb.shape[1])), torch.zeros_like(x, dtype=torch.float32))[1],
+    )
+
+    for T, expected in [(4, "tkg"), (8, "tkg"), (16, "mid_t"), (32, "mid_t"), (64, "mid_t"), (128, "mid_t"), (256, "mid_t"), (512, "cte")]:
+        calls.clear()
+        x = torch.zeros(T, cfg.hidden_size, dtype=torch.bfloat16)
+        m.forward_routed(x)
+        assert calls == [(expected, T, 5)], f"T={T}: expected {(expected, T, 5)}, got {calls}"

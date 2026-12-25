@@ -99,6 +99,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "MXFP4_POST_SCALE": _graph("0", "1", "moe.py"),
     _E + "MXFP4_CTE_OPT": _graph("0", "1", "moe.py"),
     _E + "MXFP4_VERIFY_CHUNK_T": _graph("0", "4", "moe.py"),
+    _E + "MXFP4_MID_T": _graph("0", "1", "moe.py"),
     _E + "VERIFY_BLOCK_ROWS": _graph("0", "1", "attention.py"),
     _E + "VERIFY_BLOCK_SWA": _graph("0", "1", "attention.py"),
     _E + "VERIFY_FLAT_BLOCK_ROWS": _graph("0", "1", "attention.py"),
