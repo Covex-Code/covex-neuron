@@ -1077,10 +1077,19 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
 
         self.model.rotary_emb.materialize()
         cached = self._shard_cache_path(checkpoint_path)
-        if cached and os.path.exists(cached):
+        cache_complete = bool(cached) and all(
+            os.path.exists(os.path.join(os.path.dirname(cached), f"rank{r:02d}.safetensors"))
+            for r in range(self.world_size)
+        )
+        if cache_complete:
             state = load_file(cached, device=str(device) if device.type == "cpu" else "cpu")
             logger.info("[ergo] rank %d: weights from shard cache %s", self.rank, cached)
         else:
+            if cached and os.path.isdir(os.path.dirname(cached)) and self.rank == 0:
+                logger.warning(
+                    "[ergo] incomplete shard cache in %s; loading all %d ranks collectively",
+                    os.path.dirname(cached), self.world_size,
+                )
             checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
             state = checkpoint.load_sharded_pipelined(
                 self.rank, self.world_size, self, self._mappings(), device

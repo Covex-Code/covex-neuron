@@ -210,7 +210,7 @@ if TYPE_CHECKING:
     # 1 = match request/corpus n-gram suffixes of length >= VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH
     # and blend exact continuations into DSpark drafts before target verification.
     VLLM_NEURON_DSPARK_SUFFIX_HYBRID: int = 0
-    VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH: int = 4
+    VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH: int = 6
     # Deterministic cross-rank synchronized GC in NeuronModelRunner:
     # N > 0 disables automatic Python GC and runs gc.collect() in lockstep across all ranks
     # every N execute_model() steps, eliminating single-rank GC stalls at NEFF entry BARRIER.
@@ -482,7 +482,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_NEURON_DSPARK_SUFFIX_HYBRID", "0")
     ),
     "VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH", "4")
+        os.getenv("VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH", "6")
     ),
     "VLLM_NEURON_SYNC_GC_STEPS": lambda: int(
         os.getenv("VLLM_NEURON_SYNC_GC_STEPS", "0")

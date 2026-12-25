@@ -94,3 +94,14 @@ def test_scheduler_apply_suffix_hybrid_drafts_hook():
     )
     NeuronScheduler._apply_suffix_hybrid_drafts(sched, out)
     assert req.spec_token_ids == [15, 16, 17, 18]
+
+
+def test_suffix_hybrid_safe_env_defaults(monkeypatch):
+    """Suffix hybrid must be OFF by default and require conservative min_match >= 6
+    (min_match=2 regressed 64L C24 mean_accept from 3.316 -> 2.445 on 113K prompts)."""
+    from vllm_neuron import envs
+
+    monkeypatch.delenv("VLLM_NEURON_DSPARK_SUFFIX_HYBRID", raising=False)
+    monkeypatch.delenv("VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH", raising=False)
+    assert envs.VLLM_NEURON_DSPARK_SUFFIX_HYBRID == 0
+    assert envs.VLLM_NEURON_DSPARK_SUFFIX_MIN_MATCH >= 6

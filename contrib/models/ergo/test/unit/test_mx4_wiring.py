@@ -482,6 +482,64 @@ def test_shard_cache_path_separation(monkeypatch, tmp_path):
     assert os.path.dirname(p_fp8) != os.path.dirname(p_mx4)
 
 
+def test_partial_shard_cache_forces_collective_load(monkeypatch, tmp_path):
+    """A partial shard cache (e.g. rank01 exists after a crash, others missing) MUST NOT
+    let rank01 skip the collective SafetensorsCheckpoint.load_sharded_pipelined(), which
+    otherwise deadlocks the remaining ranks."""
+    from safetensors.torch import save_file
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}")
+    cache = tmp_path / "shards"
+    monkeypatch.setenv("VLLM_NEURON_ERGO_SHARD_CACHE", str(cache))
+
+    calls: list[str] = []
+
+    class _FakeCkpt:
+        def __init__(self, path, cache_dir):
+            pass
+
+        def load_sharded_pipelined(self, rank, world_size, model, mappings, device):
+            calls.append(f"collective_r{rank}")
+            return types.SimpleNamespace(state_dict={"w": torch.ones(2)})
+
+    monkeypatch.setattr(ergo_model, "SafetensorsCheckpoint", _FakeCkpt)
+
+    def _make_stub(rank: int):
+        s = types.SimpleNamespace(
+            world_size=4,
+            rank=rank,
+            model=types.SimpleNamespace(
+                layers=[],
+                embed_tokens=types.SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+                rotary_emb=types.SimpleNamespace(materialize=lambda: None),
+            ),
+            _mappings=lambda: {},
+            _load_kv_cache_scales=lambda device: None,
+            load_state_dict=lambda state, strict=False, assign=True: ([], []),
+        )
+        s._shard_cache_path = types.MethodType(ergo_model.ErgoForCausalLM._shard_cache_path, s)
+        s.load_weights = types.MethodType(ergo_model.ErgoForCausalLM.load_weights, s)
+        return s
+
+    # Case 1: Only rank 1 exists (partial cache from previous crash) -> rank 1 MUST still enter collective load!
+    s1 = _make_stub(1)
+    p1 = s1._shard_cache_path(str(ckpt))
+    os.makedirs(os.path.dirname(p1), exist_ok=True)
+    save_file({"w": torch.zeros(2)}, p1)
+    s1.load_weights(str(ckpt), torch.device("cpu"), None)
+    assert calls == ["collective_r1"], f"Partial cache skipped collective load: {calls}"
+
+    # Case 2: All 4 ranks exist -> shard cache hit, no collective load!
+    calls.clear()
+    for r in range(4):
+        pr = _make_stub(r)._shard_cache_path(str(ckpt))
+        save_file({"w": torch.zeros(2)}, pr)
+    s1.load_weights(str(ckpt), torch.device("cpu"), None)
+    assert calls == [], f"Complete cache should not invoke collective load: {calls}"
+
+
 def test_reference_mx_matches_exact_and_dispatch(monkeypatch):
     H, I, E, T = 256, 128, 4, 10
     cu, su, cd, sd = _mx_experts(E, H, I, seed=7, outliers=True)

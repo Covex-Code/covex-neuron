@@ -8572,7 +8572,9 @@ class NeuronModelRunner(
         if sync_gc_steps > 0:
             self._sync_gc_counter = getattr(self, "_sync_gc_counter", 0) + 1
             if self._sync_gc_counter % sync_gc_steps == 0:
-                gc.collect()
+                # Gen-0 only (<0.5 ms): full gen-2 gc.collect() scans 100K-token prompt
+                # objects and causes a +1.15s stop-the-world cluster freeze on 64L TP=64.
+                gc.collect(0)
         return None
 
     def sample_tokens(

@@ -91,18 +91,32 @@ def test_lazy_store_gate_invalid_threshold():
 
 
 def test_sync_gc_env_and_periodic_collect(monkeypatch):
+    from pathlib import Path
     from vllm_neuron import envs
+    import vllm_neuron.vllm.worker.neuron_model_runner as nmr
+
+    monkeypatch.delenv("VLLM_NEURON_SYNC_GC_STEPS", raising=False)
+    assert envs.VLLM_NEURON_SYNC_GC_STEPS == 0
 
     monkeypatch.setenv("VLLM_NEURON_SYNC_GC_STEPS", "3")
     assert envs.VLLM_NEURON_SYNC_GC_STEPS == 3
 
+    # Verify runner hook uses gen-0 gc.collect(0), NEVER bare gen-2 gc.collect()
+    # (full gen-2 caused +1.15s stop-the-world cluster freezes every 64 steps on 64L TP=64).
+    src = Path(nmr.__file__).read_text()
+    idx = src.find("self._sync_gc_counter % sync_gc_steps == 0")
+    assert idx != -1
+    snippet = src[idx : idx + 320]
+    code_only = "\n".join(line.split("#", 1)[0] for line in snippet.splitlines())
+    assert "gc.collect(0)" in code_only, f"Sync GC hook must use gen-0 gc.collect(0), got:\n{snippet}"
+    assert "gc.collect()" not in code_only, f"Bare gen-2 gc.collect() forbidden in sync GC hook:\n{snippet}"
+
     collected = []
-    monkeypatch.setattr(gc, "collect", lambda: collected.append(1) or 0)
-    # Simulate exact runner hook cadence over 7 steps.
+    monkeypatch.setattr(gc, "collect", lambda gen=2: collected.append(gen) or 0)
     sync_gc_steps = envs.VLLM_NEURON_SYNC_GC_STEPS
     counter = 0
     for _ in range(7):
         counter += 1
         if counter % sync_gc_steps == 0:
-            gc.collect()
-    assert len(collected) == 2
+            gc.collect(0)
+    assert collected == [0, 0]
