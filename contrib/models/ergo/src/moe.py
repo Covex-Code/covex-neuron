@@ -360,6 +360,28 @@ def expert_ffn(
 # ---------------------------------------------------------------------------
 
 
+def _audit_mx4_dispatch(layer_idx: int | None, T: int, num_local: int, kernel: str, **extra) -> None:
+    """Opt-in runtime dispatch audit record when ``VLLM_NEURON_ERGO_DISPATCH_AUDIT_LOG`` is set.
+
+    Logs via ``logger.info`` (``torch.compile(fullgraph=True)`` safe) and, outside Dynamo
+    tracing, also appends JSONL when the env var names a file path.
+    """
+    path = os.environ.get("VLLM_NEURON_ERGO_DISPATCH_AUDIT_LOG", "").strip()
+    if not path:
+        return
+    import json
+
+    rec = {"layer_idx": layer_idx, "T": int(T), "num_local": int(num_local), "kernel": kernel, **extra}
+    logger.info("[ergo-dispatch-audit] %s", json.dumps(rec, sort_keys=True))
+    if path not in ("1", "true", "yes") and not torch.compiler.is_compiling():
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+
 def _ep_rows(slice_obj, rank: int, n: int, perm: list[int] | None = None) -> torch.Tensor:
     base = rank * n
     if perm is None:
@@ -816,9 +838,11 @@ class ErgoMoE(nn.Module):
             #   1.24x faster than 8-bit FP8 HBM at T=256 real routing) with 0 zeroed blocks.
             impl = os.environ.get("VLLM_NEURON_ERGO_MXFP4_ROWS_IMPL", _MXFP4_ROWS_IMPL).strip().lower()
             if impl == "pm_fused_tm4":
+                _audit_mx4_dispatch(self.layer_idx, T, self.num_local, "ergo_moe_tkg_mx_pm_fused_kernel", impl=impl, chunk_t=4, fallback=0)
                 return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=4)
             if T <= _MX_PM_FUSED_MAX_T and impl != "e5m2":
                 chunk_t = 2 if T <= 8 else 4
+                _audit_mx4_dispatch(self.layer_idx, T, self.num_local, "ergo_moe_tkg_mx_pm_fused_kernel", impl=impl, chunk_t=chunk_t, fallback=0)
                 return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=chunk_t)
 
             if impl == "1d":
@@ -904,6 +928,10 @@ class ErgoMoE(nn.Module):
                     out_heavy = out_heavy[0] if isinstance(out_heavy, (tuple, list)) else out_heavy
                     return (out_light + out_heavy).float()
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=block_t)
+                _audit_mx4_dispatch(
+                    self.layer_idx, T, self.num_local, "ergo_moe_tkg_mx_e5m2_rows_kernel",
+                    impl=impl, block_t=block_t, scale_engine=scale_eng, vector_frac=vfrac, fallback=0,
+                )
                 out = wrap_nki(ergo_moe_tkg_mx_e5m2_rows_kernel)[2](
                     x=x,
                     chunk_exp=chunk_exp,
@@ -929,6 +957,10 @@ class ErgoMoE(nn.Module):
 
             if T > _MX_TKG_MAX_T:
                 chunk_exp, chunk_tok, chunk_aff, num_chunks = build_decode_chunks_torch(comb, chunk_t=32)
+                _audit_mx4_dispatch(
+                    self.layer_idx, T, self.num_local, "ergo_moe_tkg_mx_rows_kernel",
+                    impl=impl, chunk_t=32, fallback=0 if impl == "1d" else 1,
+                )
                 out = wrap_nki(ergo_moe_tkg_mx_rows_kernel)[2](
                     x=x,
                     chunk_exp=chunk_exp,

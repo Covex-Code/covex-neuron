@@ -134,3 +134,98 @@ def test_a_synchronous_runner_that_finishes_inside_execute_model_writes_one_line
     timer = step_timing.install(runner, path=str(tmp_path / "sync"))
     assert runner.execute_model(None) == "output"
     assert len(open(timer.path).read().splitlines()) == 1
+
+
+def test_verify_audit_fields_and_frozen7_record_replay(tmp_path, monkeypatch):
+    """Verify per-step B/P/actual_k/valid_rows/committed_tokens/hashes and frozen7 K7->K3/K7 replay."""
+    drafts_file = tmp_path / "frozen7_drafts.jsonl"
+
+    class _AuditedRunner:
+        def __init__(self, clock, k: int):
+            self.clock = clock
+            self.drafter = types.SimpleNamespace(num_speculative_tokens=k)
+            self.input_batch = types.SimpleNamespace(num_reqs=2, padded_num_reqs=2)
+            self.device = None
+            self.propose_calls = 0
+
+        def _execute_model_forward(self, x):
+            self.clock.advance_ms(20)
+            return x
+
+        def _sample(self, x):
+            self.clock.advance_ms(1)
+            return x
+
+        def _propose_draft_token_ids(self, scheduler_output, sampled_token_ids):
+            self.propose_calls += 1
+            self.clock.advance_ms(8)
+            return [[100 + i for i in range(self.drafter.num_speculative_tokens)],
+                    [200 + i for i in range(self.drafter.num_speculative_tokens)]]
+
+        def execute_model(self, scheduler_output):
+            self._sample(self._execute_model_forward(scheduler_output))
+            sampled = [[11, 12], [21]]  # 3 committed tokens total
+            self.last_drafts = self._propose_draft_token_ids(scheduler_output, sampled)
+            return types.SimpleNamespace(sampled_token_ids=sampled)
+
+        def sample_tokens(self, _):
+            return None
+
+    sched_k7 = types.SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": list(range(7)), "r1": list(range(7))}
+    )
+    sched_k3 = types.SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": list(range(3)), "r1": list(range(3))}
+    )
+
+    real = step_timing.StepTimer
+
+    # 1. Record mode at K=7
+    c_rec = _Clock()
+    monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_FILE", str(drafts_file))
+    monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_MODE", "record")
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_rec, sync=lambda: None))
+    r_rec = _AuditedRunner(c_rec, k=7)
+    t_rec = step_timing.install(r_rec, path=str(tmp_path / "rec"))
+    r_rec.execute_model(sched_k7)
+    assert r_rec.propose_calls == 1
+    rec_row = json.loads(open(t_rec.path).read().splitlines()[0])
+    assert rec_row["kind"] == "verify" and rec_row["B"] == 2 and rec_row["P"] == 2
+    assert rec_row["actual_k"] == 7 and rec_row["min_k"] == 7
+    assert rec_row["valid_rows"] == 16 and rec_row["graph_rows"] == 16
+    assert rec_row["committed_tokens"] == 3 and rec_row["draft_mode"] == "frozen7_record"
+    assert rec_row["frozen_draft_id"] and rec_row["anchor_hash"] and rec_row["draft_hash"]
+
+    # 2. Replay mode at K=3 (skips live drafter, slices exact [:3], shares identical frozen_draft_id)
+    c_k3 = _Clock()
+    monkeypatch.setenv("VLLM_NEURON_EXP002_FROZEN_DRAFTS_MODE", "replay")
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_k3, sync=lambda: None))
+    r_k3 = _AuditedRunner(c_k3, k=3)
+    t_k3 = step_timing.install(r_k3, path=str(tmp_path / "rep_k3"))
+    r_k3.execute_model(sched_k3)
+    assert r_k3.propose_calls == 0  # live drafter skipped!
+    assert r_k3.last_drafts == [[100, 101, 102], [200, 201, 202]]
+    k3_row = json.loads(open(t_k3.path).read().splitlines()[0])
+    assert k3_row["draft_mode"] == "frozen7_replay"
+    assert k3_row["frozen_draft_id"] == rec_row["frozen_draft_id"]
+    assert k3_row["anchor_hash"] == rec_row["anchor_hash"]
+    assert k3_row["draft_ms"] == 0.0 and k3_row["verify_ms"] == pytest.approx(20.0)
+
+    # 3. Replay mode at K=7 shares exact same frozen_draft_id and returns all 7 tokens
+    c_k7 = _Clock()
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_k7, sync=lambda: None))
+    r_k7 = _AuditedRunner(c_k7, k=7)
+    t_k7 = step_timing.install(r_k7, path=str(tmp_path / "rep_k7"))
+    r_k7.execute_model(sched_k7)
+    assert r_k7.propose_calls == 0
+    assert r_k7.last_drafts == [list(range(100, 107)), list(range(200, 207))]
+    k7_row = json.loads(open(t_k7.path).read().splitlines()[0])
+    assert k7_row["frozen_draft_id"] == rec_row["frozen_draft_id"]
+
+    # 4. Anchor mismatch in replay raises RuntimeError (catches initial-KV divergence!)
+    c_bad = _Clock()
+    monkeypatch.setattr(step_timing, "StepTimer", lambda path: real(path, clock=c_bad, sync=lambda: None))
+    r_bad = _AuditedRunner(c_bad, k=3)
+    step_timing.install(r_bad, path=str(tmp_path / "rep_bad"))
+    with pytest.raises(RuntimeError, match="anchor mismatch"):
+        r_bad._propose_draft_token_ids(sched_k3, [[999], [888]])

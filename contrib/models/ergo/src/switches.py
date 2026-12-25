@@ -148,6 +148,10 @@ SWITCHES: dict[str, Switch] = {
         evidence="Only the permission DIAG_SKIP_KV_WRITE needs (attention.py _diag_skip_kv_write): alone it "
         "changes nothing; with it the graph change is keyed through DIAG_SKIP_KV_WRITE.",
     ),
+    _E + "DISPATCH_AUDIT_LOG": Switch(
+        "unset", "diag", SETTINGS, read_in="moe.py",
+        evidence="Diagnostic JSONL path logging which MXFP4 NKI kernel was dispatched at trace time; does not alter graph ops or outputs.",
+    ),
     _E + "SHARD_CACHE": Switch(
         "unset", "host", SETTINGS, read_in="model.py",
         evidence="A directory for the converted weights; the cache tag already carries the layer count, "
