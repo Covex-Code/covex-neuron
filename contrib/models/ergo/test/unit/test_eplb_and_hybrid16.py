@@ -268,3 +268,32 @@ def test_mxfp4_hybrid16_disjoint_dispatch_and_parity(monkeypatch):
     for e in range(4):
         expected += comb[:, e : e + 1] * (e + 1.0)
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_eplb_init_under_meta_device_materializes_cleanly(monkeypatch, tmp_path):
+    """Regression: vLLM constructs ErgoMoE inside ``with torch.device('meta'):``;
+    ``materialize_cte_scales()`` must restore real EPLB lookup tables without NotImplementedError."""
+    monkeypatch.setattr(moe_mod, "_EXPERTS_MXFP4", True)
+    world, E, H, I = 4, 16, 64, 128
+    cfg = ErgoConfig(
+        hidden_size=H, num_hidden_layers=2, num_dense_blocks=1,
+        moe_intermediate_size=I, shared_intermediate_size=64,
+        num_experts=E, num_experts_per_tok=4, torch_dtype=torch.bfloat16,
+    )
+    freq = torch.ones(E)
+    freq[0] = 20.0
+    plan = ep.compute_eplb_redundant_placement(freq, num_ranks=world, extra_slots_per_rank=1)
+    p = tmp_path / "meta_eplb.json"
+    p.write_text(json.dumps({"layers": {"1": plan}, "has_redundant": True}))
+    monkeypatch.setenv("VLLM_NEURON_ERGO_EXPERT_PERM_PATH", str(p))
+    monkeypatch.setattr(moe_mod, "get_tp_group", lambda: _MockGroup(0, world))
+
+    with torch.device("meta"):
+        m = ErgoMoE(cfg, layer_idx=1)
+    assert m.has_redundant_experts and m._eplb_slots_cpu.device.type == "cpu"
+    m.to_empty(device="cpu")
+    m.up_sc.data.fill_(125)
+    m.dn_sc.data.fill_(125)
+    m.materialize_cte_scales()
+    assert m._eplb_slots.device.type == "cpu" and m._eplb_counts.device.type == "cpu"
+    assert int(m._eplb_counts[0].item()) >= 2

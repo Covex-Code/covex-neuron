@@ -494,9 +494,14 @@ class ErgoMoE(nn.Module):
             self.num_physical_experts = len(self.expert_perm)
             self.num_local = El = self.num_physical_experts // tp
             slots_t, counts_t = build_replica_lookup(self.expert_perm, E)
+            # Keep immutable CPU copies so init under ``with torch.device("meta"):`` never loses table data.
+            self._eplb_slots_cpu = slots_t
+            self._eplb_counts_cpu = counts_t
             self.register_buffer("_eplb_slots", slots_t, persistent=False)
             self.register_buffer("_eplb_counts", counts_t, persistent=False)
         else:
+            self._eplb_slots_cpu = None
+            self._eplb_counts_cpu = None
             self.register_buffer("_eplb_slots", None, persistent=False)
             self.register_buffer("_eplb_counts", None, persistent=False)
 
@@ -596,14 +601,14 @@ class ErgoMoE(nn.Module):
 
     def materialize_cte_scales(self) -> None:
         """Build the pre-packed ``[El, 2, I]`` scale buffer for prefill CTE once after weight load."""
-        if getattr(self, "has_redundant_experts", False) and self._eplb_slots is not None:
+        if getattr(self, "has_redundant_experts", False) and self._eplb_slots_cpu is not None:
             dev = self.router_weight.device
             if dev.type == "meta":
-                self._eplb_slots = torch.empty_like(self._eplb_slots, device="meta")
-                self._eplb_counts = torch.empty_like(self._eplb_counts, device="meta")
-            elif self._eplb_slots.device != dev:
-                self._eplb_slots = self._eplb_slots.to(dev)
-                self._eplb_counts = self._eplb_counts.to(dev)
+                self._eplb_slots = torch.empty_like(self._eplb_slots_cpu, device="meta")
+                self._eplb_counts = torch.empty_like(self._eplb_counts_cpu, device="meta")
+            elif self._eplb_slots is None or self._eplb_slots.device != dev:
+                self._eplb_slots = self._eplb_slots_cpu.to(dev)
+                self._eplb_counts = self._eplb_counts_cpu.to(dev)
         if self.experts_mxfp4:
             from .mx4_exact import compute_e5m2_row_exponents, row_exact_e5m2_eligible
 

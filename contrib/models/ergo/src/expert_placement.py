@@ -89,8 +89,8 @@ def build_replica_lookup(
     max_rep = max(counts)
     slots = [s + [s[0]] * (max_rep - len(s)) for s in per_exp]
     return (
-        torch.tensor(slots, dtype=torch.int64),
-        torch.tensor(counts, dtype=torch.int64),
+        torch.tensor(slots, dtype=torch.int64, device="cpu"),
+        torch.tensor(counts, dtype=torch.int64, device="cpu"),
     )
 
 
