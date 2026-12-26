@@ -2,32 +2,37 @@
 """Per-step time split and EXP-002 audit hooks of the Neuron model runner (off by default).
 
 ``VLLM_NEURON_SPEC_STEP_TIMING=<path prefix>`` makes every worker append one JSON line per
-model step to ``<prefix>.rank<rank>.pid<pid>.jsonl`` (or ``<prefix>.<pid>.jsonl`` when rank
-is unavailable). Unset or empty (the default), nothing is wrapped and the runner runs as
-before.
+model step to ``<prefix>.rank<rank>.pid<pid>.jsonl``. Unset or empty (the default), nothing
+is wrapped and the runner runs as before.
 
-Key guarantees (hardened per Codex Pre-Flight Review #2 / R002):
+Key guarantees (hardened per Codex Pre-Flight Reviews R002 & R005):
 1. **Lite completion fence**: On Neuron Lite (``libtorchneuron.so``), ``torch.neuron.synchronize()``
-   may not wait on ``Executor::execute`` ``NrtaFuture``. We therefore fence via a dependent
-   1-element ``.cpu()`` read (``NeuronTensorImpl::Await()``) on the span's output tensor,
-   raising loudly on fence failure when ``VLLM_NEURON_SPEC_STEP_TIMING_STRICT_FENCE=1``.
+   may not wait on ``Executor::execute`` ``NrtaFuture``. We therefore fence every timed span via
+   a dependent 1-element ``.cpu()`` read (``NeuronTensorImpl::Await()``) on the span's output
+   tensor, raising loudly on fence failure when ``VLLM_NEURON_SPEC_STEP_TIMING_STRICT_FENCE=1``.
 2. **Pre-verify state identity (no outcome selection)**: ``pre_verify_state_hash`` is hashed
-   strictly from pre-verify inputs (ordered ``req_ids``, anchor token IDs, positions, and
-   KV block-table/state digest) BEFORE ``_execute_model_forward`` runs. ``output_hash`` is
-   recorded for diagnostics only and never used for paired selection.
-3. **Observed graph geometry**: ``observed_graph_rows``, ``observed_padded_reqs``,
-   ``observed_live_rows``, ``observed_input_shape``, and ``layout_conflict`` are captured
-   directly inside ``_execute_model_forward`` from ``spec_decode_metadata.rows_layout`` and
-   the actual ``input_ids`` tensor, separately from any inferred values.
-4. **Separate consumed vs produced draft attribution**: ``consumed_draft_hash`` (from
-   ``scheduler_output.scheduled_spec_decode_tokens``) is tracked separately from
-   ``produced_draft_hash`` (generated after sampling for the NEXT step). ``consumed_draft_gen_ms``
-   links the current verify step back to the exact prior proposal span that produced its drafts.
-5. **Immutable frozen7 replay bank**: Keyed by ``(batch_id, pre_verify_state_hash, req_order_hash)``,
-   validates width==7 on every source row, returns a CPU ``int32`` tensor matching sync mode's
-   proposer contract, and disarms after ``VLLM_NEURON_EXP002_MAX_EVENTS`` events.
-6. **Zero diagnostic overhead inside timed spans**: All hashing, host copies for diagnostics,
-   and JSONL disk appends happen strictly outside timed ``t0..t1`` windows.
+   strictly from pre-verify inputs (ordered ``req_ids``, ALL request anchor token IDs and
+   positions, ``kv_id``, KV block-table digest, and ``input_id``) BEFORE ``_execute_model_forward``
+   runs. ``output_hash_diag`` is recorded for diagnostics only and never used for paired selection.
+3. **Real forward-observed RowLayout geometry**: ``observed_graph_rows``, ``observed_padded_reqs``,
+   ``observed_live_rows`` (from ``dspark_rows.RowLayout.live_rows``), ``observed_num_draft``,
+   ``observed_cu_sampled``, ``observed_input_shape``, ``observed_has_layout``, and
+   ``layout_conflict`` are captured directly inside ``_execute_model_forward``. Missing layout
+   is NEVER backfilled with inferred values on verify steps.
+4. **Separate consumed vs produced draft attribution & unique proposal IDs**: Every proposal
+   gets a monotonic ``produced_proposal_id``; FIFO matching binds each verify step's
+   ``consumed_proposal_id`` and ``consumed_draft_gen_ms`` to the exact prior proposal even when
+   repeated drafts share an identical content hash.
+5. **Dynamic event binding (`EXP002_R2_EVENT_BINDING_FILE`)**: Supports an atomic JSON control
+   file updated by the driver before each restored event (falling back to ``EXP002_R2_*`` env
+   vars), allowing one long-lived worker to bind successive planned event and state IDs.
+6. **Diagnostic overhead separation**: Time spent in instrumentation hooks (hashing, host
+   diagnostic copies, frozen7 bank I/O) is tracked separately in ``diag_ms`` and excluded from
+   ``host_ms``; ``VLLM_NEURON_SPEC_STEP_TIMING_DIAG_OFF=1`` disables diagnostic hashing for
+   direct instrumented-vs-diag-off overhead checks.
+7. **Observed zero commitments vs missing output evidence**: ``output_observed`` explicitly
+   distinguishes a verified zero-token commit (``sampled_token_ids=[[], ...]``) from missing
+   output evidence (``out is None`` or missing ``sampled_token_ids``).
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import json
 import logging
 import os
 import time
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from typing import Any, Callable
 
@@ -105,7 +111,6 @@ def _lite_completion_fence(output_obj: Any = None, strict: bool = False) -> str:
                 raise RuntimeError(f"Lite tensor completion fence failed: {exc}") from exc
             logger.warning("step_timing: tensor_await_cpu_slice failed: %s", exc)
             return "fence_failed"
-    # Fallback when running on CPU or no device tensor was returned
     try:
         import torch
 
@@ -150,6 +155,33 @@ def _arm_persistent_key_ledger() -> None:
         logger.debug("step_timing: could not arm persistent_key_recorder_patch: %s", exc)
 
 
+def _read_event_binding() -> dict[str, str]:
+    """Read dynamic per-event binding from ``EXP002_R2_EVENT_BINDING_FILE`` if present, else env vars."""
+    binding = {
+        "run_id": os.environ.get("EXP002_R2_RUN_ID", ""),
+        "mode_tag": os.environ.get("EXP002_R2_MODE", ""),
+        "batch_id": os.environ.get("EXP002_R2_BATCH_ID", ""),
+        "pair_id": os.environ.get("EXP002_R2_PAIR_ID", ""),
+        "repeat_id": os.environ.get("EXP002_R2_REPEAT_ID", ""),
+        "event_id": os.environ.get("EXP002_R2_EVENT_ID", ""),
+        "input_id": os.environ.get("EXP002_R2_INPUT_ID", ""),
+        "kv_id": os.environ.get("EXP002_R2_KV_ID", ""),
+        "rng_id": os.environ.get("EXP002_R2_RNG_ID", ""),
+    }
+    bfile = os.environ.get("EXP002_R2_EVENT_BINDING_FILE", "").strip()
+    if bfile and os.path.isfile(bfile):
+        try:
+            with open(bfile, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k in binding:
+                    if k in data and data[k] is not None:
+                        binding[k] = str(data[k])
+        except Exception as exc:
+            logger.warning("step_timing: failed to read event binding file %s: %s", bfile, exc)
+    return binding
+
+
 @contextmanager
 def span(name: str):
     """Add the time of the block to ``name`` in the open step; a no-op when timing is off."""
@@ -165,8 +197,8 @@ class _Frozen7DraftBank:
     """Immutable key-addressed frozen7 draft bank (no positional cursor, no append race).
 
     Entries are keyed by ``(batch_id, pre_verify_state_hash, req_order_hash)``.
-    - ``record`` mode (rank 0 only): validates width==7 for every row, rejects partial/warmup
-      steps, and writes an immutable JSON bank atomically on each recorded event.
+    - ``record`` mode (rank 0 only): validates width==7 for every row, rejects duplicate
+      overwrites, and writes an immutable JSON bank atomically.
     - ``replay`` mode: looks up exact key, validates width==7 on every source row, slices
       ``[:target_k]``, returns a CPU ``torch.int32`` tensor (matching sync proposer contract),
       and disarms after ``max_events`` events.
@@ -182,7 +214,6 @@ class _Frozen7DraftBank:
         self.events_handled = 0
         self._bank: dict[str, dict[str, Any]] = {}
         self.last_produced_draft_id = ""
-        self.last_consumed_parent_draft_id = ""
         self._consumed_parent_by_draft_hash: dict[str, str] = {}
         if mode == "replay":
             with open(path, encoding="utf-8") as f:
@@ -190,7 +221,6 @@ class _Frozen7DraftBank:
             if not isinstance(data, dict) or "entries" not in data:
                 raise ValueError(f"Invalid frozen7 bank format in {path}")
             self._bank = data["entries"]
-            # Pre-index consumed draft hashes (K=3 and K=7) so verify steps resolve parent_id immediately
             for entry in self._bank.values():
                 e_req_ids = entry.get("req_ids") or []
                 e_drafts = entry.get("drafts") or []
@@ -237,7 +267,6 @@ class _Frozen7DraftBank:
             "drafts": drafts,
         }
         self._bank[key] = entry
-        # Register both full-7 and prefix-3 draft hashes for downstream consumed lookup
         for k_slice in (3, 7):
             dh = _hash_canonical([[r, row[:k_slice]] for r, row in zip(req_ids, drafts)])
             self._consumed_parent_by_draft_hash[dh] = draft_id
@@ -284,7 +313,6 @@ class _Frozen7DraftBank:
         if return_tensor:
             import torch
 
-            # Sync-mode proposer returns a CPU int32 tensor (never a device tensor)
             return torch.tensor(sliced, dtype=torch.int32, device="cpu"), draft_id
         return sliced, draft_id
 
@@ -302,6 +330,7 @@ class StepTimer:
         sync: Callable[[], None] | None = None,
         rank: int = 0,
         strict_fence: bool = False,
+        diag_off: bool = False,
     ) -> None:
         self.path = path
         self._clock = clock
@@ -309,15 +338,18 @@ class StepTimer:
         self.rank = rank
         self.pid = os.getpid()
         self.strict_fence = strict_fence
+        self.diag_off = diag_off
         self._spans: dict[str, float] = {}
         self._fences: dict[str, str] = {}
+        self._diag_ms = 0.0
         self._t_start: float | None = None
         self._t_prev_end: float | None = None
         self._gap_ms = 0.0
         self.kind = "other"
         self.steps = 0
         self._meta: dict[str, Any] = {}
-        self._produced_draft_ms_by_hash: dict[str, float] = {}
+        self._proposal_seq = 0
+        self._produced_proposals_by_hash: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
         self._last_output_obj: Any = None
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 
@@ -326,6 +358,14 @@ class StepTimer:
             self._custom_sync()
             return "custom_sync"
         return _lite_completion_fence(output_obj, strict=self.strict_fence)
+
+    @contextmanager
+    def _diag_span(self):
+        t0 = self._clock()
+        try:
+            yield
+        finally:
+            self._diag_ms += (self._clock() - t0) * 1e3
 
     @contextmanager
     def span(self, name: str, output_getter: Callable[[], Any] | None = None):
@@ -345,30 +385,29 @@ class StepTimer:
         self._t_start = now
         self._spans = {}
         self._fences = {}
+        self._diag_ms = 0.0
         self.kind = "other"
         self._last_output_obj = None
+        with self._diag_span():
+            binding = _read_event_binding()
         # Reset every per-step audit field so stale data can NEVER leak across steps
         self._meta = {
             "rank": self.rank,
             "pid": self.pid,
-            "run_id": os.environ.get("EXP002_R2_RUN_ID", ""),
-            "mode_tag": os.environ.get("EXP002_R2_MODE", ""),
-            "batch_id": os.environ.get("EXP002_R2_BATCH_ID", ""),
-            "pair_id": os.environ.get("EXP002_R2_PAIR_ID", ""),
-            "repeat_id": os.environ.get("EXP002_R2_REPEAT_ID", ""),
-            "event_id": os.environ.get("EXP002_R2_EVENT_ID", ""),
-            "input_id": os.environ.get("EXP002_R2_INPUT_ID", ""),
-            "kv_id": os.environ.get("EXP002_R2_KV_ID", ""),
-            "rng_id": os.environ.get("EXP002_R2_RNG_ID", ""),
+            "diag_off": self.diag_off,
+            **binding,
             "B": 0,
             "P_inferred": 0,
             "actual_k": 0,
             "min_k": 0,
             "valid_rows_inferred": 0,
             "graph_rows_inferred": 0,
+            "observed_has_layout": False,
             "observed_graph_rows": None,
             "observed_padded_reqs": None,
             "observed_live_rows": None,
+            "observed_num_draft": None,
+            "observed_cu_sampled": None,
             "observed_input_shape": None,
             "layout_conflict": False,
             "req_order_hash": "",
@@ -376,70 +415,82 @@ class StepTimer:
             "consumed_draft_hash": "",
             "consumed_draft_prefix3_hash": "",
             "consumed_draft_parent_id": "",
+            "consumed_proposal_id": "",
             "consumed_draft_gen_ms": None,
             "produced_draft_hash": "",
             "produced_draft_id": "",
+            "produced_proposal_id": "",
+            "output_observed": False,
             "committed_tokens": 0,
             "output_hash_diag": "",
             "draft_mode": "ondemand",
         }
 
     def note_scheduler_input(self, scheduler_output: Any, runner: Any) -> list[str]:
-        """Record pre-step scheduler metadata (runs outside timed forward span)."""
-        spec_toks = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
-        if spec_toks:
-            self.kind = "verify"
-            req_ids = list(spec_toks.keys())
-            ks = [len(spec_toks[r]) for r in req_ids]
-            valid_rows = sum(1 + k for k in ks)
-            b_size = len(req_ids)
-            actual_k = max(ks) if ks else 0
-            min_k = min(ks) if ks else 0
-            consumed_hash = _hash_canonical([[r, [int(t) for t in spec_toks[r]]] for r in req_ids])
-            prefix3_hash = _hash_canonical([[r, [int(t) for t in spec_toks[r][:3]]] for r in req_ids])
-            req_order_hash = _hash_canonical(req_ids)
-        else:
-            req_ids = list(getattr(getattr(runner, "input_batch", None), "req_ids", []) or [])
-            if not req_ids:
-                nst = getattr(scheduler_output, "num_scheduled_tokens", None)
-                if isinstance(nst, dict):
-                    req_ids = list(nst.keys())
-            b_size = 0
-            actual_k = 0
-            min_k = 0
-            valid_rows = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
-            consumed_hash = ""
-            prefix3_hash = ""
-            req_order_hash = _hash_canonical(req_ids) if req_ids else ""
+        """Record pre-step scheduler metadata (tracked in diag_ms, outside timed spans)."""
+        with self._diag_span():
+            spec_toks = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+            if spec_toks:
+                self.kind = "verify"
+                req_ids = list(spec_toks.keys())
+                ks = [len(spec_toks[r]) for r in req_ids]
+                valid_rows = sum(1 + k for k in ks)
+                b_size = len(req_ids)
+                actual_k = max(ks) if ks else 0
+                min_k = min(ks) if ks else 0
+                if self.diag_off:
+                    consumed_hash = ""
+                    prefix3_hash = ""
+                    req_order_hash = ""
+                else:
+                    consumed_hash = _hash_canonical([[r, [int(t) for t in spec_toks[r]]] for r in req_ids])
+                    prefix3_hash = _hash_canonical([[r, [int(t) for t in spec_toks[r][:3]]] for r in req_ids])
+                    req_order_hash = _hash_canonical(req_ids)
+            else:
+                req_ids = list(getattr(getattr(runner, "input_batch", None), "req_ids", []) or [])
+                if not req_ids:
+                    nst = getattr(scheduler_output, "num_scheduled_tokens", None)
+                    if isinstance(nst, dict):
+                        req_ids = list(nst.keys())
+                ks = []
+                b_size = 0
+                actual_k = 0
+                min_k = 0
+                valid_rows = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
+                consumed_hash = ""
+                prefix3_hash = ""
+                req_order_hash = "" if self.diag_off else (_hash_canonical(req_ids) if req_ids else "")
 
-        inp_batch = getattr(runner, "input_batch", None)
-        p_inf = int(getattr(inp_batch, "padded_num_reqs", 0) or getattr(inp_batch, "num_reqs", 0) or b_size)
-        g_inf = int(
-            getattr(scheduler_output, "padded_total_num_scheduled_tokens", 0)
-            or (p_inf * (actual_k + 1) if self.kind == "verify" else valid_rows)
-        )
-        # Pre-verify KV/request metadata if available from scheduler_output / input_batch
-        num_comp = getattr(scheduler_output, "num_scheduled_tokens", None)
-        pre_kv_tokens = (
-            {r: int(num_comp.get(r, 0)) for r in req_ids}
-            if isinstance(num_comp, dict) and req_ids
-            else {}
-        )
-        self._meta.update(
-            B=b_size,
-            P_inferred=p_inf,
-            actual_k=actual_k,
-            min_k=min_k,
-            valid_rows_inferred=valid_rows,
-            graph_rows_inferred=g_inf,
-            req_order_hash=req_order_hash,
-            consumed_draft_hash=consumed_hash,
-            consumed_draft_prefix3_hash=prefix3_hash,
-            consumed_draft_gen_ms=self._produced_draft_ms_by_hash.get(consumed_hash),
-            _pre_kv_tokens_tmp=pre_kv_tokens,
-            _req_ids_tmp=req_ids,
-        )
-        return req_ids
+            inp_batch = getattr(runner, "input_batch", None)
+            p_inf = int(getattr(inp_batch, "padded_num_reqs", 0) or getattr(inp_batch, "num_reqs", 0) or b_size)
+            g_inf = int(
+                getattr(scheduler_output, "padded_total_num_scheduled_tokens", 0)
+                or (p_inf * (actual_k + 1) if self.kind == "verify" else valid_rows)
+            )
+            # FIFO lookup links THIS verify step's consumed draft to the EXACT prior proposal_id!
+            consumed_prop_id = ""
+            consumed_gen_ms = None
+            if consumed_hash and self._produced_proposals_by_hash.get(consumed_hash):
+                entry = self._produced_proposals_by_hash[consumed_hash].popleft()
+                consumed_prop_id = str(entry["proposal_id"])
+                consumed_gen_ms = float(entry["draft_ms"])
+
+            self._meta.update(
+                B=b_size,
+                P_inferred=p_inf,
+                actual_k=actual_k,
+                min_k=min_k,
+                valid_rows_inferred=valid_rows,
+                graph_rows_inferred=g_inf,
+                req_order_hash=req_order_hash,
+                consumed_draft_hash=consumed_hash,
+                consumed_draft_prefix3_hash=prefix3_hash,
+                consumed_proposal_id=consumed_prop_id,
+                consumed_draft_gen_ms=consumed_gen_ms,
+                _ks_tmp=ks,
+                _req_ids_tmp=req_ids,
+            )
+            return req_ids
 
     def note_forward_inputs(
         self,
@@ -448,113 +499,162 @@ class StepTimer:
         attn_metadata: Any,
         spec_decode_metadata: Any,
     ) -> None:
-        """Capture REAL observed graph geometry and pre-verify input state hash BEFORE forward."""
-        obs_shape: list[int] | None = None
-        obs_input_rows: int | None = None
-        if input_ids is not None and hasattr(input_ids, "shape"):
-            obs_shape = [int(d) for d in input_ids.shape]
-            if len(obs_shape) == 1:
-                obs_input_rows = obs_shape[0]
-            elif len(obs_shape) >= 2:
-                obs_input_rows = obs_shape[0] * obs_shape[1]
+        """Capture REAL observed RowLayout geometry and pre-verify state hash BEFORE forward."""
+        if self.diag_off:
+            return
+        with self._diag_span():
+            obs_shape: list[int] | None = None
+            obs_input_rows: int | None = None
+            if input_ids is not None and hasattr(input_ids, "shape"):
+                obs_shape = [int(d) for d in input_ids.shape]
+                if len(obs_shape) == 1:
+                    obs_input_rows = obs_shape[0]
+                elif len(obs_shape) >= 2:
+                    obs_input_rows = obs_shape[0] * obs_shape[1]
 
-        rows_layout = getattr(spec_decode_metadata, "rows_layout", None) if spec_decode_metadata is not None else None
-        obs_g_rows: int | None = None
-        obs_p_reqs: int | None = None
-        obs_live_rows: int | None = None
-        conflict = False
-        anchor_toks: list[int] = []
-        anchor_pos: list[int] = []
+            rows_layout = getattr(spec_decode_metadata, "rows_layout", None) if spec_decode_metadata is not None else None
+            obs_has_layout = False
+            obs_g_rows: int | None = None
+            obs_p_reqs: int | None = None
+            obs_live_rows: int | None = None
+            obs_num_draft: list[int] | None = None
+            obs_cu_sampled: list[int] | None = None
+            conflict = False
+            anchor_toks: list[int] = []
+            anchor_pos: list[int] = []
 
-        if rows_layout is not None:
-            obs_g_rows = int(rows_layout.graph_rows)
-            obs_p_reqs = int(rows_layout.padded_reqs)
-            live_arr = getattr(rows_layout, "live", None)
-            if live_arr is not None:
-                obs_live_rows = int(sum(1 for x in (live_arr.tolist() if hasattr(live_arr, "tolist") else live_arr) if x))
-            if obs_input_rows is not None and obs_input_rows != obs_g_rows:
-                conflict = True
-            # Extract pre-verify anchor token & position for each live request slot
-            cu_s = getattr(rows_layout, "cu_sampled", None)
-            num_d = getattr(rows_layout, "num_draft", None)
-            if cu_s is not None and num_d is not None and input_ids is not None and hasattr(input_ids, "detach"):
-                ids_cpu = input_ids.detach().cpu().reshape(-1).tolist()
-                pos_cpu = positions.detach().cpu().reshape(-1).tolist() if (positions is not None and hasattr(positions, "detach")) else []
-                cu_list = cu_s.tolist() if hasattr(cu_s, "tolist") else list(cu_s)
-                nd_list = num_d.tolist() if hasattr(num_d, "tolist") else list(num_d)
-                prev_end = 0
-                for end_i, nd_i in zip(cu_list, nd_list):
-                    if end_i > prev_end and prev_end < len(ids_cpu):
-                        anchor_toks.append(int(ids_cpu[prev_end]))
-                        if prev_end < len(pos_cpu):
-                            anchor_pos.append(int(pos_cpu[prev_end]))
-                    prev_end = int(end_i)
-        elif obs_shape is not None:
-            obs_g_rows = obs_input_rows
-            obs_p_reqs = obs_shape[0] if len(obs_shape) >= 2 else self._meta.get("B", 0)
-            obs_live_rows = self._meta.get("valid_rows_inferred")
-            if input_ids is not None and hasattr(input_ids, "detach"):
-                ids_cpu = input_ids.detach().cpu().tolist()
-                if obs_shape and len(obs_shape) == 2:
-                    anchor_toks = [int(row[0]) for row in ids_cpu]
-                elif obs_shape and len(obs_shape) == 1 and ids_cpu:
-                    anchor_toks = [int(ids_cpu[0])]
-            if positions is not None and hasattr(positions, "detach"):
-                pos_cpu = positions.detach().cpu().tolist()
-                if isinstance(pos_cpu, list) and pos_cpu:
-                    anchor_pos = [int(row[0]) for row in pos_cpu] if isinstance(pos_cpu[0], list) else [int(pos_cpu[0])]
+            if rows_layout is not None:
+                obs_has_layout = True
+                obs_g_rows = int(rows_layout.graph_rows)
+                obs_p_reqs = int(rows_layout.padded_reqs)
+                # Real dspark_rows.RowLayout exposes integer `.live_rows`!
+                raw_live = getattr(rows_layout, "live_rows", None)
+                if raw_live is not None:
+                    obs_live_rows = int(raw_live)
+                cu_s = getattr(rows_layout, "cu_sampled", None)
+                num_d = getattr(rows_layout, "num_draft", None)
+                if num_d is not None:
+                    obs_num_draft = [int(x) for x in (num_d.tolist() if hasattr(num_d, "tolist") else list(num_d))]
+                if cu_s is not None:
+                    obs_cu_sampled = [int(x) for x in (cu_s.tolist() if hasattr(cu_s, "tolist") else list(cu_s))]
 
-        # Include block-table digest if present in attn_metadata (proves identical pre-verify KV layout)
-        kv_meta_digest = ""
-        if isinstance(attn_metadata, dict) and attn_metadata:
-            first_md = next(iter(attn_metadata.values()))
-            if isinstance(first_md, dict):
-                bt = first_md.get("block_table_tensor")
-                if bt is not None and hasattr(bt, "detach"):
-                    kv_meta_digest = _hash_canonical(bt.detach().cpu().tolist())
+                # Validate internal consistency of layout vs actual input_ids shape
+                if obs_input_rows is None or obs_input_rows != obs_g_rows:
+                    conflict = True
+                if obs_live_rows is None or obs_live_rows <= 0 or obs_live_rows > obs_g_rows:
+                    conflict = True
+                if obs_num_draft is None or len(obs_num_draft) != obs_p_reqs:
+                    conflict = True
+                if obs_cu_sampled is None or len(obs_cu_sampled) != obs_p_reqs:
+                    conflict = True
+                elif obs_num_draft is not None and obs_cu_sampled and obs_cu_sampled[-1] != sum(d + 1 for d in obs_num_draft):
+                    conflict = True
 
-        pre_state_obj = {
-            "req_order_hash": self._meta.get("req_order_hash", ""),
-            "anchor_toks": anchor_toks,
-            "anchor_pos": anchor_pos,
-            "kv_id": self._meta.get("kv_id", ""),
-            "kv_meta_digest": kv_meta_digest,
-            "input_id": self._meta.get("input_id", ""),
-        }
-        self._meta.update(
-            observed_graph_rows=obs_g_rows,
-            observed_padded_reqs=obs_p_reqs,
-            observed_live_rows=obs_live_rows,
-            observed_input_shape=obs_shape,
-            layout_conflict=conflict,
-            pre_verify_state_hash=_hash_canonical(pre_state_obj),
-        )
+                # Extract pre-verify anchor token & position for EVERY live request slot
+                if obs_cu_sampled and obs_num_draft and input_ids is not None and hasattr(input_ids, "detach"):
+                    ids_cpu = input_ids.detach().cpu().reshape(-1).tolist()
+                    pos_cpu = positions.detach().cpu().reshape(-1).tolist() if (positions is not None and hasattr(positions, "detach")) else []
+                    prev_end = 0
+                    for end_i, nd_i in zip(obs_cu_sampled, obs_num_draft):
+                        if end_i > prev_end and prev_end < len(ids_cpu):
+                            anchor_toks.append(int(ids_cpu[prev_end]))
+                            if prev_end < len(pos_cpu):
+                                anchor_pos.append(int(pos_cpu[prev_end]))
+                        prev_end = int(end_i)
+            elif obs_shape is not None:
+                obs_g_rows = obs_input_rows
+                obs_p_reqs = obs_shape[0] if len(obs_shape) >= 2 else self._meta.get("B", 0)
+                # NEVER backfill inferred live_rows on a verify step without rows_layout!
+                obs_live_rows = None if self.kind == "verify" else self._meta.get("valid_rows_inferred")
+                if input_ids is not None and hasattr(input_ids, "detach"):
+                    ids_cpu = input_ids.detach().cpu().tolist()
+                    pos_cpu = positions.detach().cpu().tolist() if (positions is not None and hasattr(positions, "detach")) else []
+                    if len(obs_shape) == 2:
+                        anchor_toks = [int(row[0]) for row in ids_cpu]
+                        if isinstance(pos_cpu, list) and pos_cpu and isinstance(pos_cpu[0], list):
+                            anchor_pos = [int(row[0]) for row in pos_cpu]
+                    elif len(obs_shape) == 1 and ids_cpu:
+                        ks = self._meta.get("_ks_tmp") or []
+                        if ks and sum(1 + k for k in ks) <= len(ids_cpu):
+                            # Walk EVERY request's flat anchor offset so changing the LAST anchor is always caught!
+                            off = 0
+                            for k_i in ks:
+                                anchor_toks.append(int(ids_cpu[off]))
+                                if off < len(pos_cpu):
+                                    anchor_pos.append(int(pos_cpu[off]))
+                                off += 1 + int(k_i)
+                        else:
+                            anchor_toks = [int(x) for x in ids_cpu]
+                            anchor_pos = [int(x) for x in pos_cpu] if isinstance(pos_cpu, list) else []
+
+            kv_meta_digest = ""
+            if isinstance(attn_metadata, dict) and attn_metadata:
+                first_md = next(iter(attn_metadata.values()))
+                if isinstance(first_md, dict):
+                    bt = first_md.get("block_table_tensor")
+                    if bt is not None and hasattr(bt, "detach"):
+                        kv_meta_digest = _hash_canonical(bt.detach().cpu().tolist())
+
+            pre_state_obj = {
+                "req_order_hash": self._meta.get("req_order_hash", ""),
+                "anchor_toks": anchor_toks,
+                "anchor_pos": anchor_pos,
+                "kv_id": self._meta.get("kv_id", ""),
+                "kv_meta_digest": kv_meta_digest,
+                "input_id": self._meta.get("input_id", ""),
+            }
+            self._meta.update(
+                observed_has_layout=obs_has_layout,
+                observed_graph_rows=obs_g_rows,
+                observed_padded_reqs=obs_p_reqs,
+                observed_live_rows=obs_live_rows,
+                observed_num_draft=obs_num_draft,
+                observed_cu_sampled=obs_cu_sampled,
+                observed_input_shape=obs_shape,
+                layout_conflict=conflict,
+                pre_verify_state_hash=_hash_canonical(pre_state_obj),
+            )
 
     def note_produced_drafts(self, draft_out: Any, req_ids: list[str], draft_ms: float, produced_id: str = "") -> None:
-        """Record drafts produced AFTER sampling (for the NEXT verify step)."""
-        drafts = _extract_token_lists(draft_out)
-        if drafts and req_ids and len(drafts) == len(req_ids):
-            dh = _hash_canonical([[r, row] for r, row in zip(req_ids, drafts)])
-        elif drafts:
-            dh = _hash_canonical(drafts)
-        else:
-            dh = ""
-        if dh:
-            self._produced_draft_ms_by_hash[dh] = round(draft_ms, 3)
-        self._meta["produced_draft_hash"] = dh
-        self._meta["produced_draft_id"] = produced_id or dh
+        """Record drafts produced AFTER sampling (for the NEXT verify step) with unique proposal_id."""
+        with self._diag_span():
+            self._proposal_seq += 1
+            prop_id = f"prop_r{self.rank}_p{self.pid}_{self._proposal_seq}"
+            if self.diag_off:
+                self._meta["produced_proposal_id"] = prop_id
+                return
+            drafts = _extract_token_lists(draft_out)
+            if drafts and req_ids and len(drafts) == len(req_ids):
+                dh = _hash_canonical([[r, row] for r, row in zip(req_ids, drafts)])
+            elif drafts:
+                dh = _hash_canonical(drafts)
+            else:
+                dh = ""
+            if dh:
+                self._produced_proposals_by_hash[dh].append({
+                    "proposal_id": prop_id,
+                    "draft_ms": round(float(draft_ms), 3),
+                    "produced_draft_id": produced_id or dh,
+                })
+            self._meta["produced_draft_hash"] = dh
+            self._meta["produced_draft_id"] = produced_id or dh
+            self._meta["produced_proposal_id"] = prop_id
 
     def note_output(self, out: Any, draft_mode: str = "ondemand", consumed_parent_id: str = "") -> None:
-        """Record post-step committed token counts and diagnostic output hash (never for selection)."""
+        """Record post-step committed token counts (preserving observed 0!) and diagnostic output hash."""
         self._last_output_obj = out
-        sampled = _extract_token_lists(getattr(out, "sampled_token_ids", None))
-        committed = sum(len(row) for row in sampled)
-        self._meta.update(
-            committed_tokens=committed,
-            output_hash_diag=_hash_canonical(sampled) if sampled else "",
-            draft_mode=draft_mode,
-            consumed_draft_parent_id=consumed_parent_id,
-        )
+        with self._diag_span():
+            raw_sampled = getattr(out, "sampled_token_ids", None) if out is not None else None
+            output_observed = raw_sampled is not None
+            sampled = _extract_token_lists(raw_sampled) if output_observed else []
+            committed = sum(len(row) for row in sampled)
+            self._meta.update(
+                output_observed=output_observed,
+                committed_tokens=committed,
+                output_hash_diag="" if (self.diag_off or not output_observed) else _hash_canonical(sampled),
+                draft_mode=draft_mode,
+                consumed_draft_parent_id=consumed_parent_id,
+            )
 
     def end_step(self) -> dict[str, Any] | None:
         if self._t_start is None:
@@ -564,6 +664,9 @@ class StepTimer:
         total = (end - self._t_start) * 1e3
         s = self._spans
         verify, sample, draft = s.get("verify", 0.0), s.get("sample", 0.0), s.get("draft", 0.0)
+        diag = self._diag_ms
+        # Separate instrumentation/bank overhead (`diag_ms`) from runner `host_ms`!
+        host = total - verify - sample - draft - diag
         clean_meta = {k: v for k, v in self._meta.items() if not k.startswith("_")}
         row = {
             "step": self.steps,
@@ -573,14 +676,14 @@ class StepTimer:
             "sample_ms": round(sample, 3),
             "draft_ms": round(draft, 3),
             "ring_clear_ms": round(s.get("ring_clear", 0.0), 3),
-            "host_ms": round(total - verify - sample - draft, 3),
+            "diag_ms": round(diag, 3),
+            "host_ms": round(host, 3),
             "total_ms": round(total, 3),
             "fences": {**self._fences, "end": end_fence},
             **clean_meta,
         }
         self.steps += 1
         self._t_start, self._t_prev_end = None, end
-        # Disk write strictly OUTSIDE timed t0..end window!
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         return row
@@ -595,7 +698,13 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
     _arm_persistent_key_ledger()
     rank = _worker_rank(runner)
     strict_fence = os.environ.get("VLLM_NEURON_SPEC_STEP_TIMING_STRICT_FENCE", "0") == "1"
-    timer = StepTimer(f"{prefix}.rank{rank}.pid{os.getpid()}.jsonl", rank=rank, strict_fence=strict_fence)
+    diag_off = os.environ.get("VLLM_NEURON_SPEC_STEP_TIMING_DIAG_OFF", "0") == "1"
+    timer = StepTimer(
+        f"{prefix}.rank{rank}.pid{os.getpid()}.jsonl",
+        rank=rank,
+        strict_fence=strict_fence,
+        diag_off=diag_off,
+    )
     _ACTIVE = timer
 
     frozen_path = os.environ.get("VLLM_NEURON_EXP002_FROZEN_DRAFTS_FILE", "").strip()
@@ -607,7 +716,6 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
     orig_forward = runner._execute_model_forward
 
     def _forward_wrapped(*args, **kwargs):
-        # Capture REAL observed graph geometry & pre-verify state hash BEFORE timed span starts!
         input_ids = kwargs.get("input_ids", args[0] if len(args) > 0 else None)
         positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
         attn_md = kwargs.get("attn_metadata", args[3] if len(args) > 3 else None)
@@ -642,11 +750,11 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
         if frozen_bank is not None and frozen_bank.mode == "replay" and not frozen_bank.disarmed:
             drafter = getattr(runner, "drafter", None)
             target_k = int(getattr(drafter, "num_speculative_tokens", 0) or os.environ.get("EXP002_R2_SPEC_K", "7"))
-            # Bypass live drafter completely; return CPU int32 tensor matching sync proposer contract
             return_tensor = getattr(runner, "device", None) is not None or os.environ.get("EXP002_R2_FORCE_CPU_TENSOR", "0") == "1"
-            out, prod_id = frozen_bank.replay(
-                batch_id, pre_hash, req_hash, target_k=target_k, req_ids=req_ids, return_tensor=return_tensor
-            )
+            with timer._diag_span():
+                out, prod_id = frozen_bank.replay(
+                    batch_id, pre_hash, req_hash, target_k=target_k, req_ids=req_ids, return_tensor=return_tensor
+                )
             timer.note_produced_drafts(out, req_ids, draft_ms=0.0, produced_id=prod_id)
             return out
 
@@ -658,7 +766,8 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
         this_draft_ms = timer._spans.get("draft", 0.0) - prev_d
         prod_id = ""
         if frozen_bank is not None and frozen_bank.mode == "record" and not frozen_bank.disarmed:
-            prod_id = frozen_bank.record(batch_id, pre_hash, req_hash, out, req_ids)
+            with timer._diag_span():
+                prod_id = frozen_bank.record(batch_id, pre_hash, req_hash, out, req_ids)
         timer.note_produced_drafts(out, req_ids, draft_ms=this_draft_ms, produced_id=prod_id)
         return out
 
@@ -687,5 +796,5 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
 
     runner.execute_model = execute_model
     runner.sample_tokens = sample_tokens_wrapper
-    logger.info("Step timing on (%s, rank=%d): %s", draft_mode_label, rank, timer.path)
+    logger.info("Step timing on (%s, rank=%d, diag_off=%s): %s", draft_mode_label, rank, diag_off, timer.path)
     return timer
