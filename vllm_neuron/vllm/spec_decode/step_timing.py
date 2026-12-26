@@ -93,13 +93,33 @@ def _find_first_device_tensor(obj: Any) -> Any:
     return None
 
 
-def _lite_completion_fence(output_obj: Any = None, strict: bool = False) -> str:
+def _has_host_materialized_values(obj: Any) -> bool:
+    """True when `obj` holds synchronous host-materialized outputs (e.g. Python token lists
+    returned by `_sample` / `ModelRunnerOutput`, or a CPU tensor returned by `_propose_draft_token_ids`)."""
+    if obj is None:
+        return False
+    if hasattr(obj, "device") and hasattr(obj, "numel"):
+        return getattr(obj.device, "type", "") == "cpu" and obj.numel() > 0
+    if isinstance(obj, (list, tuple)):
+        return True
+    if hasattr(obj, "sampled_token_ids") and getattr(obj, "sampled_token_ids") is not None:
+        return True
+    return False
+
+
+def _lite_completion_fence(
+    output_obj: Any = None,
+    strict: bool = False,
+    allow_host_materialized: bool = False,
+) -> str:
     """Block until Lite's async NEFF executor finishes producing ``output_obj``.
 
-    Uses a 1-element dependent ``.cpu()`` copy (``NeuronTensorImpl::Await()``) whenever a
-    non-CPU tensor is present, avoiding ``torch.neuron.synchronize()`` which can return early
-    on ``libtorch_neuronx_lite``. Returns the fence method label used; raises on failure if
-    ``strict=True``.
+    - Non-CPU device tensor -> 1-element dependent ``.cpu()`` copy (``NeuronTensorImpl::Await()``)
+      returning ``"tensor_await_cpu_slice"``; raises on failure if ``strict=True``.
+    - Already-materialized synchronous host return (when ``allow_host_materialized=True``, e.g.
+      ``_sample`` token lists, ``_propose_draft_token_ids`` CPU drafts tensor, or ``ModelRunnerOutput``
+      with ``output_observed=True``) -> ``"host_materialized_sync_return"``.
+    - Otherwise falls back or returns ``"cpu_noop"``.
     """
     dev_t = _find_first_device_tensor(output_obj)
     if dev_t is not None:
@@ -111,6 +131,8 @@ def _lite_completion_fence(output_obj: Any = None, strict: bool = False) -> str:
                 raise RuntimeError(f"Lite tensor completion fence failed: {exc}") from exc
             logger.warning("step_timing: tensor_await_cpu_slice failed: %s", exc)
             return "fence_failed"
+    if allow_host_materialized and _has_host_materialized_values(output_obj):
+        return "host_materialized_sync_return"
     try:
         import torch
 
@@ -350,14 +372,19 @@ class StepTimer:
         self._meta: dict[str, Any] = {}
         self._proposal_seq = 0
         self._produced_proposals_by_hash: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+        self._binding_verify_counts: dict[tuple[str, str, str, str], int] = defaultdict(int)
         self._last_output_obj: Any = None
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 
-    def _run_fence(self, output_obj: Any = None) -> str:
+    def _run_fence(self, output_obj: Any = None, allow_host_materialized: bool = False) -> str:
         if self._custom_sync is not None:
             self._custom_sync()
             return "custom_sync"
-        return _lite_completion_fence(output_obj, strict=self.strict_fence)
+        return _lite_completion_fence(
+            output_obj,
+            strict=self.strict_fence,
+            allow_host_materialized=allow_host_materialized,
+        )
 
     @contextmanager
     def _diag_span(self):
@@ -368,13 +395,18 @@ class StepTimer:
             self._diag_ms += (self._clock() - t0) * 1e3
 
     @contextmanager
-    def span(self, name: str, output_getter: Callable[[], Any] | None = None):
+    def span(
+        self,
+        name: str,
+        output_getter: Callable[[], Any] | None = None,
+        allow_host_materialized: bool = False,
+    ):
         t0 = self._clock()
         try:
             yield
         finally:
             out_obj = output_getter() if output_getter is not None else None
-            fence = self._run_fence(out_obj)
+            fence = self._run_fence(out_obj, allow_host_materialized=allow_host_materialized)
             dt_ms = (self._clock() - t0) * 1e3
             self._spans[name] = self._spans.get(name, 0.0) + dt_ms
             self._fences[name] = fence
@@ -416,7 +448,9 @@ class StepTimer:
             "consumed_draft_prefix3_hash": "",
             "consumed_draft_parent_id": "",
             "consumed_proposal_id": "",
+            "consumed_proposal_fence": "",
             "consumed_draft_gen_ms": None,
+            "binding_verify_seq": 0,
             "produced_draft_hash": "",
             "produced_draft_id": "",
             "produced_proposal_id": "",
@@ -469,11 +503,25 @@ class StepTimer:
             )
             # FIFO lookup links THIS verify step's consumed draft to the EXACT prior proposal_id!
             consumed_prop_id = ""
+            consumed_prop_fence = ""
             consumed_gen_ms = None
             if consumed_hash and self._produced_proposals_by_hash.get(consumed_hash):
                 entry = self._produced_proposals_by_hash[consumed_hash].popleft()
                 consumed_prop_id = str(entry["proposal_id"])
+                consumed_prop_fence = str(entry.get("proposal_fence", ""))
                 consumed_gen_ms = float(entry["draft_ms"])
+
+            bseq = 0
+            if self.kind == "verify":
+                bkey = (
+                    str(self._meta.get("batch_id", "")),
+                    str(self._meta.get("pair_id", "")),
+                    str(self._meta.get("repeat_id", "")),
+                    str(self._meta.get("event_id", "")),
+                )
+                if all(bkey):
+                    self._binding_verify_counts[bkey] += 1
+                    bseq = self._binding_verify_counts[bkey]
 
             self._meta.update(
                 B=b_size,
@@ -486,7 +534,9 @@ class StepTimer:
                 consumed_draft_hash=consumed_hash,
                 consumed_draft_prefix3_hash=prefix3_hash,
                 consumed_proposal_id=consumed_prop_id,
+                consumed_proposal_fence=consumed_prop_fence,
                 consumed_draft_gen_ms=consumed_gen_ms,
+                binding_verify_seq=bseq,
                 _ks_tmp=ks,
                 _req_ids_tmp=req_ids,
             )
@@ -633,6 +683,7 @@ class StepTimer:
             if dh:
                 self._produced_proposals_by_hash[dh].append({
                     "proposal_id": prop_id,
+                    "proposal_fence": self._fences.get("draft", ""),
                     "draft_ms": round(float(draft_ms), 3),
                     "produced_draft_id": produced_id or dh,
                 })
@@ -659,7 +710,10 @@ class StepTimer:
     def end_step(self) -> dict[str, Any] | None:
         if self._t_start is None:
             return None
-        end_fence = self._run_fence(self._last_output_obj)
+        end_fence = self._run_fence(
+            self._last_output_obj,
+            allow_host_materialized=bool(self._meta.get("output_observed", False)),
+        )
         end = self._clock()
         total = (end - self._t_start) * 1e3
         s = self._spans
@@ -722,7 +776,7 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
         spec_md = kwargs.get("spec_decode_metadata", args[4] if len(args) > 4 else None)
         timer.note_forward_inputs(input_ids, positions, attn_md, spec_md)
         result_box: list[Any] = [None]
-        with timer.span("verify", output_getter=lambda: result_box[0]):
+        with timer.span("verify", output_getter=lambda: result_box[0], allow_host_materialized=False):
             res = orig_forward(*args, **kwargs)
             result_box[0] = res
         return res
@@ -733,7 +787,7 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
 
     def _sample_wrapped(*args, **kwargs):
         result_box: list[Any] = [None]
-        with timer.span("sample", output_getter=lambda: result_box[0]):
+        with timer.span("sample", output_getter=lambda: result_box[0], allow_host_materialized=True):
             res = orig_sample(*args, **kwargs)
             result_box[0] = res
         return res
@@ -755,12 +809,13 @@ def install(runner: Any, path: str | None = None) -> StepTimer | None:
                 out, prod_id = frozen_bank.replay(
                     batch_id, pre_hash, req_hash, target_k=target_k, req_ids=req_ids, return_tensor=return_tensor
                 )
+            timer._fences["draft"] = "frozen7_replay_noop"
             timer.note_produced_drafts(out, req_ids, draft_ms=0.0, produced_id=prod_id)
             return out
 
         result_box: list[Any] = [None]
         prev_d = timer._spans.get("draft", 0.0)
-        with timer.span("draft", output_getter=lambda: result_box[0]):
+        with timer.span("draft", output_getter=lambda: result_box[0], allow_host_materialized=True):
             out = orig_propose(*args, **kwargs)
             result_box[0] = out
         this_draft_ms = timer._spans.get("draft", 0.0) - prev_d
