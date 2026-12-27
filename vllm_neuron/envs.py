@@ -96,6 +96,13 @@ if TYPE_CHECKING:
     # on the device (then this switch does nothing). Default 0: upload on every change.
     # See NeuronModelRunner._swa_table_on_demand.
     VLLM_NEURON_SWA_TABLE_ON_DEMAND: bool = False
+    # Pipeline host async work across prefill steps: (1) on disjoint pure-prefill steps,
+    # defer materializing the previous step's async output until after this prefill's
+    # target forward is queued on the NPU and before draft proposal; (2) reap prefill
+    # draft tensors at depth 2 after the next step submits instead of syncing .cpu()
+    # inside sample_tokens().
+    # Host only (no graph or compile-cache changes). Default 0: synchronous behavior.
+    VLLM_NEURON_PREFILL_ASYNC_PIPELINE: bool = False
     # The scheduler hands the runner the output tail of a request it does not hold, not a
     # copy of the whole prompt and output. Default 0: the full copy. See
     # NeuronScheduler._make_cached_request_data.
@@ -597,6 +604,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole block table of a sliding-window group only for a step that reads it; 0 uploads each change.
     "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: os.getenv(
         "VLLM_NEURON_SWA_TABLE_ON_DEMAND", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Defer disjoint prefill materialize and depth-2 reap prefill draft tensors; 0 is stock.
+    "VLLM_NEURON_PREFILL_ASYNC_PIPELINE": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_ASYNC_PIPELINE", "0"
     ).strip()
     not in ("0", "false", "False", ""),
     # Reuse of the device tensors that did not change in verify-step preparation; 0 rebuilds.
