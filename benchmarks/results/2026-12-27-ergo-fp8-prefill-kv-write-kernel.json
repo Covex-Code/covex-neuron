@@ -1,0 +1,220 @@
+{
+  "date": "2026-12-27",
+  "model": "Amazon-FMR/Ergo",
+  "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+  "drafter_model": "Amazon-FMR/Ergo-dspark",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "commit_sha": "8e6b809",
+  "base_main_commit_sha": "2d91d35cc4628b5f6ad4d9d3f2bf404236ae91fa",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "change": {
+    "env_var": "VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL",
+    "default": "0",
+    "candidate": "1 (in-place single-lane NKI packed-FP8 K-write kernels kv_write_packed_k_even_kernel and kv_write_packed_k_odd_kernel for prefill chunks, avoiding pool-sized K layout copies per chunk; requires VLLM_NEURON_ERGO_KV_WRITE_KERNEL != 0)"
+  },
+  "status": "internal, unofficial; isolated 16-layer Trn2 silicon A/B microbench plus full 64-layer stacked C24 and C32 1-hour zero-error AgentX validation (flag default-OFF), not a 6-point headline curve promotion",
+  "scorer": "benchmarks/agentx/score.py (--chips 16)",
+  "sanitized_records": {
+    "c24": "2026-12-27-ergo-fp8-prefill-kv-write-kernel/c24/profile_export.jsonl",
+    "c32": "2026-12-27-ergo-fp8-prefill-kv-write-kernel/c32/profile_export.jsonl"
+  },
+  "isolated_trn2_silicon_microbench": {
+    "measured_on": "Trn2 neuron:0 backend=neuron_native_lite LNC=2",
+    "global_layers": 16,
+    "pool_blocks": 37162,
+    "block_size": 32,
+    "head_dim": 128,
+    "iters": 50,
+    "warmup": 10,
+    "parity_all_ok": true,
+    "k_mismatch_bytes": 0,
+    "block0_poison_preserved": true,
+    "cases": {
+      "dcp8_t512": {
+        "noop_ms": 0.1143,
+        "torch_ms": 0.6595,
+        "nki_ms": 0.6436,
+        "net_torch_ms": 0.5452,
+        "net_nki_ms": 0.5293,
+        "delta_ms": -0.0159,
+        "gross_delta_pct": -2.41,
+        "net_delta_pct": -2.92,
+        "speedup": 1.025,
+        "torch_compile_s": 14.217,
+        "nki_compile_s": 9.442,
+        "compile_delta_pct": -33.6,
+        "parity_ok": true
+      },
+      "dcp8_t2048": {
+        "noop_ms": 0.1257,
+        "torch_ms": 2.0536,
+        "nki_ms": 1.4682,
+        "net_torch_ms": 1.9279,
+        "net_nki_ms": 1.3425,
+        "delta_ms": -0.5854,
+        "gross_delta_pct": -28.51,
+        "net_delta_pct": -30.36,
+        "speedup": 1.399,
+        "torch_compile_s": 15.05,
+        "nki_compile_s": 8.471,
+        "compile_delta_pct": -43.7,
+        "parity_ok": true
+      },
+      "full_live_t512": {
+        "noop_ms": 0.1136,
+        "torch_ms": 0.6414,
+        "nki_ms": 0.6433,
+        "net_torch_ms": 0.5278,
+        "net_nki_ms": 0.5297,
+        "delta_ms": 0.0019,
+        "gross_delta_pct": 0.3,
+        "net_delta_pct": 0.36,
+        "speedup": 0.997,
+        "parity_ok": true
+      },
+      "full_live_t2048": {
+        "noop_ms": 0.1259,
+        "torch_ms": 1.7862,
+        "nki_ms": 1.4805,
+        "net_torch_ms": 1.6603,
+        "net_nki_ms": 1.3546,
+        "delta_ms": -0.3057,
+        "gross_delta_pct": -17.11,
+        "net_delta_pct": -18.41,
+        "speedup": 1.206,
+        "parity_ok": true
+      }
+    }
+  },
+  "dspark_window_record": {
+    "draft_kv_dtype": "bfloat16",
+    "draft_weight_dtype": "bfloat16",
+    "effective_window": 32768,
+    "meets_shipped_window": true,
+    "ring_bytes_per_core": 420188320,
+    "ring_len": 32776,
+    "ring_slots": 32,
+    "shipped_window": 32768
+  },
+  "kv_cache_tokens": 6996992,
+  "kv_cache_dtype": "fp8_e4m3_global_bf16_sliding",
+  "kv_split_pool": {
+    "total_block_ids": 43332,
+    "global_fp8_block_ids": 27332,
+    "sliding_bf16_block_ids": 16000,
+    "host_offload_gib_total": 480.0
+  },
+  "model_weights_gib_per_core": {
+    "ergo_mxfp4": 9.53,
+    "dspark_bf16": 0.37,
+    "total": 9.9
+  },
+  "zeroed_mxfp4_blocks": 0,
+  "accuracy": {
+    "gsm8k_reasoning_off": {
+      "correct": 1249,
+      "total": 1319,
+      "accuracy_pct": 94.69,
+      "errors": 0,
+      "truncated": 0
+    },
+    "needle_in_a_haystack": {
+      "passed": 12,
+      "total": 12,
+      "max_context_tokens": 403046,
+      "repeat_identical": true
+    },
+    "echo": {
+      "pass": true,
+      "echo_30k": 1.0,
+      "echo_128k": 1.0
+    },
+    "tokenizer_mismatches": 0
+  },
+  "full_stack_validation_disclosure": "End-to-end 64-layer C24 and C32 AgentX runs exercised VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL=1 on a stacked opt-in native MXFP4 + split FP8-global/BF16-sliding KV + 480 GiB async Host RAM offload + BF16 DSpark K=7 server (including opt-in flags from open PRs #56 and #59; see companion .md for the full env list). Isolated kernel speedup and byte-exact parity are measured in isolated_trn2_silicon_microbench.",
+  "points": {
+    "c24": {
+      "duration_s": 3621.7,
+      "profiling_requests_ok": 714,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 15,
+      "warmup_requests_error": 36,
+      "peak_concurrent_requests": 29,
+      "requests_per_min": 11.829,
+      "mean_input_tokens": 107309,
+      "mean_output_tokens": 688,
+      "p90_interactivity_tok_s_per_user": 4.442,
+      "mean_interactivity_tok_s_per_user": 6.82,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 3.018,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 5.833,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 4.058,
+      "total_tok_s_per_chip": 1330.7,
+      "output_tok_s_per_chip": 8.472,
+      "input_tok_s": 21155.7,
+      "output_tok_s": 135.56,
+      "ttft_p50_s": 5.38,
+      "ttft_p90_s": 35.56,
+      "e2e_p50_s": 47.6,
+      "e2e_p90_s": 256.7,
+      "itl_p50_ms": 137.19,
+      "itl_p90_ms": 225.117,
+      "total_tokens_per_usd_millions": {
+        "sa": 8.26,
+        "aws_capacity_block": 2.143
+      },
+      "prefix_cache_hit_combined_pct": 94.5,
+      "kv_usage_mean_pct": 40.2,
+      "kv_usage_peak_pct": 59.1,
+      "mean_accept_len": 3.01,
+      "preemptions": 0
+    },
+    "c32": {
+      "duration_s": 3627.1,
+      "profiling_requests_ok": 614,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 23,
+      "warmup_requests_error": 44,
+      "peak_concurrent_requests": 35,
+      "requests_per_min": 10.157,
+      "mean_input_tokens": 112655,
+      "mean_output_tokens": 674,
+      "p90_interactivity_tok_s_per_user": 3.376,
+      "mean_interactivity_tok_s_per_user": 5.65,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.507,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 3.969,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 2.758,
+      "total_tok_s_per_chip": 1199.0,
+      "output_tok_s_per_chip": 7.134,
+      "input_tok_s": 19070.0,
+      "output_tok_s": 114.15,
+      "ttft_p50_s": 11.88,
+      "ttft_p90_s": 124.93,
+      "e2e_p50_s": 75.55,
+      "e2e_p90_s": 314.05,
+      "itl_p50_ms": 157.85,
+      "itl_p90_ms": 296.213,
+      "total_tokens_per_usd_millions": {
+        "sa": 7.442,
+        "aws_capacity_block": 1.931
+      },
+      "prefix_cache_hit_combined_pct": 93.8,
+      "kv_usage_mean_pct": 56.2,
+      "kv_usage_peak_pct": 72.2,
+      "mean_accept_len": 2.727,
+      "preemptions": 0
+    }
+  }
+}
