@@ -361,9 +361,22 @@ class _LoopGate(nn.Module):
 
 
 class _Router(nn.Module):
-    def __init__(self, n_experts: int, hidden_size: int, dtype: torch.dtype):
+    def __init__(
+        self,
+        n_experts: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        world_size: int = 1,
+    ):
         super().__init__()
-        self.weight = nn.Parameter(torch.empty(n_experts, hidden_size, dtype=dtype))
+        if hidden_size % world_size:
+            raise ValueError(
+                f"Hidden size {hidden_size} is not divisible by TP {world_size}"
+            )
+        self.cols_per_rank = hidden_size // world_size
+        self.weight = nn.Parameter(
+            torch.empty(n_experts, self.cols_per_rank, dtype=dtype)
+        )
         self.e_score_correction_bias = nn.Parameter(
             torch.empty(n_experts, dtype=torch.float32)
         )
@@ -414,7 +427,9 @@ class GlmLoopNeuronMoE(nn.Module):
         self,
         config: GlmLoopTextConfig,
         *,
+        tp_group,
         world_size: int,
+        tp_rank: int,
         ep_degree: int,
         ep_rank: int,
         ep_tp_size: int,
@@ -424,6 +439,9 @@ class GlmLoopNeuronMoE(nn.Module):
         super().__init__()
         self.config = config
         self.dtype = dtype
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.tp_rank = tp_rank
         self.n_experts = config.n_routed_experts
         self.top_k = config.num_experts_per_tok
         self.scaling = float(config.routed_scaling_factor)
@@ -449,8 +467,14 @@ class GlmLoopNeuronMoE(nn.Module):
         )
         self._expert_cols = self._expert_rows
 
-        self.gate = _Router(self.n_experts, hidden, dtype)
-        set_weight_loader(self.gate.weight, plain_loader(dtype))
+        self.gate = _Router(self.n_experts, hidden, dtype, world_size)
+        rcols = self.gate.cols_per_rank
+        set_weight_loader(
+            self.gate.weight,
+            dequant_loader(
+                dtype, cols_fn=lambda r: (r * rcols, (r + 1) * rcols)
+            ),
+        )
         set_weight_loader(
             self.gate.e_score_correction_bias, plain_loader(torch.float32)
         )
@@ -506,7 +530,13 @@ class GlmLoopNeuronMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         t = x.shape[0]
-        logits = F.linear(x, self.gate.weight).float()
+        if self.world_size > 1:
+            c0 = self.tp_rank * self.gate.cols_per_rank
+            c1 = c0 + self.gate.cols_per_rank
+            partial = F.linear(x[:, c0:c1], self.gate.weight).float()
+            logits = self.tp_group.all_reduce(partial)
+        else:
+            logits = F.linear(x, self.gate.weight).float()
         scores = torch.sigmoid(logits)
         choice = scores + self.gate.e_score_correction_bias.float()
         k = min(self.top_k, self.n_experts)
@@ -755,6 +785,7 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
         self.layer_index = layer_index
         self.tp_group = tp_group
         self.world_size = world_size
+        self.tp_rank = tp_rank
         self.input_layernorm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype
         )
@@ -783,7 +814,9 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
         else:
             self.mlp = GlmLoopNeuronMoE(
                 config,
+                tp_group=tp_group,
                 world_size=world_size,
+                tp_rank=tp_rank,
                 ep_degree=ep_degree,
                 ep_rank=ep_rank,
                 ep_tp_size=ep_tp_size,

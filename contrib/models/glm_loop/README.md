@@ -186,12 +186,13 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   - **Memory layout at TP=EP=64:** `q_a_proj` and `kv_a_proj_with_mqa` are
     combined into one `qkv_a` weight column-sharded over TP (96 hidden columns
     per rank, one float32 TP all-reduce per attention block); attention heads,
-    dense/shared MLPs and vocabulary are TP-sharded; routed experts are
-    EP-owned (4/rank); indexer weights are not loaded in this short-context
-    path. BF16 weight footprint: **21.85 GiB/rank** (21.09 experts + 0.34
-    attention + 0.24 dense/router + 0.08 shared + 0.06 embed/head + 0.04
-    qkv_a), vs 24.52 GiB if `q_a`/`kv_a` were replicated; fits the 24 GiB
-    logical-core HBM at LNC 2 with short-context KV caches.
+    dense/shared MLPs, router gate weights and vocabulary are TP-sharded;
+    routed experts are EP-owned (4/rank); indexer weights are not loaded in
+    this short-context path. BF16 weight footprint: **21.63 GiB/rank** (21.09
+    experts + 0.34 attention + 0.08 shared + 0.06 embed/head + 0.04 qkv_a +
+    0.02 dense + 0.003 router), vs 24.52 GiB if `q_a`/`kv_a` and the router
+    were replicated; fits the 24 GiB logical-core HBM at LNC 2 with
+    short-context KV caches.
   - **MXFP8 streaming loader (`src/neuron_weights.py`):** dequantizes only the
     covering `[1, 32]` scale blocks of each rank's row/column slices to BF16
     once at load, matching the `DeepSeek-V4` contrib loader contract. The
@@ -228,7 +229,7 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | **P0** | Base/skeleton: config parser, HF config registration, loop layout, weight index + expected-weight plan, plugin/factory registration, CPU tests | **DONE (skeleton)** |
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
 | **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | Next |
-| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **IN PROGRESS** — rank-local MXFP8 weight sharding (`sharding.py`), streaming MXFP8 loaders (`neuron_weights.py`), and vLLM Neuron short-context model (`neuron_model.py`: 106-slot paged latent-KV, loop-repeat attention, TP/EP, 21.85 GiB BF16/rank) done + CPU parity; 64-rank device smoke next |
+| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **IN PROGRESS** — rank-local MXFP8 weight sharding (`sharding.py`), streaming MXFP8 loaders (`neuron_weights.py`), and vLLM Neuron short-context model (`neuron_model.py`: 106-slot paged latent-KV, loop-repeat attention, TP/EP, 21.63 GiB BF16/rank) done + CPU parity; 64-rank device smoke next |
 | **P4** | Vision encoder + projector, long-context DSA performance, optional MTP | Planned |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
