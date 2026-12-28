@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for the P3 GLM-5.4 Neuron model path (short-context dense path)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+
+def _local_src():
+    name = "contrib_glm_loop_local_src_neuron_model"
+    if name not in sys.modules:
+        path = Path(__file__).resolve().parents[1] / "_local_src.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def _unit_helper(name: str):
+    full_name = f"contrib_glm_loop_test_unit_{name}"
+    if full_name not in sys.modules:
+        path = Path(__file__).resolve().parent / f"{name}.py"
+        spec = importlib.util.spec_from_file_location(full_name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[full_name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[full_name]
+
+
+_local_src = _local_src()
+utils = _local_src.helper("glm_loop_test_utils")
+config_mod = _local_src.src_module("config")
+loader_mod = _local_src.src_module("loader")
+model_mod = _local_src.src_module("model")
+neuron_weights = _local_src.src_module("neuron_weights")
+neuron_model = _local_src.src_module("neuron_model")
+factory = _local_src.src_module("factory")
+full_tests = _unit_helper("test_full_model")
+weight_index = _local_src.src_module("weight_index")
+
+GlmLoopTextConfig = config_mod.GlmLoopTextConfig
+
+
+def _tiny_cfg() -> GlmLoopTextConfig:
+    cfg = GlmLoopTextConfig.from_configs(utils.tiny_top_config())
+    cfg.torch_dtype = torch.float32
+    return cfg
+
+
+def _meta_for(tokens: int, block_table: list[list[int]], block_size: int = 4):
+    slots = []
+    for pos in range(tokens):
+        block = block_table[0][pos // block_size]
+        slots.append(block * block_size + pos % block_size)
+    return {
+        "slot_mapping": torch.tensor(slots, dtype=torch.long),
+        "block_size": block_size,
+        "block_table_tensor": torch.tensor(block_table, dtype=torch.long),
+    }
+
+
+def _make_caches(cfg, num_blocks: int, block_size: int = 4, dtype=torch.float32):
+    width = cfg.kv_lora_rank + cfg.qk_rope_head_dim
+    names = [neuron_model._slot_cache_name(s) for s in range(cfg.layout.effective_layers)]
+    return {
+        name: [torch.zeros(num_blocks, 1, block_size, width, dtype=dtype)]
+        for name in names
+    }
+
+
+def test_tiny_neuron_model_prefill_matches_p2_reference():
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=31)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+
+    tokens = 6
+    ids = torch.tensor([1, 5, 9, 2, 7, 0])
+    positions = torch.arange(tokens)
+    meta = _meta_for(tokens, [[1, 2]])
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
+    attn_metadata = {
+        neuron_model._slot_cache_name(s): dict(meta)
+        for s in range(cfg.layout.effective_layers)
+    }
+    logits = model(ids, positions, attn_metadata=attn_metadata)
+
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(state.items())
+    ref_logits = ref_model(ids, positions)
+    assert logits.shape == (tokens, cfg.vocab_size)
+    assert torch.allclose(logits, ref_logits, atol=2e-4, rtol=2e-4)
+
+
+def test_tiny_neuron_model_paged_decode_matches_full_sequence():
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=37)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
+
+    ids = torch.tensor([3, 1, 4, 1, 5, 9])
+    positions = torch.arange(6)
+    prefill_meta = _meta_for(4, [[1]])
+    prefill_ctx = {
+        neuron_model._slot_cache_name(s): dict(prefill_meta)
+        for s in range(cfg.layout.effective_layers)
+    }
+    prefill = model(ids[:4], positions[:4], attn_metadata=prefill_ctx)
+
+    step_logits = []
+    for pos in (4, 5):
+        slot = (2 if pos >= 4 else 1) * 4 + pos % 4
+        meta = {
+            "slot_mapping": torch.tensor([slot], dtype=torch.long),
+            "block_size": 4,
+            "block_table_tensor": torch.tensor([[1, 2]], dtype=torch.long),
+        }
+        ctx = {
+            neuron_model._slot_cache_name(s): dict(meta)
+            for s in range(cfg.layout.effective_layers)
+        }
+        step_logits.append(
+            model(
+                ids[pos : pos + 1],
+                positions[pos : pos + 1],
+                attn_metadata=ctx,
+            )
+        )
+
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(state.items())
+    full = ref_model(ids, positions)
+    assert prefill.shape == (4, cfg.vocab_size)
+    assert torch.allclose(prefill, full[:4], atol=2e-4, rtol=2e-4)
+    assert torch.allclose(step_logits[0], full[4:5], atol=2e-4, rtol=2e-4)
+    assert torch.allclose(step_logits[1], full[5:6], atol=2e-4, rtol=2e-4)
+
+
+def test_mxfp8_read_dequantized_and_qkv_a_loader_slicing():
+    torch.manual_seed(11)
+    q_w = torch.randn(4, 64).to(torch.float8_e4m3fn)
+    q_s = torch.randint(125, 130, (4, 2), dtype=torch.uint8)
+    kv_w = torch.randn(3, 64).to(torch.float8_e4m3fn)
+    kv_s = torch.randint(125, 130, (3, 2), dtype=torch.uint8)
+
+    full = loader_mod.dequantize_mxfp8_weight(q_w, q_s, block_cols=32)
+    got = neuron_weights.read_dequantized(q_w, q_s, rows=(1, 3), cols=(8, 48))
+    assert torch.allclose(got, full[1:3, 8:48], atol=1e-5, rtol=1e-5)
+
+    # qkv_a loader combines q_a (rows 4) and kv_a (rows 3), column-sharded.
+    loader = neuron_weights.qkv_a_loader(
+        torch.float32, cols_fn=lambda r: (r * 32, (r + 1) * 32)
+    )
+    pair = loader.transform([q_w, q_s, kv_w, kv_s], 1)
+    expected_q = loader_mod.dequantize_mxfp8_weight(q_w, q_s)[:, 32:64]
+    expected_kv = loader_mod.dequantize_mxfp8_weight(kv_w, kv_s)[:, 32:64]
+    assert torch.allclose(pair, torch.cat((expected_q, expected_kv), dim=0), atol=1e-5)
+
+
+def test_factory_dispatches_neuron_runtime_and_validates_engine(monkeypatch):
+    neuron_config = types.SimpleNamespace(
+        on_device_sampling_config=None, max_logprobs=0
+    )
+    model = factory.GlmLoopForConditionalGeneration.from_configs(
+        utils.tiny_top_config(), neuron_config
+    )
+    assert isinstance(model, neuron_model.GlmLoopForCausalLM)
+
+    class FakeVllmConfig:
+        def __init__(self, **kw):
+            self.parallel_config = types.SimpleNamespace(
+                data_parallel_size=kw.get("dp", 1),
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=1,
+                tensor_parallel_size=kw.get("tp", 1),
+                enable_expert_parallel=kw.get("ep", True),
+            )
+            self.speculative_config = None
+            self.cache_config = types.SimpleNamespace(
+                enable_prefix_caching=kw.get("prefix", False)
+            )
+            self.model_config = types.SimpleNamespace(
+                max_model_len=kw.get("max_len", 8)
+            )
+
+    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(max_len=9))
+    with pytest.raises(ValueError, match="max_model_len 9 is larger than 8"):
+        factory.validate_neuron_engine(utils.tiny_top_config())
+    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(prefix=True))
+    with pytest.raises(ValueError, match="prefix caching"):
+        factory.validate_neuron_engine(utils.tiny_top_config())
+    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(tp=2, ep=False))
+    with pytest.raises(ValueError, match="--enable-expert-parallel"):
+        factory.validate_neuron_engine(utils.tiny_top_config())
+    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(tp=2, max_len=8))
+    factory.validate_neuron_engine(utils.tiny_top_config())
+
+def _quantize_mxfp8_tiny_state(cfg, state):
+    """Convert a tiny BF16/FP32 state dict to the released MXFP8 layout."""
+    specs = weight_index.expected_weight_specs(cfg, quantization="mxfp8")
+    out = {}
+    for name, tensor in state.items():
+        spec = specs[name]
+        if not spec.quantized:
+            out[name] = tensor.to(torch.float32)
+            continue
+        rows, cols = tensor.shape
+        blocks = (cols + 31) // 32
+        padded = torch.zeros(rows, blocks * 32, dtype=torch.float32)
+        padded[:, :cols] = tensor.float()
+        view = padded.view(rows, blocks, 32)
+        max_abs = view.abs().amax(-1).clamp_min(1e-12)
+        exp = torch.ceil(torch.log2(max_abs / 448.0)).clamp(-120, 120)
+        scale = torch.exp2(exp)
+        q = (view / scale[:, :, None]).clamp(-448.0, 448.0).reshape(rows, blocks * 32)
+        out[name] = q[:, :cols].to(torch.float8_e4m3fn)
+        out[name + "_scale_inv"] = (exp.to(torch.int32) + 127).clamp(0, 255).to(torch.uint8)
+    return out
+
+
+def test_tiny_neuron_model_loads_mxfp8_checkpoint_like_layout():
+    cfg = _tiny_cfg()
+    base_state = full_tests._make_full_state(cfg, seed=53)
+    quant_state = _quantize_mxfp8_tiny_state(cfg, base_state)
+
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(quant_state)
+    tokens = 6
+    ids = torch.tensor([4, 2, 7, 1, 5, 3])
+    positions = torch.arange(tokens)
+    meta = _meta_for(tokens, [[1, 2]])
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
+    attn_metadata = {
+        neuron_model._slot_cache_name(s): dict(meta)
+        for s in range(cfg.layout.effective_layers)
+    }
+    logits = model(ids, positions, attn_metadata=attn_metadata)
+
+    ref_state = loader_mod.dequantize_state_dict(quant_state, out_dtype=torch.float32)
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(ref_state.items())
+    ref_logits = ref_model(ids, positions)
+    assert logits.shape == ref_logits.shape
+    assert torch.allclose(logits, ref_logits, atol=3e-4, rtol=3e-4)

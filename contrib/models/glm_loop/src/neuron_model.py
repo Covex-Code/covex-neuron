@@ -1,0 +1,1414 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GLM-5.4 Neuron implementation (P3 short-context bring-up).
+
+This module binds the P2 GLM-5.4 forward semantics to the vLLM Neuron model
+runner. It targets a short context where the DSA indexer has no effect:
+``max_model_len <= index_topk`` (2048 for GLM-5.4) means every causal position
+is selected, so the forward pass uses dense causal masks and does not load or
+run the indexer weights.
+
+The full 754B checkpoint is streamed per rank through dequantizing
+``SafetensorsWeightLoader`` transforms (MXFP8 -> BF16 once at load). The TP/EP
+layout follows the repo's MLA/MoE contrib precedent: attention heads, dense
+and shared MLPs and vocabulary are TP-sharded; routed experts are EP-owned
+(TP=EP=64 -> 4 experts per rank); the low-rank ``q_a_proj`` and
+``kv_a_proj_with_mqa`` are additionally column-sharded over TP (one fp32
+all-reduce per attention block) so the BF16 weights fit in the 24 GiB HBM of
+one logical NeuronCore at LNC=2.
+
+The loop region is executed twice. Each effective decoder slot has its own
+paged latent-KV cache (26 prelude + 28 loop cycle 0 + 28 loop cycle 1 + 24
+coda = 106 slots). A cycle-1 loop layer attends to the full causal prefix of
+its cycle-0 bank and the local ``loop_swa_window`` (128) of its own bank in one
+softmax, matching P2 loop-repeat attention.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .config import GlmLoopLayout, GlmLoopTextConfig
+from .neuron_weights import (
+    FallbackWeightLoader,
+    dequant_loader,
+    plain_loader,
+    qkv_a_loader,
+    stacked_dequant_loader,
+)
+from .rope import build_mrope_axis_map
+
+try:  # Real vLLM Neuron environment.
+    import vllm_neuron.nn as neuron_nn  # noqa: F401
+    from vllm_neuron import envs as neuron_envs
+    from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
+    from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
+    from vllm_neuron.nn.sampler import Sampler
+    from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+    from vllm_neuron.utils.weight_loader import (
+        SafetensorsWeightLoader,
+        get_weight_loader,
+        set_weight_loader,
+        sharding_weight_loader,
+    )
+
+    _HAS_VLLM_NEURON = True
+except Exception:  # pragma: no cover - CPU unit tests without vllm-neuron
+    _HAS_VLLM_NEURON = False
+
+    class _NeuronNamespace:
+        pass
+
+    neuron_nn = _NeuronNamespace()  # type: ignore[assignment]
+
+    class _NeuronEnvs:
+        VLLM_NEURON_CPU_MODE = False
+
+    neuron_envs = _NeuronEnvs()  # type: ignore[assignment]
+
+    @dataclasses.dataclass(frozen=True)
+    class LayerSpec:  # type: ignore[no-redef]
+        name: str
+        num_kv_heads: int
+        head_size: int
+        dtype: torch.dtype
+        sliding_window_size: int | None = None
+        chunk_size: int | None = None
+        key_only: bool = False
+
+    @dataclasses.dataclass
+    class KVSpec:  # type: ignore[no-redef]
+        layers: list
+
+    def paged_slot_indices(slot_mapping, block_size, num_blocks):  # noqa: ANN001
+        max_slot = num_blocks * block_size
+        safe_slots = torch.where(
+            (slot_mapping < 0) | (slot_mapping >= max_slot),
+            torch.zeros_like(slot_mapping),
+            slot_mapping,
+        )
+        return safe_slots // block_size, safe_slots % block_size
+
+    class _FallbackCPL(nn.Module):
+        def __init__(
+            self,
+            in_features,
+            out_features,
+            bias=False,
+            gather_output=True,
+            dtype=None,
+            tp_group=None,
+            **kwargs,
+        ):
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.empty(out_features, in_features, dtype=dtype)
+            )
+            self.bias = None
+            self.gather_output = gather_output
+            self.tp_group = tp_group
+
+        def forward(self, x):
+            return F.linear(x, self.weight, self.bias)
+
+    neuron_nn.ColumnParallelLinear = _FallbackCPL
+
+    class _FallbackEmbedding(nn.Module):
+        def __init__(
+            self, vocab_size, embed_dim, dtype=None, tp_group=None, **kwargs
+        ):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(vocab_size, embed_dim, dtype=dtype))
+            self.vocab_size_per_rank = vocab_size
+            self.tp_size = 1
+
+        def forward(self, input, scatter_tokens=False, rank=None):
+            del scatter_tokens, rank
+            return F.embedding(input.to(torch.long), self.weight)
+
+    VocabDimShardedEmbedding = _FallbackEmbedding  # type: ignore[assignment]
+
+    class Sampler:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("Sampler requires vllm_neuron")
+
+    class SafetensorsCheckpoint:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("SafetensorsCheckpoint requires vllm_neuron")
+
+    SafetensorsWeightLoader = FallbackWeightLoader  # type: ignore[assignment]
+
+    def set_weight_loader(param, loader):  # noqa: ANN001
+        setattr(param, "_glm_weight_loader", loader)
+
+    def get_weight_loader(param):  # noqa: ANN001
+        return getattr(param, "_glm_weight_loader", FallbackWeightLoader())
+
+    def sharding_weight_loader(  # noqa: ANN001
+        shard_dim, shard_size, num_shards, is_storage_transposed=False, pad_shard=False
+    ):
+        del num_shards, is_storage_transposed, pad_shard
+
+        def transform(slices, rank):
+            t = slices[0]
+            start = rank * shard_size
+            if shard_dim == 0:
+                return t[start : start + shard_size]
+            return t[:, start : start + shard_size]
+
+        return FallbackWeightLoader(transform)
+
+
+_NULL_BLOCK_ID = 0
+_SLOT_CACHE_PREFIX = "slots."
+
+
+def _slot_cache_name(slot: int) -> str:
+    return f"{_SLOT_CACHE_PREFIX}{slot}.attn"
+
+
+# ---------------------------------------------------------------------------
+# Parallel helpers
+# ---------------------------------------------------------------------------
+
+
+class _SingleTPGroup:
+    world_size = 1
+    rank_in_group = 0
+    rank_in_group_tensor = None
+    device_group = None
+
+    def all_reduce(self, x):
+        return x
+
+    def all_gather(self, x, dim=0):
+        return x
+
+
+def _tp_info():
+    if _HAS_VLLM_NEURON:
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            group = get_tp_group()
+            return group, group.world_size, group.rank_in_group
+        except Exception:
+            pass
+    group = _SingleTPGroup()
+    return group, 1, 0
+
+
+def _ep_info(tp_size: int, tp_rank: int):
+    """Return ``(ep_degree, ep_rank, ep_tp_size, ep_tp_rank)`` for this rank."""
+    if _HAS_VLLM_NEURON:
+        try:
+            from vllm_neuron.parallel.neuron_parallel_state import (
+                get_neuron_ep_degree,
+                get_neuron_ep_rank,
+                get_neuron_ep_tp_group,
+            )
+
+            ep_degree = get_neuron_ep_degree()
+            if ep_degree > 1:
+                ep_tp_group = get_neuron_ep_tp_group()
+                return (
+                    ep_degree,
+                    get_neuron_ep_rank(),
+                    ep_tp_group.world_size,
+                    ep_tp_group.rank_in_group,
+                )
+        except Exception:
+            pass
+    if tp_size == 1:
+        return 1, 0, 1, 0
+    # Without expert-parallel metadata, fall back to EP=TP only when the
+    # runtime explicitly built that layout; otherwise keep TP-internal split.
+    return 1, 0, tp_size, tp_rank
+
+
+def _ep_rank_tensor(ep_degree: int, device: torch.device) -> torch.Tensor:
+    if ep_degree <= 1:
+        return torch.zeros(1, dtype=torch.int32, device=device)
+    if _HAS_VLLM_NEURON:
+        try:
+            from vllm_neuron.parallel.neuron_parallel_state import get_neuron_ep_group
+
+            return get_neuron_ep_group().rank_in_group_tensor.to(torch.int32)
+        except Exception:
+            pass
+    return torch.zeros(1, dtype=torch.int32, device=device)
+
+
+# ---------------------------------------------------------------------------
+# Norms and RoPE (matching P1/P2 reference arithmetic)
+# ---------------------------------------------------------------------------
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float, dtype: torch.dtype):
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.empty(dim, dtype=dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (out * self.weight.float()).to(x.dtype)
+
+
+def _loop_gate_rms_norm(x: torch.Tensor) -> torch.Tensor:
+    """Weightless RMSNorm used before each loop damp gate.
+
+    Matches ``F.rms_norm(x, (x.shape[-1],))`` with its default
+    ``eps = torch.finfo(x.dtype).eps``, written from primitives so the Neuron
+    compiler does not need an RMSNorm lowering.
+    """
+    eps = torch.finfo(x.dtype).eps
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
+
+
+def build_mrope_cos_sin(
+    positions: torch.Tensor,
+    *,
+    rope_dim: int,
+    theta: float,
+    mrope_section: list[int],
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    device = positions.device
+    inv_freq = 1.0 / (
+        theta
+        ** (
+            torch.arange(0, rope_dim, 2, dtype=torch.float32, device=device)
+            / rope_dim
+        )
+    )
+    if positions.ndim == 2 and positions.shape[0] == 3:
+        axes = torch.tensor(
+            build_mrope_axis_map(mrope_section), dtype=torch.long, device=device
+        )
+        angles = positions[axes].transpose(0, 1).to(torch.float32) * inv_freq.unsqueeze(0)
+    else:
+        angles = positions.to(torch.float32).unsqueeze(-1) * inv_freq.unsqueeze(0)
+    return angles.cos().to(dtype), angles.sin().to(dtype)
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    cos = cos.to(x.dtype)
+    sin = sin.to(x.dtype)
+    shape = [cos.shape[0]] + [1] * (x.ndim - 2) + [cos.shape[-1]]
+    c = cos.reshape(shape)
+    s = sin.reshape(shape)
+    left = x[..., ::2]
+    right = x[..., 1::2]
+    return torch.cat((left * c - right * s, right * c + left * s), dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# Paged KV cache helpers (same contract as DeepSeek-V4 contrib)
+# ---------------------------------------------------------------------------
+
+
+def _write_cache(cache: torch.Tensor, values: torch.Tensor, meta: dict) -> None:
+    block_size = meta["block_size"]
+    blocks, offsets = paged_slot_indices(
+        meta["slot_mapping"], block_size, cache.shape[0]
+    )
+    heads = torch.zeros_like(blocks)
+    cache.index_put_((blocks, heads, offsets), values.to(cache.dtype))
+
+
+def _gather_cache(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
+    b, nb = block_table.shape
+    g = cache[block_table.to(torch.long)]  # [B, nb, 1, bs, W]
+    return g.reshape(b, nb * cache.shape[2], cache.shape[3])
+
+
+def token_request_map(meta: dict, num_tokens: int, num_blocks: int) -> torch.Tensor:
+    slots = meta["slot_mapping"].to(torch.int64)
+    block_table = meta["block_table_tensor"].to(torch.int64)
+    blocks, _ = paged_slot_indices(slots, meta["block_size"], num_blocks)
+    valid = blocks != _NULL_BLOCK_ID
+    hit = (block_table.unsqueeze(0) == blocks.view(num_tokens, 1, 1)).any(dim=-1)
+    return hit & valid.unsqueeze(1)
+
+
+# ---------------------------------------------------------------------------
+# Small parameter modules
+# ---------------------------------------------------------------------------
+
+
+class _Weight(nn.Module):
+    def __init__(self, out_features: int, in_features: int, dtype: torch.dtype):
+        super().__init__()
+        self.weight = nn.Parameter(
+            torch.empty(out_features, in_features, dtype=dtype)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight)
+
+
+class _LoopGate(nn.Module):
+    def __init__(self, hidden_size: int, dtype: torch.dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(1, hidden_size, dtype=dtype))
+        self.bias = nn.Parameter(torch.empty(1, dtype=dtype))
+
+
+class _Router(nn.Module):
+    def __init__(
+        self,
+        n_experts: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        world_size: int = 1,
+    ):
+        super().__init__()
+        if hidden_size % world_size:
+            raise ValueError(
+                f"Hidden size {hidden_size} is not divisible by TP {world_size}"
+            )
+        self.cols_per_rank = hidden_size // world_size
+        self.weight = nn.Parameter(
+            torch.empty(n_experts, self.cols_per_rank, dtype=dtype)
+        )
+        self.e_score_correction_bias = nn.Parameter(
+            torch.empty(n_experts, dtype=torch.float32)
+        )
+
+
+class GlmLoopNeuronDenseMLP(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        world_size: int,
+        dtype: torch.dtype,
+    ):
+        super().__init__()
+        if intermediate_size % world_size:
+            raise ValueError(
+                f"MLP intermediate size {intermediate_size} is not divisible by "
+                f"TP {world_size}"
+            )
+        self.world_size = world_size
+        self.local_inter = intermediate_size // world_size
+        self.gate_proj = _Weight(self.local_inter, hidden_size, dtype)
+        self.up_proj = _Weight(self.local_inter, hidden_size, dtype)
+        self.down_proj = _Weight(hidden_size, self.local_inter, dtype)
+        li = self.local_inter
+        set_weight_loader(
+            self.gate_proj.weight,
+            dequant_loader(dtype, rows_fn=lambda r: (r * li, (r + 1) * li)),
+        )
+        set_weight_loader(
+            self.up_proj.weight,
+            dequant_loader(dtype, rows_fn=lambda r: (r * li, (r + 1) * li)),
+        )
+        set_weight_loader(
+            self.down_proj.weight,
+            dequant_loader(dtype, cols_fn=lambda r: (r * li, (r + 1) * li)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate = F.linear(x, self.gate_proj.weight)
+        up = F.linear(x, self.up_proj.weight)
+        return F.linear(F.silu(gate) * up, self.down_proj.weight)
+
+
+class GlmLoopNeuronMoE(nn.Module):
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        *,
+        tp_group,
+        world_size: int,
+        tp_rank: int,
+        ep_degree: int,
+        ep_rank: int,
+        ep_tp_size: int,
+        ep_tp_rank: int,
+        dtype: torch.dtype,
+    ):
+        super().__init__()
+        self.config = config
+        self.dtype = dtype
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.tp_rank = tp_rank
+        self.n_experts = config.n_routed_experts
+        self.top_k = config.num_experts_per_tok
+        self.scaling = float(config.routed_scaling_factor)
+        hidden = config.hidden_size
+        if self.n_experts % ep_degree:
+            raise ValueError(
+                f"EP degree {ep_degree} does not divide {self.n_experts} experts"
+            )
+        if config.moe_intermediate_size % ep_tp_size:
+            raise ValueError(
+                f"MoE intermediate size {config.moe_intermediate_size} is not "
+                f"divisible by the TP degree {ep_tp_size} of an EP partition"
+            )
+        self.ep_degree = ep_degree
+        self.num_local = self.n_experts // ep_degree
+        self.local_experts = list(
+            range(ep_rank * self.num_local, (ep_rank + 1) * self.num_local)
+        )
+        self.expert_inter = config.moe_intermediate_size // ep_tp_size
+        self._expert_rows = (
+            ep_tp_rank * self.expert_inter,
+            (ep_tp_rank + 1) * self.expert_inter,
+        )
+        self._expert_cols = self._expert_rows
+
+        self.gate = _Router(self.n_experts, hidden, dtype, world_size)
+        rcols = self.gate.cols_per_rank
+        set_weight_loader(
+            self.gate.weight,
+            dequant_loader(
+                dtype, cols_fn=lambda r: (r * rcols, (r + 1) * rcols)
+            ),
+        )
+        set_weight_loader(
+            self.gate.e_score_correction_bias, plain_loader(torch.float32)
+        )
+
+        ei = self.expert_inter
+        # Stored matmul-ready: gate/up are [L, H, I] and down is [L, I, H] so
+        # the compiled graph multiplies the (small) activations against
+        # contiguous expert weights without materializing per-layer transposed
+        # weight copies in HBM.
+        self.experts_gate = nn.Parameter(
+            torch.empty(self.num_local, hidden, ei, dtype=dtype)
+        )
+        self.experts_up = nn.Parameter(
+            torch.empty(self.num_local, hidden, ei, dtype=dtype)
+        )
+        self.experts_down = nn.Parameter(
+            torch.empty(self.num_local, ei, hidden, dtype=dtype)
+        )
+        self._expert_with_scale = True
+        self.set_expert_loaders(True)
+
+        self.shared_experts = GlmLoopNeuronDenseMLP(
+            hidden,
+            config.moe_intermediate_size * config.n_shared_experts,
+            world_size=world_size,
+            dtype=dtype,
+        )
+
+    def set_expert_loaders(self, with_scale: bool) -> None:
+        self._expert_with_scale = with_scale
+        rows = self._expert_rows
+        cols = self._expert_cols
+        set_weight_loader(
+            self.experts_gate,
+            stacked_dequant_loader(
+                self.dtype,
+                rows_fn=lambda r: rows,
+                with_scale=with_scale,
+                transpose_last2=True,
+            ),
+        )
+        set_weight_loader(
+            self.experts_up,
+            stacked_dequant_loader(
+                self.dtype,
+                rows_fn=lambda r: rows,
+                with_scale=with_scale,
+                transpose_last2=True,
+            ),
+        )
+        set_weight_loader(
+            self.experts_down,
+            stacked_dequant_loader(
+                self.dtype,
+                cols_fn=lambda r: cols,
+                with_scale=with_scale,
+                transpose_last2=True,
+            ),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t = x.shape[0]
+        if self.world_size > 1:
+            c0 = self.tp_rank * self.gate.cols_per_rank
+            c1 = c0 + self.gate.cols_per_rank
+            partial = F.linear(x[:, c0:c1], self.gate.weight).float()
+            logits = self.tp_group.all_reduce(partial)
+        else:
+            logits = F.linear(x, self.gate.weight).float()
+        scores = torch.sigmoid(logits)
+        choice = scores + self.gate.e_score_correction_bias.float()
+        k = min(self.top_k, self.n_experts)
+        indices = torch.topk(choice, k, dim=-1, sorted=False).indices
+        weights = scores.gather(1, indices)
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        weights = weights * self.scaling
+
+        dense = torch.zeros(
+            t, self.n_experts, dtype=torch.float32, device=x.device
+        )
+        dense = dense.scatter_add(1, indices, weights)
+        ep_rank = _ep_rank_tensor(self.ep_degree, x.device).to(torch.long)
+        local_ids = ep_rank * self.num_local + torch.arange(
+            self.num_local, device=x.device
+        )
+        local_weights = dense.index_select(1, local_ids)  # [T, L]
+
+        # Explicit batched matmuls over the contiguous stored weight layouts:
+        # x [T, H] -> [L, T, H], gate/up [L, H, I] -> [L, T, I],
+        # act [L, T, I] @ down [L, I, H] -> [L, T, H] -> [T, L, H].
+        x_exp = x.unsqueeze(0).expand(self.num_local, t, x.shape[-1])
+        gate = torch.matmul(x_exp, self.experts_gate).float()
+        up = torch.matmul(x_exp, self.experts_up).float()
+        act = (F.silu(gate) * up).to(x.dtype)
+        down = torch.matmul(act, self.experts_down).float().permute(1, 0, 2)
+        routed = (down * local_weights.unsqueeze(-1)).sum(dim=1)
+        shared = self.shared_experts(x).float()
+        return routed + shared
+
+
+class GlmLoopNeuronMLA(nn.Module):
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        layer_index: int,
+        *,
+        tp_group,
+        world_size: int,
+        rank: int,
+        dtype: torch.dtype,
+    ):
+        super().__init__()
+        self.config = config
+        self.layer_index = layer_index
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.rank = rank
+        self.hidden = config.hidden_size
+        self.q_lora_rank = config.q_lora_rank
+        self.kv_lora_rank = config.kv_lora_rank
+        self.qk_nope = config.qk_nope_head_dim
+        self.qk_rope = config.qk_rope_head_dim
+        self.qk_head = config.qk_head_dim
+        self.v_head = config.v_head_dim
+        self.scaling = float(config.qk_head_dim**-0.5)
+        if config.num_attention_heads % world_size:
+            raise ValueError(
+                f"TP {world_size} does not divide {config.num_attention_heads} heads"
+            )
+        if config.hidden_size % world_size:
+            raise ValueError(
+                f"TP {world_size} does not divide hidden size {config.hidden_size}"
+            )
+        self.heads = config.num_attention_heads // world_size
+        self.cols_per_rank = config.hidden_size // world_size
+        if self.hidden >= 32 and self.cols_per_rank % 32:
+            raise ValueError(
+                f"Column TP shard {self.cols_per_rank} of hidden size "
+                f"{self.hidden} is not aligned to the 32-column MXFP8 block"
+            )
+
+        qkv_rows = self.q_lora_rank + self.kv_lora_rank + self.qk_rope
+        self.qkv_a = _Weight(qkv_rows, self.cols_per_rank, dtype)
+        self.q_a_layernorm = RMSNorm(self.q_lora_rank, config.rms_norm_eps, dtype)
+        self.q_b_proj = _Weight(self.heads * self.qk_head, self.q_lora_rank, dtype)
+        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, config.rms_norm_eps, dtype)
+        self.kv_b_proj = _Weight(
+            self.heads * (self.qk_nope + self.v_head), self.kv_lora_rank, dtype
+        )
+        self.o_proj = _Weight(self.hidden, self.heads * self.v_head, dtype)
+
+        cpr = self.cols_per_rank
+        set_weight_loader(
+            self.qkv_a.weight,
+            qkv_a_loader(dtype, cols_fn=lambda r: (r * cpr, (r + 1) * cpr)),
+        )
+        set_weight_loader(self.q_a_layernorm.weight, plain_loader(dtype))
+        set_weight_loader(self.kv_a_layernorm.weight, plain_loader(dtype))
+        qb_rows = self.heads * self.qk_head
+        set_weight_loader(
+            self.q_b_proj.weight,
+            dequant_loader(dtype, rows_fn=lambda r: (r * qb_rows, (r + 1) * qb_rows)),
+        )
+        kvb_rows = self.heads * (self.qk_nope + self.v_head)
+        set_weight_loader(
+            self.kv_b_proj.weight,
+            dequant_loader(
+                dtype, rows_fn=lambda r: (r * kvb_rows, (r + 1) * kvb_rows)
+            ),
+        )
+        o_cols = self.heads * self.v_head
+        set_weight_loader(
+            self.o_proj.weight,
+            dequant_loader(dtype, cols_fn=lambda r: (r * o_cols, (r + 1) * o_cols)),
+        )
+
+    def _expand_bank(self, bank_flat: torch.Tensor):
+        latent = bank_flat[:, : self.kv_lora_rank]
+        rot = bank_flat[:, self.kv_lora_rank :]
+        k = bank_flat.shape[0]
+        proj = F.linear(latent, self.kv_b_proj.weight)
+        proj = proj.view(k, self.heads, self.qk_nope + self.v_head)
+        k_nope, v = proj.split((self.qk_nope, self.v_head), dim=-1)
+        keys = torch.cat(
+            (k_nope, rot.unsqueeze(1).expand(k, self.heads, self.qk_rope)), dim=-1
+        )
+        return keys, v
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        meta: dict,
+        cache: torch.Tensor,
+        prefix_cache: torch.Tensor | None = None,
+        prefix_meta: dict | None = None,
+        loop_window: int | None = None,
+    ) -> torch.Tensor:
+        t = x.shape[0]
+        dtype = x.dtype
+        if self.world_size > 1:
+            c0 = self.rank * self.cols_per_rank
+            c1 = c0 + self.cols_per_rank
+            partial = F.linear(x[:, c0:c1], self.qkv_a.weight)
+            proj = self.tp_group.all_reduce(partial.float()).to(dtype)
+        else:
+            proj = F.linear(x, self.qkv_a.weight)
+
+        q_in = proj[:, : self.q_lora_rank]
+        kv_in = proj[:, self.q_lora_rank :]
+        q_resid = self.q_a_layernorm(q_in)
+        latent = self.kv_a_layernorm(kv_in[:, : self.kv_lora_rank])
+        k_rot = apply_rope(kv_in[:, self.kv_lora_rank :], cos, sin)
+        bank = torch.cat((latent, k_rot), dim=-1)
+
+        q = F.linear(q_resid, self.q_b_proj.weight).view(
+            t, self.heads, self.qk_head
+        )
+        q_nope, q_rot = q.split((self.qk_nope, self.qk_rope), dim=-1)
+        q_rot = apply_rope(q_rot, cos, sin)
+
+        _write_cache(cache, bank, meta)
+        block_table = meta["block_table_tensor"].to(torch.long)
+        cur_bank = _gather_cache(cache, block_table)
+        b, s_cur, _ = cur_bank.shape
+
+        token_req = token_request_map(meta, t, cache.shape[0])
+        pos = positions.to(torch.int64)
+        req_pos = torch.where(
+            token_req,
+            pos.unsqueeze(1),
+            torch.full_like(pos.unsqueeze(1), -1),
+        )
+        max_pos = req_pos.amax(dim=0)
+
+        ctx_cur = torch.arange(s_cur, device=x.device)
+        cur_valid = ctx_cur.unsqueeze(0) <= max_pos.unsqueeze(1)
+        cur_bank = torch.where(
+            cur_valid.unsqueeze(-1), cur_bank, torch.zeros_like(cur_bank)
+        )
+        keys_cur, vals_cur = self._expand_bank(
+            cur_bank.reshape(b * s_cur, self.kv_lora_rank + self.qk_rope)
+        )
+
+        p = pos.view(t, 1, 1)
+        req = token_req.unsqueeze(-1)  # [T, B, 1]
+        if prefix_cache is not None:
+            pmeta = prefix_meta if prefix_meta is not None else meta
+            pre_table = pmeta["block_table_tensor"].to(torch.long)
+            pre_bank = _gather_cache(prefix_cache, pre_table)
+            b_p, s_pre, _ = pre_bank.shape
+            if b_p != b:
+                raise ValueError(
+                    "GLM-5.4 loop repeat prefix and current caches have different "
+                    f"batch sizes ({b_p} vs {b})"
+                )
+            ctx_pre = torch.arange(s_pre, device=x.device)
+            pre_valid = ctx_pre.unsqueeze(0) <= max_pos.unsqueeze(1)
+            pre_bank = torch.where(
+                pre_valid.unsqueeze(-1), pre_bank, torch.zeros_like(pre_bank)
+            )
+            keys_pre, vals_pre = self._expand_bank(
+                pre_bank.reshape(b_p * s_pre, self.kv_lora_rank + self.qk_rope)
+            )
+            j_pre = ctx_pre.view(1, 1, s_pre)
+            pre_mask = (req & (j_pre <= p)).reshape(t, b * s_pre)
+            j_cur = ctx_cur.view(1, 1, s_cur)
+            win = int(
+                loop_window
+                if loop_window is not None
+                else self.config.loop_swa_window
+            )
+            win_mask = (req & (j_cur <= p) & (j_cur >= p + 1 - win)).reshape(
+                t, b * s_cur
+            )
+            keys = torch.cat((keys_pre, keys_cur), dim=0)
+            vals = torch.cat((vals_pre, vals_cur), dim=0)
+            mask = torch.cat((pre_mask, win_mask), dim=-1)
+        else:
+            j_cur = ctx_cur.view(1, 1, s_cur)
+            mask = (req & (j_cur <= p)).reshape(t, b * s_cur)
+            keys = keys_cur
+            vals = vals_cur
+
+        q_full = torch.cat((q_nope, q_rot), dim=-1)
+        q_by_head = q_full.float().permute(1, 0, 2)  # [H, T, D]
+        k_by_head = keys.float().permute(1, 2, 0)  # [H, D, K]
+        scores = torch.matmul(q_by_head, k_by_head).permute(1, 0, 2) * self.scaling
+        scores = torch.where(
+            mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
+        )
+        probs = torch.softmax(scores, dim=-1)  # [T, H, K]
+        v_by_head = vals.float().permute(1, 0, 2)  # [H, K, Dv]
+        probs_by_head = probs.permute(1, 0, 2)  # [H, T, K]
+        attn = torch.matmul(probs_by_head, v_by_head).permute(1, 0, 2).to(dtype)
+        attn = attn.reshape(t, self.heads * self.v_head)
+        return F.linear(attn, self.o_proj.weight)
+
+
+class GlmLoopNeuronDecoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        layer_index: int,
+        *,
+        tp_group,
+        world_size: int,
+        tp_rank: int,
+        ep_degree: int,
+        ep_rank: int,
+        ep_tp_size: int,
+        ep_tp_rank: int,
+        dtype: torch.dtype,
+    ):
+        super().__init__()
+        self.config = config
+        self.layer_index = layer_index
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.tp_rank = tp_rank
+        self.input_layernorm = RMSNorm(
+            config.hidden_size, config.rms_norm_eps, dtype
+        )
+        self.self_attn = GlmLoopNeuronMLA(
+            config,
+            layer_index,
+            tp_group=tp_group,
+            world_size=world_size,
+            rank=tp_rank,
+            dtype=dtype,
+        )
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, config.rms_norm_eps, dtype
+        )
+        set_weight_loader(self.input_layernorm.weight, plain_loader(dtype))
+        set_weight_loader(
+            self.post_attention_layernorm.weight, plain_loader(dtype)
+        )
+        if config.is_dense(layer_index):
+            self.mlp = GlmLoopNeuronDenseMLP(
+                config.hidden_size,
+                config.intermediate_size,
+                world_size=world_size,
+                dtype=dtype,
+            )
+        else:
+            self.mlp = GlmLoopNeuronMoE(
+                config,
+                tp_group=tp_group,
+                world_size=world_size,
+                tp_rank=tp_rank,
+                ep_degree=ep_degree,
+                ep_rank=ep_rank,
+                ep_tp_size=ep_tp_size,
+                ep_tp_rank=ep_tp_rank,
+                dtype=dtype,
+            )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_metadata: dict,
+        kv_caches: dict,
+        slot: int,
+        prefix_slot: int | None = None,
+        loop_window: int | None = None,
+    ) -> torch.Tensor:
+        cur_name = _slot_cache_name(slot)
+        meta = attn_metadata[cur_name]
+        cache = kv_caches[cur_name]
+        if prefix_slot is not None:
+            p_name = _slot_cache_name(prefix_slot)
+            prefix_cache = kv_caches[p_name]
+            prefix_meta = attn_metadata.get(p_name, meta)
+        else:
+            prefix_cache = None
+            prefix_meta = None
+        attn_out = self.self_attn(
+            self.input_layernorm(x),
+            positions,
+            cos,
+            sin,
+            meta,
+            cache,
+            prefix_cache,
+            prefix_meta,
+            loop_window,
+        )
+        if self.world_size > 1:
+            attn_out = self.tp_group.all_reduce(attn_out.float()).to(x.dtype)
+        x = x + attn_out
+        mlp_out = self.mlp(self.post_attention_layernorm(x))
+        if self.world_size > 1:
+            mlp_out = self.tp_group.all_reduce(mlp_out.float())
+        x = x + mlp_out.to(x.dtype)
+        return x
+
+
+class GlmLoopNeuronModel(nn.Module):
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        *,
+        tp_group,
+        world_size: int,
+        tp_rank: int,
+        ep_degree: int,
+        ep_rank: int,
+        ep_tp_size: int,
+        ep_tp_rank: int,
+        dtype: torch.dtype,
+    ):
+        super().__init__()
+        self.config = config
+        self.layout: GlmLoopLayout = config.layout
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.dtype = dtype
+        self.embed = VocabDimShardedEmbedding(
+            vocab_size=config.vocab_size,
+            embed_dim=config.hidden_size,
+            dtype=dtype,
+            tp_group=tp_group.device_group,
+        )
+        set_weight_loader(
+            self.embed.weight,
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=config.vocab_size // world_size,
+                num_shards=world_size,
+                is_storage_transposed=False,
+            ),
+        )
+        self.layers = nn.ModuleList(
+            [
+                GlmLoopNeuronDecoderLayer(
+                    config,
+                    i,
+                    tp_group=tp_group,
+                    world_size=world_size,
+                    tp_rank=tp_rank,
+                    ep_degree=ep_degree,
+                    ep_rank=ep_rank,
+                    ep_tp_size=ep_tp_size,
+                    ep_tp_rank=ep_tp_rank,
+                    dtype=dtype,
+                )
+                for i in range(config.num_hidden_layers)
+            ]
+        )
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, dtype)
+        set_weight_loader(self.norm.weight, plain_loader(dtype))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        attn_metadata: dict,
+        kv_caches: dict,
+        loop_gates: list,
+        rank: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        c = self.config
+        layout = self.layout
+        if rank is None:
+            rank = getattr(self.tp_group, "rank_in_group_tensor", None)
+        hidden = self.embed(input_ids, scatter_tokens=False, rank=rank)
+        sections = (c.rope_parameters or {}).get("mrope_section")
+        if not sections:
+            raise ValueError("GLM-5.4 config lacks rope_parameters.mrope_section")
+        cos, sin = build_mrope_cos_sin(
+            positions,
+            rope_dim=c.qk_rope_head_dim,
+            theta=c.rope_theta,
+            mrope_section=sections,
+            dtype=hidden.dtype,
+        )
+
+        for phys in range(layout.prelude_layers):
+            slot = phys
+            hidden = self.layers[phys](
+                hidden,
+                positions,
+                cos,
+                sin,
+                attn_metadata,
+                kv_caches,
+                slot=slot,
+            )
+
+        for cycle in range(layout.cycles):
+            cycle_input = hidden
+            gate = loop_gates[cycle]
+            normed = _loop_gate_rms_norm(cycle_input)
+            if gate.weight.dtype != normed.dtype:
+                normed = normed.to(gate.weight.dtype)
+            beta = torch.sigmoid(
+                F.linear(normed, gate.weight, gate.bias)
+            ).to(cycle_input.dtype)
+            for offset in range(layout.loop_layers):
+                phys = layout.prelude_layers + offset
+                slot = layout.prelude_layers + cycle * layout.loop_layers + offset
+                if cycle == 0:
+                    hidden = self.layers[phys](
+                        hidden,
+                        positions,
+                        cos,
+                        sin,
+                        attn_metadata,
+                        kv_caches,
+                        slot=slot,
+                    )
+                else:
+                    hidden = self.layers[phys](
+                        hidden,
+                        positions,
+                        cos,
+                        sin,
+                        attn_metadata,
+                        kv_caches,
+                        slot=slot,
+                        prefix_slot=layout.prelude_layers + offset,
+                        loop_window=c.loop_swa_window,
+                    )
+            hidden = cycle_input + beta * (hidden - cycle_input)
+
+        first_coda_phys = layout.prelude_layers + layout.loop_layers
+        for offset in range(layout.coda_layers):
+            phys = first_coda_phys + offset
+            slot = layout.first_coda_slot + offset
+            hidden = self.layers[phys](
+                hidden,
+                positions,
+                cos,
+                sin,
+                attn_metadata,
+                kv_caches,
+                slot=slot,
+            )
+        return self.norm(hidden)
+
+
+class GlmLoopForCausalLM(nn.Module):
+    """vLLM Neuron model for ``GlmLoopForConditionalGeneration`` (P3)."""
+
+    is_text_generation_model = True
+    supports_multimodal = False
+
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        *,
+        tp_group=None,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
+        ep_degree: int | None = None,
+        ep_rank: int | None = None,
+        ep_tp_size: int | None = None,
+        ep_tp_rank: int | None = None,
+        dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        self.config = config
+        self.dtype = dtype if dtype is not None else config.torch_dtype
+        if tp_group is None:
+            tp_group, resolved_size, resolved_rank = _tp_info()
+        else:
+            resolved_size = tp_group.world_size
+            resolved_rank = tp_group.rank_in_group
+        if tp_size is not None:
+            resolved_size = tp_size
+        if tp_rank is not None:
+            resolved_rank = tp_rank
+        self.tp_group = tp_group
+        self.world_size = resolved_size
+        self.rank = resolved_rank
+        if ep_degree is None or ep_rank is None or ep_tp_size is None or ep_tp_rank is None:
+            e_deg, e_rank, e_tp_size, e_tp_rank = _ep_info(
+                self.world_size, self.rank
+            )
+            if ep_degree is None:
+                ep_degree = e_deg
+            if ep_rank is None:
+                ep_rank = e_rank
+            if ep_tp_size is None:
+                ep_tp_size = e_tp_size
+            if ep_tp_rank is None:
+                ep_tp_rank = e_tp_rank
+        self.ep_degree = ep_degree
+        if self.world_size > 1 and self.ep_degree != self.world_size:
+            raise ValueError(
+                "GLM-5.4 Neuron requires --enable-expert-parallel at TP > 1 "
+                f"(TP={self.world_size}, EP={self.ep_degree})"
+            )
+
+        self.model = GlmLoopNeuronModel(
+            config,
+            tp_group=tp_group,
+            world_size=self.world_size,
+            tp_rank=self.rank,
+            ep_degree=ep_degree,
+            ep_rank=ep_rank,
+            ep_tp_size=ep_tp_size,
+            ep_tp_rank=ep_tp_rank,
+            dtype=self.dtype,
+        )
+        self._loop_gates = []
+        for cycle in range(config.loop_cycles):
+            gate = _LoopGate(config.hidden_size, self.dtype)
+            set_weight_loader(gate.weight, plain_loader(self.dtype))
+            set_weight_loader(gate.bias, plain_loader(self.dtype))
+            name = f"loop_region_gate_1_{cycle}"
+            setattr(self, name, gate)
+            self._loop_gates.append(gate)
+
+        self.on_device_sampling_config = (
+            getattr(config.neuron_config, "on_device_sampling_config", None)
+            if config.neuron_config is not None
+            else None
+        )
+        self._gather_logits = bool(
+            config.neuron_config is not None
+            and getattr(config.neuron_config, "max_logprobs", 0) != 0
+        )
+        self.lm_head = neuron_nn.ColumnParallelLinear(
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+            dtype=self.dtype,
+            gather_output=not self.on_device_sampling_config,
+            tp_group=tp_group.device_group,
+        )
+        set_weight_loader(
+            self.lm_head.weight,
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=config.vocab_size // self.world_size,
+                num_shards=self.world_size,
+                is_storage_transposed=False,
+            ),
+        )
+        if self.on_device_sampling_config is not None:
+            self.sampler = Sampler(
+                self.on_device_sampling_config,
+                process_group=tp_group.device_group,
+            )
+        self.kv_caches: dict[str, torch.Tensor] = {}
+
+    @classmethod
+    def from_configs(
+        cls, hf_config, neuron_config=None
+    ) -> "GlmLoopForCausalLM":
+        text_config = GlmLoopTextConfig.from_configs(hf_config, neuron_config)
+        return cls(text_config)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        is_token_ids: torch.Tensor | None = None,
+        attn_metadata: dict | None = None,
+        sampling_positions: torch.Tensor | None = None,
+        sampling_params: torch.Tensor | None = None,
+        spec_decode_metadata=None,
+        logit_mask: torch.Tensor | None = None,
+        rank: torch.Tensor | None = None,
+    ):
+        if inputs_embeds is not None:
+            raise ValueError(
+                "GLM-5.4 Neuron got inputs_embeds; supply input_ids "
+                "(text input only)."
+            )
+        if spec_decode_metadata is not None:
+            raise ValueError(
+                "GLM-5.4 Neuron got speculative decode metadata; speculative "
+                "decoding is not supported."
+            )
+        if attn_metadata is None:
+            raise ValueError("GLM-5.4 Neuron forward requires attn_metadata")
+        hidden_states = self.model(
+            input_ids,
+            positions,
+            attn_metadata=attn_metadata,
+            kv_caches=self.kv_caches,
+            loop_gates=self._loop_gates,
+            rank=rank,
+        )
+        if sampling_positions is not None:
+            hidden_states = torch.index_select(
+                hidden_states, dim=0, index=sampling_positions
+            )
+        logits = self.lm_head(hidden_states)
+        if self.on_device_sampling_config is None:
+            return logits
+        sampled_tokens = self.sampler(
+            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+        )
+        gathered_logits = None
+        if self._gather_logits:
+            gathered_logits = (
+                self.tp_group.all_gather(logits, dim=1)
+                if self.world_size > 1
+                else logits
+            )
+        return sampled_tokens, gathered_logits
+
+    # -- KV cache ---------------------------------------------------------
+
+    def get_kv_spec(self) -> KVSpec:
+        head_size = self.config.kv_lora_rank + self.config.qk_rope_head_dim
+        layers = [
+            LayerSpec(
+                name=_slot_cache_name(slot),
+                num_kv_heads=1,
+                head_size=head_size,
+                dtype=self.dtype,
+                key_only=True,
+            )
+            for slot in range(self.config.layout.effective_layers)
+        ]
+        return KVSpec(layers=layers)
+
+    def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
+        bound = {}
+        for slot in range(self.config.layout.effective_layers):
+            name = _slot_cache_name(slot)
+            if name not in kv_caches:
+                raise RuntimeError(
+                    f"KV cache for {name} is not initialized. Check that "
+                    "get_kv_spec lists every cache of the model."
+                )
+            bound[name] = kv_caches[name][0]
+        self.kv_caches = bound
+
+    # -- Weight loading ---------------------------------------------------
+
+    def checkpoint_mappings(self, tensor_names: set[str]) -> dict:
+        # Expert scale selection is checkpoint-format dependent.
+        for i, layer in enumerate(self.model.layers):
+            mlp = layer.mlp
+            if isinstance(mlp, GlmLoopNeuronMoE):
+                scale_key = (
+                    f"model.language_model.layers.{i}.mlp.experts.0."
+                    "gate_proj.weight_scale_inv"
+                )
+                mlp.set_expert_loaders(scale_key in tensor_names)
+
+        mappings: dict = {}
+        for name, _ in self.named_parameters():
+            if name == "model.embed.weight":
+                mappings[name] = "model.language_model.embed_tokens.weight"
+            elif name == "lm_head.weight":
+                mappings[name] = "lm_head.weight"
+            elif name == "model.norm.weight":
+                mappings[name] = "model.language_model.norm.weight"
+            elif name.startswith("loop_region_gate_1_"):
+                mappings[name] = name
+            elif name.startswith("model.layers."):
+                rest = name[len("model.layers.") :]
+                idx_s, leaf = rest.split(".", 1)
+                i = int(idx_s)
+                prefix = f"model.language_model.layers.{i}."
+                if leaf in (
+                    "input_layernorm.weight",
+                    "post_attention_layernorm.weight",
+                    "self_attn.q_a_layernorm.weight",
+                    "self_attn.kv_a_layernorm.weight",
+                ):
+                    mappings[name] = prefix + leaf
+                elif leaf == "self_attn.qkv_a.weight":
+                    q_base = prefix + "self_attn.q_a_proj.weight"
+                    kv_base = prefix + "self_attn.kv_a_proj_with_mqa.weight"
+                    q_scale = q_base + "_scale_inv"
+                    kv_scale = kv_base + "_scale_inv"
+                    has_q = q_scale in tensor_names
+                    has_kv = kv_scale in tensor_names
+                    if has_q != has_kv:
+                        raise RuntimeError(
+                            f"Inconsistent MXFP8 scales for {q_base} / {kv_base}"
+                        )
+                    mappings[name] = (
+                        [q_base, q_scale, kv_base, kv_scale]
+                        if has_q
+                        else [q_base, kv_base]
+                    )
+                elif leaf in (
+                    "self_attn.q_b_proj.weight",
+                    "self_attn.kv_b_proj.weight",
+                    "self_attn.o_proj.weight",
+                    "mlp.gate_proj.weight",
+                    "mlp.up_proj.weight",
+                    "mlp.down_proj.weight",
+                    "mlp.shared_experts.gate_proj.weight",
+                    "mlp.shared_experts.up_proj.weight",
+                    "mlp.shared_experts.down_proj.weight",
+                ):
+                    base = prefix + leaf
+                    scale = base + "_scale_inv"
+                    mappings[name] = [base, scale] if scale in tensor_names else base
+                elif leaf == "mlp.gate.weight":
+                    mappings[name] = prefix + "mlp.gate.weight"
+                elif leaf == "mlp.gate.e_score_correction_bias":
+                    mappings[name] = prefix + "mlp.gate.e_score_correction_bias"
+                elif leaf in (
+                    "mlp.experts_gate",
+                    "mlp.experts_up",
+                    "mlp.experts_down",
+                ):
+                    suffix = {
+                        "mlp.experts_gate": "gate_proj",
+                        "mlp.experts_up": "up_proj",
+                        "mlp.experts_down": "down_proj",
+                    }[leaf]
+                    mlp = self.model.layers[i].mlp
+                    keys: list[str] = []
+                    for e in mlp.local_experts:
+                        base = f"{prefix}mlp.experts.{e}.{suffix}.weight"
+                        scale = base + "_scale_inv"
+                        keys.append(base)
+                        if scale in tensor_names:
+                            keys.append(scale)
+                    mappings[name] = keys
+                else:
+                    raise RuntimeError(
+                        f"GLM-5.4 Neuron has no checkpoint mapping for {name}"
+                    )
+            else:
+                raise RuntimeError(
+                    f"GLM-5.4 Neuron has no checkpoint mapping for {name}"
+                )
+        return mappings
+
+    def _set_default_loaders(self) -> None:
+        for _, param in self.named_parameters():
+            if get_weight_loader(param).transform is not None:
+                continue
+            if param.dim() == 2 and param.is_floating_point():
+                set_weight_loader(param, dequant_loader(param.dtype))
+            else:
+                set_weight_loader(param, plain_loader(param.dtype))
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        self._set_default_loaders()
+        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+        mappings = self.checkpoint_mappings(checkpoint.get_tensor_names())
+        if getattr(neuron_envs, "VLLM_NEURON_CPU_MODE", False):
+            result = checkpoint.load_sharded(
+                self.rank, self.world_size, self, mappings, device
+            )
+        else:
+            result = checkpoint.load_sharded_pipelined(
+                self.rank, self.world_size, self, mappings, device
+            )
+        state = result.state_dict
+        params = dict(self.named_parameters())
+        for name, tensor in state.items():
+            if tensor.dtype != params[name].dtype:
+                state[name] = tensor.to(params[name].dtype)
+        missing = sorted(set(params) - set(state))
+        if missing:
+            raise RuntimeError(
+                f"Checkpoint load gave no value for {len(missing)} parameters, "
+                f"for example {missing[:5]}. Check the checkpoint and the key mappings."
+            )
+        self.load_state_dict(state, strict=False, assign=True)
+
+    # -- CPU test helper --------------------------------------------------
+
+    def _load_from_tensor_map(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Load a tiny in-memory checkpoint dict (CPU parity tests)."""
+        tensor_names = set(tensors)
+        mappings = self.checkpoint_mappings(tensor_names)
+        params = dict(self.named_parameters())
+
+        class _Slice:
+            """Mimic the safetensors slice API (`get_shape`) over a tensor."""
+
+            def __init__(self, tensor: torch.Tensor) -> None:
+                self._tensor = tensor
+
+            def get_shape(self):
+                return self._tensor.shape
+
+            def __getitem__(self, item):
+                return self._tensor[item]
+
+        for name, param in params.items():
+            keys = mappings.get(name, name)
+            if isinstance(keys, str):
+                keys = [keys]
+            missing = [k for k in keys if k not in tensors]
+            if missing:
+                raise KeyError(
+                    f"Missing checkpoint tensors for {name}: {missing[:3]}"
+                )
+            loader = get_weight_loader(param)
+            if loader.transform is None:
+                value = tensors[keys[0]][:]
+            else:
+                value = loader.transform(
+                    [_Slice(tensors[k]) for k in keys], self.rank
+                )
+            if tuple(value.shape) != tuple(param.shape):
+                raise ValueError(
+                    f"{name}: loaded shape {tuple(value.shape)} != parameter "
+                    f"shape {tuple(param.shape)}"
+                )
+            param.data.copy_(value.to(param.dtype))
+
+
+# P3 aliases used by the helper constructors and tests.
+GlmLoopNeuronConfig = GlmLoopTextConfig
+
+
+__all__ = [
+    "GlmLoopForCausalLM",
+    "GlmLoopNeuronConfig",
+    "GlmLoopNeuronDecoderLayer",
+    "GlmLoopNeuronDenseMLP",
+    "GlmLoopNeuronMLA",
+    "GlmLoopNeuronMoE",
+    "GlmLoopNeuronModel",
+    "RMSNorm",
+    "apply_rope",
+    "build_mrope_cos_sin",
+    "token_request_map",
+]

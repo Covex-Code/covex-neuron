@@ -90,6 +90,77 @@ def validate(hf_config: Any, tp: int | None = None) -> GlmLoopTextConfig:
     return text
 
 
+def _current_vllm_config():
+    try:
+        from vllm.config import get_current_vllm_config
+
+        return get_current_vllm_config()
+    except Exception:
+        return None
+
+
+def _is_neuron_runtime(neuron_config: Any) -> bool:
+    if neuron_config is not None:
+        return True
+    return _current_vllm_config() is not None
+
+
+def validate_neuron_engine(hf_config: Any, neuron_config: Any = None) -> None:
+    """Validate the vLLM Neuron engine settings for the P3 short-context path."""
+    text = GlmLoopTextConfig.from_configs(hf_config, neuron_config)
+    vllm_config = _current_vllm_config()
+    if vllm_config is None:
+        return
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if parallel is not None:
+        if getattr(parallel, "data_parallel_size", 1) > 1:
+            raise ValueError(
+                "GLM-5.4 Neuron does not support data parallelism. Set "
+                "--data-parallel-size 1."
+            )
+        if getattr(parallel, "pipeline_parallel_size", 1) > 1:
+            raise ValueError(
+                "GLM-5.4 Neuron does not support pipeline parallelism. Set "
+                "--pipeline-parallel-size 1."
+            )
+        if getattr(parallel, "decode_context_parallel_size", 1) > 1:
+            raise ValueError(
+                "GLM-5.4 Neuron does not support decode context parallelism. "
+                "Set --decode-context-parallel-size 1."
+            )
+        tp_size = getattr(parallel, "tensor_parallel_size", 1) or 1
+        if tp_size > 1:
+            validate_text_parallel(text, tp_size)
+        if not getattr(parallel, "enable_expert_parallel", False) and tp_size > 1:
+            raise ValueError(
+                "GLM-5.4 Neuron requires --enable-expert-parallel so each TP "
+                "rank owns a disjoint subset of the 256 routed experts."
+            )
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        raise ValueError(
+            "GLM-5.4 Neuron does not support speculative decoding. Remove the "
+            "speculative config."
+        )
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is not None:
+        cache = getattr(vllm_config, "cache_config", None)
+        if cache is not None and getattr(cache, "enable_prefix_caching", False):
+            raise ValueError(
+                "GLM-5.4 Neuron does not support prefix caching. The attention "
+                "finds the request of each token from its KV-cache block. Set "
+                "--no-enable-prefix-caching."
+            )
+        max_len = getattr(model_config, "max_model_len", 0) or 0
+        if max_len > text.index_topk:
+            raise ValueError(
+                f"max_model_len {max_len} is larger than {text.index_topk}. "
+                "The P3 GLM-5.4 Neuron path does not run the DSA indexer yet, "
+                f"so it is exact only up to index_topk = {text.index_topk} "
+                "tokens. Set --max-model-len "
+                f"{text.index_topk} or less."
+            )
+
+
 class GlmLoopForConditionalGeneration(nn.Module):
     """Factory registered for the Hugging Face ``GlmLoopForConditionalGeneration``.
 
@@ -113,6 +184,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
         super().__init__()
         if hf_config is None and vllm_config is not None:
             hf_config = vllm_config.model_config.hf_config
+        if neuron_config is None and vllm_config is not None:
+            neuron_config = getattr(vllm_config, "neuron_config", None)
         self._model = (
             self.from_configs(hf_config, neuron_config)
             if hf_config is not None
@@ -158,6 +231,12 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if tp is not None:
             validate_text_parallel(text_config, tp)
 
+        if _is_neuron_runtime(neuron_config):
+            validate_neuron_engine(hf_config, neuron_config)
+            from .neuron_model import GlmLoopForCausalLM as NeuronModel
+
+            return NeuronModel.from_configs(hf_config, neuron_config)
+
         from .model import GlmLoopForConditionalGeneration as Model
 
         return Model.from_configs(
@@ -173,5 +252,6 @@ __all__ = [
     "GlmLoopTextConfig",
     "supported_tensor_parallel_sizes",
     "validate",
+    "validate_neuron_engine",
     "validate_text_parallel",
 ]
