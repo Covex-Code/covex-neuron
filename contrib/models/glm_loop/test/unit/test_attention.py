@@ -330,11 +330,23 @@ def test_mla_forward_matches_reference_and_absorbed_form():
     assert torch.allclose(out, ref, atol=1e-4, rtol=1e-4)
 
     # Absorbed-latent path equals the explicit K/V path for the same selection.
-    out_abs = mla(x, positions, prev_topk_indices=topk, absorbed=True)
+    out_abs = mla(x, positions, absorbed=True)
     assert torch.allclose(out_abs, out, atol=1e-4, rtol=1e-4)
 
+    # A full-indexer layer computes its own selection even when a caller passes
+    # a carry from an earlier layer; its output must not change with prev_topk.
+    carry = topk.flip(1)
+    out_with_carry = mla(x, positions, prev_topk_indices=carry)
+    assert torch.allclose(out_with_carry, out, atol=1e-6, rtol=1e-6)
+
     # Sparse attention: changing a hidden state this query does not select leaves
-    # the last query's output unchanged (and causal).
+    # the last query's output unchanged (and causal). Use a shared-indexer layer
+    # so the caller-supplied selection is the one the layer attends with.
+    shared_layer = 2
+    shared_prefix = f"model.language_model.layers.{shared_layer}.self_attn."
+    shared = GlmLoopMLA(cfg, shared_layer, dtype=torch.float32)
+    shared.load_weights(_make_attn_state(cfg, shared_layer).items(), prefix=shared_prefix)
+    out_s, _ = shared(x, positions, prev_topk_indices=topk, return_topk_indices=True)
     query = tokens - 1
     selected = set(topk[query].tolist())
     unselected = [s for s in range(tokens) if s not in selected]
@@ -342,15 +354,15 @@ def test_mla_forward_matches_reference_and_absorbed_form():
     s = unselected[0]
     x2 = x.clone()
     x2[s] += 5.0
-    out2 = mla(x2, positions, prev_topk_indices=topk)
-    assert torch.allclose(out2[query], out[query], atol=1e-5, rtol=1e-5)
-    assert not torch.allclose(out2[s], out[s], atol=1e-4)
+    out2 = shared(x2, positions, prev_topk_indices=topk)
+    assert torch.allclose(out2[query], out_s[query], atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(out2[s], out_s[s], atol=1e-4)
 
     # Changing future tokens never changes an earlier causal query.
     x3 = x.clone()
     x3[1:] += 3.0
-    out3 = mla(x3, positions, prev_topk_indices=topk)
-    assert torch.allclose(out3[0], out[0], atol=1e-5, rtol=1e-5)
+    out3 = shared(x3, positions, prev_topk_indices=topk)
+    assert torch.allclose(out3[0], out_s[0], atol=1e-5, rtol=1e-5)
 
 
 def test_shared_layer_reuses_prev_topk_and_single_key_attention():

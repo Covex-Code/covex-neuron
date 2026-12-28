@@ -337,9 +337,9 @@ class GlmLoopMLA(nn.Module):
         """Run one sparse MLA layer on ``[tokens, hidden]`` hidden states.
 
         ``prev_topk_indices`` supplies the DSA selection for shared-indexer
-        layers (or a loop repeat cycle). On a full-indexer layer it overrides
-        the layer's own indexer when given. ``absorbed=True`` computes the
-        equivalent absorbed-latent attention form.
+        layers. A full-indexer layer always computes its own selection and
+        ignores any carried ``prev_topk_indices``. ``absorbed=True`` computes
+        the equivalent absorbed-latent attention form.
         """
         if x.ndim != 2 or x.shape[-1] != self.config.hidden_size:
             raise ValueError(
@@ -349,10 +349,12 @@ class GlmLoopMLA(nn.Module):
         cos, sin = self.cos_sin(positions, device=x.device)
 
         q_resid = self.q_a_layernorm(self.q_a_proj(x))
-        if prev_topk_indices is not None:
-            topk = prev_topk_indices
-        elif self.indexer is not None:
+        if self.indexer is not None:
+            # Full-indexer layers always compute their own selection; a carried
+            # prev_topk_indices from an earlier layer is for shared layers only.
             topk = self.indexer(x, q_resid, cos, sin)
+        elif prev_topk_indices is not None:
+            topk = prev_topk_indices
         else:
             raise ValueError(
                 f"GLM-5.4 layer {self.layer_index} has a shared indexer and requires "
