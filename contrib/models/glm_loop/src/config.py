@@ -175,7 +175,46 @@ class GlmLoopTextHFConfig(PretrainedConfig):
     model_type = "glm_loop_text"
 
     def __init__(self, **kwargs: Any) -> None:
+        # Transformers 5.17+ runs a fixed-enum validator on ``layer_types`` /
+        # ``mlp_layer_types`` inside ``PretrainedConfig.__init__``; GLM-5.4 uses
+        # its own ``indexed_attention`` / ``dense`` / ``sparse`` names. Park
+        # them across the base init and restore them afterwards.
+        layer_types = kwargs.pop("layer_types", None)
+        mlp_layer_types = kwargs.pop("mlp_layer_types", None)
         super().__init__(**kwargs)
+        if layer_types is not None:
+            self.layer_types = layer_types
+        if mlp_layer_types is not None:
+            self.mlp_layer_types = mlp_layer_types
+
+    def validate_layer_type(self) -> None:
+        """Allow GLM-5.4's ``indexed_attention`` / ``dense`` / ``sparse`` names.
+
+        Transformers 5.17+ validates ``layer_types`` and ``mlp_layer_types``
+        against its fixed attention/MLP enums in ``PretrainedConfig.__init__``
+        and rejects GLM-5.4's config. The model's own ``GlmLoopTextConfig``
+        validates these patterns for GLM-5.4.
+        """
+        layers = getattr(self, "layer_types", None)
+        if layers is not None and hasattr(self, "num_hidden_layers"):
+            if any(t != "indexed_attention" for t in layers) or (
+                self.num_hidden_layers is not None
+                and len(layers) != self.num_hidden_layers
+            ):
+                raise ValueError(
+                    "GLM-5.4 layer_types must map every physical layer to "
+                    f"indexed_attention, got {layers}"
+                )
+        mlp_layers = getattr(self, "mlp_layer_types", None)
+        if mlp_layers is not None and hasattr(self, "num_hidden_layers"):
+            if any(t not in ("dense", "sparse") for t in mlp_layers) or (
+                self.num_hidden_layers is not None
+                and len(mlp_layers) != self.num_hidden_layers
+            ):
+                raise ValueError(
+                    "GLM-5.4 mlp_layer_types must be dense/sparse per physical "
+                    f"layer, got {mlp_layers}"
+                )
 
 
 class GlmLoopVisionHFConfig(PretrainedConfig):
