@@ -204,32 +204,31 @@ def test_model_loads_tiny_checkpoint_on_cpu(tmp_path):
     top = utils.tiny_top_config()
     cfg = tiny_config()
     specs = expected_weight_specs(cfg)
+    # Model parameters are the dequantized full-precision tensors (no *_scale_inv).
     tensors = {
-        name: torch.randn(spec.shape, dtype=torch.float32) for name, spec in specs.items()
+        name: torch.randn(spec.shape, dtype=torch.float32)
+        for name, spec in specs.items()
+        if spec.scale_for is None
     }
     shard = tmp_path / "model.safetensors"
     save_file(tensors, shard)
 
-    model = model_mod.GlmLoopForConditionalGeneration.from_configs(top)
+    model = model_mod.GlmLoopForConditionalGeneration.from_configs(
+        top, dtype=torch.float32
+    )
     assert model.quantization == "mxfp8"
     assert set(model.weight_specs) == set(specs)
     assert model.vision_config is not None
     assert model.vision_config.depth == 2
 
-    # Forward is deliberately absent in the P0 skeleton.
-    with pytest.raises(NotImplementedError):
-        model.forward(torch.zeros(1, dtype=torch.long), torch.zeros(1, dtype=torch.long))
-    with pytest.raises(NotImplementedError):
-        model.embed_input_ids(torch.tensor([0]))
-
     loaded = model.load_weights(load_file(shard).items())
-    assert loaded == set(specs)
+    assert loaded == set(tensors)
     assert model.ignored_weight_names == set()
     ids = torch.tensor([[1, 2], [3, 4]])
     out = model.embed_input_ids(ids)
     assert torch.equal(out, tensors["model.language_model.embed_tokens.weight"][ids])
 
-    # Unknown tensors (vision/MTP in the real checkpoint) are ignored for P0.
+    # Vision and MTP layer tensors (index >= num_hidden_layers) are ignored.
     model.load_weights(
         [
             ("model.visual.patch_embed.proj.weight", torch.zeros(1)),

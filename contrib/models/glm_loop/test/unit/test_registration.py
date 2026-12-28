@@ -101,7 +101,7 @@ def test_factory_refuses_unsupported_quantization_and_dtype():
         factory.validate(top)
 
 
-def test_factory_from_configs_builds_p0_skeleton():
+def test_factory_from_configs_builds_model():
     model = factory.GlmLoopForConditionalGeneration.from_configs(
         utils.tiny_top_config()
     )
@@ -109,10 +109,10 @@ def test_factory_from_configs_builds_p0_skeleton():
     assert model.config.effective_num_hidden_layers == 8
     assert model.quantization == "mxfp8"
     assert model.vision_config is not None
-    with pytest.raises(NotImplementedError, match="P0 skeleton"):
-        model(torch.zeros(1, dtype=torch.long), torch.zeros(1, dtype=torch.long))
-    with pytest.raises(NotImplementedError):
-        model.embed_input_ids(torch.tensor([0]))
+    assert model.embed_input_ids(torch.tensor([0])).shape == (1, 16)
+    logits = model(torch.tensor([0, 1], dtype=torch.long))
+    assert logits.shape == (2, 64)
+    assert torch.isfinite(logits).all()
 
     # The factory also satisfies vLLM's ModelRegistry protocol shape.
     assert factory.GlmLoopForConditionalGeneration.is_text_generation_model

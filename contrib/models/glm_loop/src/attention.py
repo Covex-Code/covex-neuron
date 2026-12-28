@@ -90,6 +90,18 @@ def sparse_causal_mask(topk_indices: torch.Tensor, seq_len: int) -> torch.Tensor
     return mask & causal
 
 
+def loop_window_mask(seq_len: int, window: int, device: torch.device) -> torch.Tensor:
+    """Causal local-window mask: key ``s`` is visible to query ``t`` when
+    ``t + 1 - window <= s <= t`` (at most ``window`` current-cycle keys,
+    including the query's own key)."""
+    if window < 1:
+        raise ValueError(f"loop_swa_window must be >= 1, got {window}")
+    positions = torch.arange(seq_len, device=device)
+    causal = positions[None, :] <= positions[:, None]
+    in_window = positions[None, :] >= (positions[:, None] + 1 - window)
+    return causal & in_window
+
+
 class GlmLoopIndexer(nn.Module):
     """GLM-5.4 DSA Lightning indexer for one ``full``-indexer layer."""
 
@@ -241,6 +253,7 @@ class GlmLoopMLA(nn.Module):
         self.kv_lora_rank = config.kv_lora_rank
         self.softmax_scale = float(self.qk_head_dim**-0.5)
         self.rope_theta = config.rope_theta
+        self.window = int(config.loop_swa_window)
         rope_parameters = config.rope_parameters or {}
         self.mrope_section = list(rope_parameters.get("mrope_section", []))
         if latent_norm_eps is None:
@@ -333,13 +346,27 @@ class GlmLoopMLA(nn.Module):
         prev_topk_indices: torch.Tensor | None = None,
         return_topk_indices: bool = False,
         absorbed: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Run one sparse MLA layer on ``[tokens, hidden]`` hidden states.
+        loop_prefix_kv: torch.Tensor | None = None,
+        save_kv: bool = False,
+    ):
+        """Run one physical layer's sparse MLA block on ``[tokens, hidden]`` states.
 
-        ``prev_topk_indices`` supplies the DSA selection for shared-indexer
-        layers. A full-indexer layer always computes its own selection and
-        ignores any carried ``prev_topk_indices``. ``absorbed=True`` computes
-        the equivalent absorbed-latent attention form.
+        Modes:
+        * **First pass / normal layer** (``loop_prefix_kv is None``): the DSA
+          selection comes from this layer's indexer (full layer, which always
+          computes its own selection and ignores any carried
+          ``prev_topk_indices``) or from ``prev_topk_indices`` (shared layer).
+          With ``save_kv=True`` the current latent bank
+          ``[tokens, kv_lora_rank + qk_rope_head_dim]`` is returned for the
+          loop's second cycle.
+        * **Loop repeat pass** (``loop_prefix_kv is not None``): DSA selects
+          keys from the saved first-cycle bank via ``prev_topk_indices`` and
+          adds the last ``loop_swa_window`` causal keys from the current-cycle
+          bank (a local sliding window), exactly as GLM-5.4's loop repeat
+          attention does. Both banks share one softmax.
+        * ``absorbed=True`` folds ``kv_b_proj`` into the query/value path;
+          otherwise K/V are materialized per head via ``kv_b_proj``. Both forms
+          are mathematically identical and tested for parity.
         """
         if x.ndim != 2 or x.shape[-1] != self.config.hidden_size:
             raise ValueError(
@@ -349,7 +376,14 @@ class GlmLoopMLA(nn.Module):
         cos, sin = self.cos_sin(positions, device=x.device)
 
         q_resid = self.q_a_layernorm(self.q_a_proj(x))
-        if self.indexer is not None:
+        if loop_prefix_kv is not None:
+            if prev_topk_indices is None:
+                raise ValueError(
+                    "A loop repeat pass (loop_prefix_kv) requires prev_topk_indices "
+                    "from the first cycle"
+                )
+            topk = prev_topk_indices
+        elif self.indexer is not None:
             # Full-indexer layers always compute their own selection; a carried
             # prev_topk_indices from an earlier layer is for shared layers only.
             topk = self.indexer(x, q_resid, cos, sin)
@@ -373,8 +407,20 @@ class GlmLoopMLA(nn.Module):
         latent, k_rot = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
         latent = self.kv_a_layernorm(latent)
         k_rot = apply_rope(k_rot.unsqueeze(1), cos, sin).squeeze(1)
+        bank = torch.cat((latent, k_rot), dim=-1)
+        saved = bank if save_kv else None
 
-        mask = sparse_causal_mask(topk, tokens)
+        if loop_prefix_kv is not None:
+            if loop_prefix_kv.ndim != 2 or tuple(loop_prefix_kv.shape) != tuple(bank.shape):
+                raise ValueError(
+                    "loop_prefix_kv must match the current bank shape "
+                    f"{tuple(bank.shape)}, got {tuple(loop_prefix_kv.shape)}"
+                )
+            prefix_mask = sparse_causal_mask(topk, tokens)
+            window_mask = loop_window_mask(tokens, self.window, x.device)
+            mask = torch.cat((prefix_mask, window_mask), dim=-1)
+        else:
+            mask = sparse_causal_mask(topk, tokens)
 
         if absorbed:
             w = self.kv_b_proj.weight.view(
@@ -386,29 +432,46 @@ class GlmLoopMLA(nn.Module):
             w_vc = w[:, self.qk_nope_head_dim :, :]
             q_latent = torch.einsum("thn,hnl->thl", q_nope, w_kc.to(q_nope.dtype))
             q_abs = torch.cat((q_latent, q_rot), dim=-1)
-            bank = torch.cat((latent, k_rot), dim=-1)
+            if loop_prefix_kv is not None:
+                attn_bank = torch.cat((loop_prefix_kv.to(bank.dtype), bank), dim=0)
+            else:
+                attn_bank = bank
             scores = (
-                torch.einsum("thd,sd->ths", q_abs.float(), bank.float())
+                torch.einsum("thd,sd->ths", q_abs.float(), attn_bank.float())
                 * self.softmax_scale
             )
             scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
             probs = torch.softmax(scores, dim=-1)
             latent_out = torch.einsum(
-                "ths,sl->thl", probs, bank[..., : self.kv_lora_rank].float()
+                "ths,sl->thl", probs, attn_bank[..., : self.kv_lora_rank].float()
             ).to(q_abs.dtype)
             attn = torch.einsum("thl,hvl->thv", latent_out, w_vc.to(latent_out.dtype))
         else:
-            kvb = self.kv_b_proj(latent).view(
-                tokens, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
-            k_nope, v = kvb.split((self.qk_nope_head_dim, self.v_head_dim), dim=-1)
-            keys = torch.cat(
-                (
-                    k_nope,
-                    k_rot.unsqueeze(1).expand(tokens, self.num_heads, self.qk_rope_head_dim),
-                ),
-                dim=-1,
-            )
+            def _expand(bank_vec: torch.Tensor):
+                latent_part = bank_vec[:, : self.kv_lora_rank]
+                rotated_part = bank_vec[:, self.kv_lora_rank :]
+                kvb = self.kv_b_proj(latent_part).view(
+                    tokens, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+                )
+                k_nope, v = kvb.split((self.qk_nope_head_dim, self.v_head_dim), dim=-1)
+                keys = torch.cat(
+                    (
+                        k_nope,
+                        rotated_part.unsqueeze(1).expand(
+                            tokens, self.num_heads, self.qk_rope_head_dim
+                        ),
+                    ),
+                    dim=-1,
+                )
+                return keys, v
+
+            if loop_prefix_kv is not None:
+                prefix_keys, prefix_v = _expand(loop_prefix_kv.to(bank.dtype))
+                cur_keys, cur_v = _expand(bank)
+                keys = torch.cat((prefix_keys, cur_keys), dim=0)
+                values = torch.cat((prefix_v, cur_v), dim=0)
+            else:
+                keys, values = _expand(bank)
             q_full = torch.cat((q_nope, q_rot), dim=-1)
             scores = (
                 torch.einsum("thd,shd->ths", q_full.float(), keys.float())
@@ -416,19 +479,23 @@ class GlmLoopMLA(nn.Module):
             )
             scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
             probs = torch.softmax(scores, dim=-1)
-            attn = torch.einsum("ths,shv->thv", probs, v.float()).to(x.dtype)
+            attn = torch.einsum("ths,shv->thv", probs, values.float()).to(x.dtype)
 
         out = self.o_proj(
             attn.reshape(tokens, self.num_heads * self.v_head_dim).to(x.dtype)
         )
         if return_topk_indices:
+            if save_kv:
+                return out, topk, saved
             return out, topk
+        if save_kv:
+            return out, saved
         return out
-
 
 __all__ = [
     "GlmLoopIndexer",
     "GlmLoopMLA",
     "RMSNorm",
+    "loop_window_mask",
     "sparse_causal_mask",
 ]

@@ -391,6 +391,12 @@ class GlmLoopTextConfig:
                 f"scoring_func={self.scoring_func!r}, topk_method="
                 f"{self.topk_method!r}, moe_router_dtype={self.moe_router_dtype!r}"
             )
+        if self.n_group != 1 or self.topk_group != 1 or not self.norm_topk_prob:
+            raise ValueError(
+                "GLM-5.4 requires single-group normalized sigmoid routing "
+                f"(n_group=1, topk_group=1, norm_topk_prob=True; got "
+                f"{self.n_group}, {self.topk_group}, {self.norm_topk_prob})"
+            )
         if self.hidden_act != "silu":
             raise ValueError(
                 f"GLM-5.4 requires hidden_act='silu', got {self.hidden_act!r}"
