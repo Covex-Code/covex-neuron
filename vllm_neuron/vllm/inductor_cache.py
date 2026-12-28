@@ -293,7 +293,10 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_EXPERTS_MXFP4",
         "VLLM_NEURON_ERGO_MXFP4_POST_SCALE",
         "VLLM_NEURON_ERGO_MXFP4_CTE_OPT",
+        "VLLM_NEURON_ERGO_FP8_CTE_OPT",
         "VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS",
+        "VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA",
+        "VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED",
         "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
         "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
         "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
@@ -362,6 +365,19 @@ def _model_graph_switches() -> dict[str, str]:
     return switches
 
 
+def _env_truthy(name: str) -> bool:
+    """Return True for ``1``/``true``/``yes``/``on`` or any nonzero integer."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return False
+
+
 def build_fingerprint_inputs(
     vllm_config: "VllmConfig",
     neuron_config: Any,
@@ -409,6 +425,20 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    for name in (
+        "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD",
+        "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE",
+        "VLLM_NEURON_DSPARK_RING_LNC2",
+    ):
+        if _env_truthy(name) and getattr(spec, "method", None) == "dspark":
+            switches[name] = "1"
+    if (
+        int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
+        and getattr(spec, "method", None) == "dspark"
+    ):
+        switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = os.environ[
+            "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"
+        ].strip()
     if switches:  # absent when unset, so the default fingerprint does not change
         inputs["model_switches"] = switches
     return inputs

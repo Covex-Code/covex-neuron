@@ -39,6 +39,7 @@ to everybody. Ring memory and ring reads per rank fall by ``G``.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 
 import torch
@@ -356,6 +357,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
             slot //= self.ring_groups
         host = self.ring_pos.detach().to("cpu", copy=True)
         host[slot] = RING_EMPTY
+        self._write_ring_pos_from_host(host)
+
+    def _write_ring_pos_from_host(self, host: torch.Tensor) -> None:
         try:
             self.ring_pos.copy_(host)
         except RuntimeError as e:
@@ -363,6 +367,97 @@ class DSparkQwen3Model(DFlashQwen3Model):
                 logger.warning("DSpark: ring_pos.copy_ refused (%s); the cleared ring replaces the buffer", e)
                 self._ring_copy_failed = True
             self.ring_pos = host.to(self.ring_pos.device)
+
+    def _local_slot_if_owned(self, slot: int) -> int | None:
+        """Return this rank's local slot index for ``slot``, or None if another KV replica owns it."""
+        if self.ring_groups > 1:
+            if slot % self.ring_groups != get_tp_group().rank_in_group % self.ring_groups:
+                return None
+            return slot // self.ring_groups
+        return slot
+
+    def truncate_slot(self, slot: int, keep_before_pos: int) -> None:
+        """Preserve warm ring rows strictly below ``keep_before_pos`` and mark all other rows empty.
+
+        Used by prefix-persistent DSpark ring caching (``VLLM_NEURON_DSPARK_RING_PREFIX_CACHE=1``):
+        zero K/V bytes are copied; only ``ring_pos`` entries ``>= keep_before_pos`` (or already empty)
+        are set to ``RING_EMPTY`` so any post-prefix continuation from the previous turn is invisible.
+        """
+        local = self._local_slot_if_owned(slot)
+        if local is None:
+            return
+        host = self.ring_pos.detach().to("cpu", copy=True)
+        row = host[local]
+        keep = (row >= 0) & (row < int(keep_before_pos))
+        host[local] = torch.where(keep, row, torch.full_like(row, RING_EMPTY))
+        self._write_ring_pos_from_host(host)
+
+    def snapshot_slot_to_host(
+        self, slot: int
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor] | None:
+        """Copy one ring slot's K/V and ``ring_pos`` to Host RAM on its owning replica rank (None on others)."""
+        local = self._local_slot_if_owned(slot)
+        if local is None or self.ring_pos is None:
+            return None
+        k_host = [kr[local].detach().to("cpu", copy=True) for kr in self.k_ring]
+        v_host = [vr[local].detach().to("cpu", copy=True) for vr in self.v_ring]
+        pos_host = self.ring_pos[local].detach().to("cpu", copy=True)
+        return (k_host, v_host, pos_host)
+
+    def restore_slot_from_host(
+        self,
+        slot: int,
+        snapshot: tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor] | None,
+        keep_before_pos: int,
+    ) -> bool:
+        """Restore a Host-RAM ring snapshot into ``slot`` on its owning replica rank, truncated to ``< keep_before_pos``.
+
+        Returns ``True`` if the slot was restored cleanly in-place into the compiled NEFF's bound
+        ring buffers (or if this rank does not own ``slot``), and ``False`` if an in-place device
+        copy was refused (in which case ``slot`` is cleared cleanly via :meth:`free_slot` rather
+        than detaching the buffer from the compiled NEFF).
+        """
+        local = self._local_slot_if_owned(slot)
+        if local is None:
+            return True
+        if snapshot is None:
+            self.free_slot(slot)
+            return False
+        k_host, v_host, pos_host = snapshot
+        for i in range(len(self.layers)):
+            kr = self.k_ring[i]
+            vr = self.v_ring[i]
+            try:
+                kr[local].copy_(k_host[i])
+                vr[local].copy_(v_host[i])
+            except RuntimeError:
+                # Neuron devices refuse in-place copies on tensor views ("Can't call ReserveSpace
+                # on shared storage"). Stage into a host copy of the full ring and write back
+                # IN-PLACE into the NEFF-bound device buffer via full-tensor copy_, NEVER
+                # replacing k_ring_i/v_ring_i (which would silently detach the compiled NEFF from
+                # the restored data and cause corrupted drafts).
+                full_k = kr.detach().to("cpu", copy=True)
+                full_v = vr.detach().to("cpu", copy=True)
+                full_k[local].copy_(k_host[i])
+                full_v[local].copy_(v_host[i])
+                try:
+                    kr.copy_(full_k)
+                    vr.copy_(full_v)
+                except RuntimeError as e:
+                    if not getattr(self, "_host_restore_failed", False):
+                        logger.warning(
+                            "DSpark: in-place full-tensor k_ring/v_ring copy_ refused (%s); "
+                            "falling back to clean empty ring slot",
+                            e,
+                        )
+                        self._host_restore_failed = True
+                    self.free_slot(slot)
+                    return False
+        host_pos = self.ring_pos.detach().to("cpu", copy=True)
+        keep = (pos_host >= 0) & (pos_host < int(keep_before_pos))
+        host_pos[local] = torch.where(keep, pos_host, torch.full_like(pos_host, RING_EMPTY))
+        self._write_ring_pos_from_host(host_pos)
+        return True
 
     def _ring_write(self, layer: int, slots, positions, k, v) -> None:
         """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer."""
@@ -603,6 +698,22 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             gather_output=self.on_device_sampling_config is None,
             tp_group=tp,
         )
+        # Opt-in shipped confidence head (VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1):
+        # predicts per-draft acceptance probability from [hidden_i, markov_w1(prev)].
+        self._confidence_adaptive = bool(envs.VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE)
+        if self._confidence_adaptive:
+            self.confidence_head_proj = nn.Linear(
+                config.hidden_size + config.markov_rank,
+                1,
+                bias=True,
+                dtype=config.torch_dtype,
+            )
+            nn.init.zeros_(self.confidence_head_proj.weight)
+            nn.init.constant_(self.confidence_head_proj.bias, math.log(0.80 / 0.20))
+            self._confidence_head_loaded = True
+        else:
+            self.confidence_head_proj = None
+            self._confidence_head_loaded = False
 
     def _init_heads(self, config):
         from vllm_neuron.nn.sampler import Sampler
@@ -726,14 +837,27 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
         hidden = backbone(input_ids, positions, ring_slots)
         base_logits = self.lm_head(hidden).view(B, K, -1)
-        drafts, prev = [], anchor
+        hidden_b = hidden.view(B, K, -1) if self.confidence_head_proj is not None else None
+        drafts, conf_logits, prev = [], [], anchor
         rank = try_get_rank_in_group_tensor(self.tp_group)
         for i in range(K):
-            bias = self.markov_w2(self.markov_w1(prev, scatter_tokens=False, rank=rank))
+            prev_emb = self.markov_w1(prev, scatter_tokens=False, rank=rank)
+            if self.confidence_head_proj is not None:
+                w_dtype = self.confidence_head_proj.weight.dtype
+                c_in = torch.cat(
+                    [hidden_b[:, i].to(w_dtype), prev_emb.to(w_dtype)], dim=-1
+                )
+                conf_logits.append(self.confidence_head_proj(c_in).squeeze(-1))
+            bias = self.markov_w2(prev_emb)
             drafts.append(self._sample_draft_tokens(base_logits[:, i] + bias))
             prev = drafts[-1]
         drafts = torch.stack(drafts, dim=1).to(torch.int32)
         out = torch.cat([anchor.view(B, 1), drafts], dim=1)
+        if self.confidence_head_proj is not None:
+            conf_probs = torch.sigmoid(torch.stack(conf_logits, dim=1).float()).to(torch.float16)
+            if self._return_logits:
+                return out, drafts, base_logits, conf_probs
+            return out, drafts, conf_probs
         if self._return_logits:
             return out, drafts, base_logits
         return out, drafts
@@ -771,6 +895,9 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             "markov_w1.weight": "markov_head.markov_w1.weight",
             "markov_w2.weight": "markov_head.markov_w2.weight",
         }
+        if self.confidence_head_proj is not None:
+            m["confidence_head_proj.weight"] = "confidence_head.proj.weight"
+            m["confidence_head_proj.bias"] = "confidence_head.proj.bias"
         for i in range(len(self.model.layers)):
             p, c = f"model.layers.{i}", f"layers.{i}"
             m[f"{p}.self_attn.qkv_proj_weight"] = [
@@ -811,9 +938,53 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             result.state_dict, strict=False, assign=True
         )
         borrowed = {"model.embed_tokens.weight", "lm_head.weight"}
-        real_missing = set(missing) - borrowed
+        optional_conf = {"confidence_head_proj.weight", "confidence_head_proj.bias"}
+        real_missing = (
+            set(missing)
+            - borrowed
+            - (optional_conf if self.confidence_head_proj is not None else set())
+        )
         assert not real_missing, f"missing DSpark weights: {sorted(real_missing)}"
         assert not unexpected, f"unexpected DSpark weights: {sorted(unexpected)}"
+        if self.confidence_head_proj is not None:
+            if set(missing) & optional_conf:
+                self._confidence_head_loaded = False
+                logger.warning(
+                    "DSpark checkpoint lacks confidence_head.proj weights; disabling raw "
+                    "confidence publication (bias initialized to neutral 0.80 prior) and "
+                    "using calibrated acceptance-rate scheduling fallback"
+                )
+                with torch.no_grad():
+                    self.confidence_head_proj.weight = nn.Parameter(
+                        torch.zeros(
+                            self.confidence_head_proj.weight.shape,
+                            dtype=self.config.torch_dtype,
+                            device=device,
+                        ),
+                        requires_grad=False,
+                    )
+                    self.confidence_head_proj.bias = nn.Parameter(
+                        torch.full(
+                            self.confidence_head_proj.bias.shape,
+                            math.log(0.80 / 0.20),
+                            dtype=self.config.torch_dtype,
+                            device=device,
+                        ),
+                        requires_grad=False,
+                    )
+            else:
+                self._confidence_head_loaded = True
+                with torch.no_grad():
+                    if self.confidence_head_proj.weight.dtype != self.config.torch_dtype:
+                        self.confidence_head_proj.weight = nn.Parameter(
+                            self.confidence_head_proj.weight.to(self.config.torch_dtype),
+                            requires_grad=False,
+                        )
+                    if self.confidence_head_proj.bias.dtype != self.config.torch_dtype:
+                        self.confidence_head_proj.bias = nn.Parameter(
+                            self.confidence_head_proj.bias.to(self.config.torch_dtype),
+                            requires_grad=False,
+                        )
         with torch.no_grad():
             # Placeholders until alias_target_head binds the target's tensors.
             for owner, name in (

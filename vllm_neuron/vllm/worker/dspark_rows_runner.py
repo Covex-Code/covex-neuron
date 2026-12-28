@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -84,7 +84,11 @@ class DSparkRowsRunnerMixin:
         drafts = np.maximum(np.asarray(actual_num_tokens, dtype=np.int64) - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
-        graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+        share_pad = dspark_rows.is_share_pad_enabled()
+        n_live = len(drafts)
+        pad_slots = padded_num_reqs - n_live
+        pad_rows = (1 if pad_slots > 0 else 0) if share_pad else pad_slots
+        graph = dspark_rows.graph_rows_for(n_live + int(drafts.sum()) + pad_rows, graphs)
         if graph is None:
             raise RuntimeError(
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "
@@ -95,17 +99,19 @@ class DSparkRowsRunnerMixin:
             store = getattr(self, "_row_layout_cache", None)
             if store is None:
                 store = self._row_layout_cache = {}
-            key = (padded_num_reqs, graph, tuple(drafts_list))
+            key = (padded_num_reqs, graph, share_pad, tuple(drafts_list))
             layout = store.get(key)
             if layout is None:
                 if len(store) >= _ROW_REQ_CACHE_LIMIT:
                     store.clear()
                 layout = store[key] = dspark_rows.build_layout(
-                    drafts_list, padded_num_reqs, graph
+                    drafts_list, padded_num_reqs, graph, share_pad_row=share_pad
                 )
             self._rows_step = layout
         else:
-            self._rows_step = dspark_rows.build_layout(drafts_list, padded_num_reqs, graph)
+            self._rows_step = dspark_rows.build_layout(
+                drafts_list, padded_num_reqs, graph, share_pad_row=share_pad
+            )
         return self._rows_step
 
     def _rows_pad_slot_mapping(self, layout: dspark_rows.RowLayout, null_block_id: int) -> int:
@@ -219,54 +225,145 @@ class DSparkRowsRunnerMixin:
         """Whether grouped-block DCP verify attention is enabled for ``VLLM_NEURON_DSPARK_ROWS``."""
         return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "0") == "1"
 
+    def _rows_verify_block_swa_enabled(self) -> bool:
+        """Whether grouped-block SWA verify attention + single-pass KV write is enabled."""
+        return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_SWA", "0") == "1"
+
+    def _rows_verify_block_tiered_enabled(self) -> bool:
+        """Whether length-stratified multi-width global DCP verify is enabled."""
+        return (
+            self._rows_verify_block_enabled()
+            and os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED", "0") == "1"
+        )
+
+    def _rows_tiered_profiles(
+        self, batch_size: int, rows_graph: int, ctx_bucket: int | None
+    ) -> tuple[tuple[int, ...], ...]:
+        """Static per-chunk context-width profiles for ``(batch_size, rows_graph, ctx_bucket)``."""
+        if not self._rows_verify_block_tiered_enabled() or ctx_bucket is None:
+            return ()
+        if int(getattr(self, "_dcp_size", 1)) < 4:
+            return ()
+        num_blocks, _ = dspark_rows.block_geometry(
+            batch_size,
+            rows_graph,
+            self._rows_k(),
+            share_pad_row=dspark_rows.is_share_pad_enabled(),
+        )
+        return dspark_rows.tiered_profiles_for_bucket(num_blocks, int(ctx_bucket))
+
     def _rows_block_tensors(
-        self, layout: dspark_rows.RowLayout, device
-    ) -> dict[str, torch.Tensor]:
+        self,
+        layout: dspark_rows.RowLayout,
+        device,
+        *,
+        slot_needed_lens: list[int] | None = None,
+        ctx_bucket: int | None = None,
+        verify_chunk_widths: tuple[int, ...] | None = None,
+        force_block_req: bool = False,
+    ) -> dict[str, Any]:
         """Per-group device tensors packing ``layout`` into fixed ``[num_blocks, block_s]`` blocks.
 
         Every call creates distinct device tensors so compiled graphs never alias inputs across
-        KV cache groups. ``verify_block_req`` is included only when ``num_blocks != padded_reqs``
-        (i.e. ``K >= block_s``, where a request can span two blocks); otherwise block ``m`` is
-        always request slot ``m``.
+        KV cache groups. ``verify_block_req`` is included when ``num_blocks != padded_reqs``
+        (i.e. ``K >= block_s``) or when length-stratified sorting is active.
         """
-        bl = dspark_rows.build_block_layout(layout, self._rows_k())
-        out = {
+        num_blocks_est, _ = dspark_rows.block_geometry(
+            layout.padded_reqs,
+            layout.graph_rows,
+            self._rows_k(),
+            share_pad_row=layout.share_pad_row,
+        )
+        tiered_profiles = (
+            dspark_rows.tiered_profiles_for_bucket(num_blocks_est, int(ctx_bucket))
+            if (ctx_bucket is not None and (slot_needed_lens is not None or verify_chunk_widths is not None))
+            else ()
+        )
+        use_slot_lens = slot_needed_lens if (slot_needed_lens is not None and tiered_profiles) else None
+        bl = dspark_rows.build_block_layout(
+            layout,
+            self._rows_k(),
+            slot_needed_lens=use_slot_lens,
+        )
+        out: dict[str, Any] = {
             "verify_block_src": torch.from_numpy(bl.block_src).to(device),
             "verify_block_valid": torch.from_numpy(bl.block_valid).to(device),
             "verify_block_dst": torch.from_numpy(bl.block_dst).to(device),
         }
-        if bl.num_blocks != layout.padded_reqs:
+        widths: tuple[int, ...] | None = None
+        if verify_chunk_widths is not None:
+            widths = tuple(int(w) for w in verify_chunk_widths)
+        elif tiered_profiles and bl.chunk_max_lens:
+            widths = dspark_rows.select_tier_profile(bl.chunk_max_lens, tiered_profiles)
+        if bl.num_blocks != layout.padded_reqs or force_block_req or widths is not None:
             out["verify_block_req"] = torch.from_numpy(bl.block_req).to(device)
+        if widths is not None:
+            out["verify_chunk_widths"] = widths
+            # Shape-encoded 1D tag (1..len(profiles) bytes, distinct per profile and per
+            # KV group) so TorchDynamo (including VLLM_NEURON_PRECOMPILE_GUARD_FILTER=portable)
+            # and NEFF cache keys always distinguish every tier profile by input tensor shape.
+            prof_idx = (
+                tiered_profiles.index(widths) + 1
+                if widths in tiered_profiles
+                else 1
+            )
+            out["verify_tier_tag"] = torch.zeros(prof_idx, dtype=torch.int8, device=device)
         return out
 
     def _rows_block_tensors_for(
-        self, total_tokens: int, device, group_id: int | None = None
-    ) -> dict[str, torch.Tensor] | None:
+        self,
+        total_tokens: int,
+        device,
+        group_id: int | None = None,
+        *,
+        enabled: bool | None = None,
+        slot_needed_lens: list[int] | None = None,
+        ctx_bucket: int | None = None,
+    ) -> dict[str, Any] | None:
         """Cached grouped-block verify tensors for this step's row layout, or None when disabled."""
-        if not self._rows_verify_block_enabled():
+        is_on = self._rows_verify_block_enabled() if enabled is None else bool(enabled)
+        if not is_on:
             return None
         layout = self._rows_step
         if layout is None or layout.graph_rows != total_tokens:
             return None
         if group_id is None or not envs.VLLM_NEURON_SPEC_PREP_CACHE:
-            return self._rows_block_tensors(layout, device)
+            return self._rows_block_tensors(
+                layout,
+                device,
+                slot_needed_lens=slot_needed_lens,
+                ctx_bucket=ctx_bucket,
+            )
         store = getattr(self, "_row_block_cache", None)
         if store is None:
             store = self._row_block_cache = {}
+        tier_ranks = (
+            tuple(dspark_rows.coarse_tier_rank(x) for x in slot_needed_lens)
+            if slot_needed_lens is not None
+            else None
+        )
         key = (
             group_id,
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             self._rows_k(),
             layout.live_rows,
             layout.num_draft.tobytes(),
+            tier_ranks,
+            ctx_bucket if tier_ranks is not None else None,
         )
         entry = store.get(key)
         if entry is None:
             if len(store) >= _ROW_REQ_CACHE_LIMIT:
                 store.clear()
-            entry = store[key] = self._rows_block_tensors(layout, device)
+            entry = store[key] = self._rows_block_tensors(
+                layout,
+                device,
+                slot_needed_lens=slot_needed_lens,
+                ctx_bucket=ctx_bucket,
+            )
         return entry
 
     def _rows_draft_src_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
@@ -284,6 +381,7 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             self._rows_k(),
             layout.num_draft.tobytes(),
         )
@@ -310,6 +408,7 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.share_pad_row,
             layout.num_draft.tobytes(),
         )
         entry = store.get(key)
@@ -343,7 +442,13 @@ class DSparkRowsRunnerMixin:
 
     def _rows_graph_pairs(self, buckets, max_num_seqs: int) -> list[tuple[int, int]]:
         """Every (request bucket, graph rows) a verify step can reach: what the warm-up compiles."""
-        return dspark_rows.reachable_graphs(self._rows_k(), self._rows_graphs_cfg(), buckets, max_num_seqs)
+        return dspark_rows.reachable_graphs(
+            self._rows_k(),
+            self._rows_graphs_cfg(),
+            buckets,
+            max_num_seqs,
+            share_pad_row=dspark_rows.is_share_pad_enabled(),
+        )
 
     def _rows_graphs_for_bucket(self, batch_size: int) -> list[int]:
         """The verify graphs (row counts) a request bucket can reach; [] for a bucket that never holds a draft."""
@@ -370,7 +475,14 @@ class DSparkRowsRunnerMixin:
     ) -> dict:
         """The attention metadata the drafter's graph of ``variant`` is built with."""
         layout = (
-            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens) if variant.spec_rows else None
+            dspark_rows.build_layout(
+                [0] * batch_size,
+                batch_size,
+                variant.draft_tokens,
+                share_pad_row=dspark_rows.is_share_pad_enabled(),
+            )
+            if variant.spec_rows
+            else None
         )
         return self._build_warmup_attention_metadata(
             num_tokens=variant.draft_tokens,
@@ -394,16 +506,33 @@ class DSparkRowsRunnerMixin:
         never holds a draft."""
         for variant in self._rows_variants(batch_size):
             if variant.target_rows is not None:
-                kwargs = self._build_decode_synthetic_inputs(
-                    batch_size,
-                    context_len,
-                    spec_decode_enabled=True,
-                    ctx_bucket=ctx_bucket,
-                    device=device,
-                    compiled_graph_input=True,
-                    rows_graph=variant.target_rows,
+                profiles = self._rows_tiered_profiles(
+                    batch_size, variant.target_rows, ctx_bucket
                 )
-                run_target(kwargs)
+                if profiles:
+                    for profile in profiles:
+                        kwargs = self._build_decode_synthetic_inputs(
+                            batch_size,
+                            context_len,
+                            spec_decode_enabled=True,
+                            ctx_bucket=ctx_bucket,
+                            device=device,
+                            compiled_graph_input=True,
+                            rows_graph=variant.target_rows,
+                            verify_chunk_widths=profile,
+                        )
+                        run_target(kwargs)
+                else:
+                    kwargs = self._build_decode_synthetic_inputs(
+                        batch_size,
+                        context_len,
+                        spec_decode_enabled=True,
+                        ctx_bucket=ctx_bucket,
+                        device=device,
+                        compiled_graph_input=True,
+                        rows_graph=variant.target_rows,
+                    )
+                    run_target(kwargs)
             run_draft(
                 variant.draft_tokens,
                 self._rows_draft_metadata(variant, batch_size, ctx_bucket, device),

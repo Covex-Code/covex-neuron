@@ -491,6 +491,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
         partial_prefill_req_ids: set[str] | None = None,
         on_device_logits: torch.Tensor | None = None,
         max_num_logprobs: int | None = None,
+        draft_confidences: torch.Tensor | None = None,
     ):
         self.model_runner_output = model_runner_output
         self._model_runner = model_runner
@@ -499,6 +500,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
             on_device_logits if max_num_logprobs is not None else None
         )
         self._max_num_logprobs = max_num_logprobs
+        self._draft_confidences = draft_confidences
         # Per-object lock: prevents double-materialization when both the async
         # output thread and the main thread call get_output() on the same object.
         self._lock = threading.Lock()
@@ -600,6 +602,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                     # ("Execution queue full").
                     sampled_token_ids.cpu()
                     self._on_device_logits = None
+                    self._draft_confidences = None
                     sampled_token_ids = [
                         [] for _ in range(len(self.model_runner_output.req_ids))
                     ]
@@ -658,6 +661,15 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                 if empty_tokens is not None:
                     sampled_token_ids = empty_tokens
                 self.model_runner_output.sampled_token_ids = sampled_token_ids
+                if self._draft_confidences is not None:
+                    conf_list = self._draft_confidences.cpu().float().tolist()
+                    self._draft_confidences = None
+                    req_ids = self.model_runner_output.req_ids
+                    self.model_runner_output.draft_confidences = {
+                        rid: conf_list[i]
+                        for i, rid in enumerate(req_ids)
+                        if i < len(conf_list)
+                    }
                 logger.debug(
                     "sampled_token_ids on cpu after moving: sampled_token_ids=%s",
                     sampled_token_ids,
@@ -1492,6 +1504,10 @@ class NeuronModelRunner(
                 self.drafter = proposer_cls(
                     self.vllm_config, self.device, self.on_device_sampling
                 )
+                if isinstance(self.drafter, DSparkProposer) and self.use_async_scheduling:
+                    self.drafter.set_async_drain_fn(
+                        self._drain_async_output_before_kv_copy
+                    )
             else:
                 raise ValueError(
                     f"Unsupported speculative decoding method: {self.speculative_config.method}"
@@ -3183,6 +3199,8 @@ class NeuronModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        if isinstance(self.drafter, DSparkProposer):
+            self.drafter.note_step_requests(scheduler_output, self.requests)
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
@@ -6544,11 +6562,46 @@ class NeuronModelRunner(
                 )
                 if valid_mask is not None:
                     attn_metadata_i["verify_row_valid_mask"] = valid_mask
-                if group_cp > 1:
+                attach_blocks = (
+                    (group_cp > 1 and self._rows_verify_block_enabled())
+                    or (
+                        group_cp == 1
+                        and getattr(spec, "sliding_window", None) is not None
+                        and self._rows_verify_block_swa_enabled()
+                    )
+                )
+                if attach_blocks:
+                    slot_needed_lens = None
+                    tiered_ctx_bucket = None
+                    if (
+                        group_cp >= 4
+                        and self._rows_verify_block_tiered_enabled()
+                        and self.neuron_config.decode_context_length_buckets is not None
+                    ):
+                        tiered_ctx_bucket = (
+                            int(blk_table_tensor.shape[1]) * block_size * group_cp
+                        )
+                        spec_hr = 2 * max_num_draft_tokens + (
+                            2 if self.is_dflash_spec and max_num_draft_tokens > 0 else 0
+                        )
+                        extra_hr = (
+                            max(1, spec_hr)
+                            + (group_cp - 1) * block_size
+                            + max_num_draft_tokens
+                            + 1
+                        )
+                        n_live = int(self.input_batch.num_reqs)
+                        comp_cpu = self.input_batch.num_computed_tokens_cpu
+                        slot_needed_lens = [
+                            int(comp_cpu[idx]) + extra_hr for idx in range(n_live)
+                        ] + [0] * max(0, padded_num_reqs - n_live)
                     block_tensors = self._rows_block_tensors_for(
                         total_num_scheduled_tokens,
                         self.device,
                         group_id=kv_cache_group_id,
+                        enabled=True,
+                        slot_needed_lens=slot_needed_lens,
+                        ctx_bucket=tiered_ctx_bucket,
                     )
                     if block_tensors is not None:
                         attn_metadata_i.update(block_tensors)
@@ -6573,6 +6626,7 @@ class NeuronModelRunner(
         kv_segment_size: int = 0,
         packed: bool = False,
         rows_layout: "dspark_rows.RowLayout | None" = None,
+        verify_chunk_widths: tuple[int, ...] | None = None,
     ) -> dict:
         """
         Build attention metadata for warmup without using InputBatch.
@@ -6771,8 +6825,31 @@ class NeuronModelRunner(
             if rows_layout is not None:
                 attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(rows_layout, device)
                 attn_metadata_i["verify_row_valid_mask"] = self._rows_valid_mask_tensor(rows_layout, device)
-                if group_cp > 1 and self._rows_verify_block_enabled():
-                    attn_metadata_i.update(self._rows_block_tensors(rows_layout, device))
+                attach_blocks = (
+                    (group_cp > 1 and self._rows_verify_block_enabled())
+                    or (
+                        group_cp == 1
+                        and getattr(
+                            kv_cache_group_spec.kv_cache_spec, "sliding_window", None
+                        )
+                        is not None
+                        and self._rows_verify_block_swa_enabled()
+                    )
+                )
+                if attach_blocks:
+                    attn_metadata_i.update(
+                        self._rows_block_tensors(
+                            rows_layout,
+                            device,
+                            ctx_bucket=(ctx_bucket if group_cp >= 4 else None),
+                            verify_chunk_widths=(
+                                verify_chunk_widths if group_cp >= 4 else None
+                            ),
+                            force_block_req=bool(
+                                group_cp >= 4 and verify_chunk_widths is not None
+                            ),
+                        )
+                    )
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -7143,6 +7220,7 @@ class NeuronModelRunner(
         compiled_graph_input: bool = False,
         null_kv: bool = False,
         rows_graph: int | None = None,
+        verify_chunk_widths: tuple[int, ...] | None = None,
     ) -> dict:
         """Build synthetic inputs for decode warmup.
 
@@ -7172,7 +7250,12 @@ class NeuronModelRunner(
 
             # Create synthetic spec_decode_metadata to match inference kwargs
             if rows_graph is not None:
-                rows_layout = dspark_rows.build_layout([0] * batch_size, batch_size, rows_graph)
+                rows_layout = dspark_rows.build_layout(
+                    [0] * batch_size,
+                    batch_size,
+                    rows_graph,
+                    share_pad_row=dspark_rows.is_share_pad_enabled(),
+                )
                 num_tokens = rows_graph
                 spec_decode_metadata = self._rows_spec_metadata(
                     rows_layout, torch.ones(batch_size, dtype=torch.int32)
@@ -7228,6 +7311,7 @@ class NeuronModelRunner(
             device=device,
             null_kv=null_kv,
             rows_layout=rows_layout,
+            verify_chunk_widths=verify_chunk_widths,
         )
 
         # Create dummy sampling params for warmup
@@ -8871,8 +8955,10 @@ class NeuronModelRunner(
                     self._draft_token_ids = [
                         [pad_token_id] * num_spec_tokens for _ in range(num_reqs)
                     ]
+                    self._last_draft_confidences = None
                 else:
                     self._draft_token_ids = None
+                    self._last_draft_confidences = None
             else:
                 logger.debug(
                     "Proposing drafts: max_position=%d, "
@@ -8965,6 +9051,8 @@ class NeuronModelRunner(
             if sampling_metadata is not None and spec_decode_metadata is None
             else None
         )
+        async_draft_conf = getattr(self, "_last_draft_confidences", None)
+        self._last_draft_confidences = None
         async_output = AsyncNeuronModelRunnerOutput(
             model_runner_output=output,
             model_runner=self,
@@ -8975,6 +9063,9 @@ class NeuronModelRunner(
                 self._on_device_logits if max_num_logprobs is not None else None
             ),
             max_num_logprobs=max_num_logprobs,
+            draft_confidences=(
+                async_draft_conf if isinstance(async_draft_conf, torch.Tensor) else None
+            ),
         )
         # Bound in-flight partial-prefill device outputs (e.g. 80 MiB DSpark
         # aux_hidden_states per chunk) to depth 2 across all ranks: drain chunk
@@ -11534,6 +11625,14 @@ class NeuronModelRunner(
             pooler_output=[None] * len(self.input_batch.req_ids),
             kv_connector_output=kv_connector_output,
         )
+        sync_draft_conf = getattr(self, "_last_draft_confidences", None)
+        self._last_draft_confidences = None
+        if sync_draft_conf is not None:
+            model_runner_output.draft_confidences = {
+                rid: sync_draft_conf[i]
+                for i, rid in enumerate(model_runner_output.req_ids)
+                if i < len(sync_draft_conf)
+            }
 
         # Update batch state with sampled tokens
         self._update_batch_state_with_samples(model_runner_output.sampled_token_ids)
@@ -12185,7 +12284,15 @@ class NeuronModelRunner(
         # contiguous flatten. ``drafts_only`` is ``[bs, num_spec]`` (drafts
         # only, contiguous), used by the rejection sampler. In sync mode,
         # only ``drafts_only`` is needed by the scheduler.
+        draft_conf = getattr(self.drafter, "last_draft_confidences", None)
+        if hasattr(self.drafter, "last_draft_confidences"):
+            self.drafter.last_draft_confidences = None
         if not self.use_async_scheduling:
+            self._last_draft_confidences = (
+                draft_conf.cpu().float().tolist()
+                if isinstance(draft_conf, torch.Tensor)
+                else None
+            )
             return drafts_only.cpu()
 
         # Stash the drafts-only tensor for the next step's runner to feed
@@ -12193,6 +12300,9 @@ class NeuronModelRunner(
         # bonus column off (which produces a non-contiguous view that
         # ``.contiguous()`` cannot resolve on Neuron device).
         self._futures_drafts_only = drafts_only
+        self._last_draft_confidences = (
+            draft_conf if isinstance(draft_conf, torch.Tensor) else None
+        )
         return draft_token_ids
 
     # ------------------------------------------------------------------------
