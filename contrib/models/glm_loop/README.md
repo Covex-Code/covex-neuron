@@ -5,16 +5,16 @@ Reference checkpoint: [`zai-org/GLM-5.4`](https://huggingface.co/zai-org/GLM-5.4
 MXFP8 mixture-of-experts multimodal model with ~32B active parameters and a
 weight-shared looped middle decoder.
 
-> **Status: P0 skeleton + P1 attention/indexer parity (2026-12-25).** This folder
+> **Status: P0 + P1 + P2 CPU end-to-end tiny model (2026-12-28).** This folder
 > provides the config parser, loop layout, HF `AutoConfig` + vLLM `ModelRegistry`
 > registration, the weight index reader/expected-weight plan, the MXFP8/BF16
-> dequantization loader, and CPU parity implementations of one layer's MLA
-> attention + DSA indexer (including shared-indexer top-K reuse and the absorbed
-> MLA form). The full model forward pass (MoE, looped decoder execution, LM head,
-> Neuron kernels, vision encoder) is **not implemented yet** and lands in
-> P2–P4; see [Roadmap](#roadmap). `GlmLoopForConditionalGeneration.forward`
-> still raises `NotImplementedError`; use `attention.GlmLoopMLA` for the P1
-> parity path. Do not expect `vllm serve` to generate tokens from this commit.
+> dequantization loader, CPU parity implementations of MLA attention + DSA
+> indexer, dense and 256-expert MoE layers, and the full looped decoder forward
+> (prelude → loop × cycles with damp gates and repeated latent KV banks → coda
+> → norm → LM head) with TP/EP sharding plan. The tiny-model logits match an
+> independent brute-force reference. Neuron device kernels/graphs, paged KV
+> cache and multimodal/MTP are P3–P5; the P2 `forward` is a single-sequence CPU
+> reference (not a Neuron implementation).
 
 ## Architecture (from the released config.json)
 
@@ -81,11 +81,14 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/config.py` | HF config classes (`GlmLoopHFConfig`, `GlmLoopTextHFConfig`, `GlmLoopVisionHFConfig`), `GlmLoopLayout`, `GlmLoopTextConfig`, `GlmLoopConfig` validation/parsing |
 | `src/weight_index.py` | `WeightIndex`, `read_safetensors_header`, `expected_weight_specs`, `quantization_name`, `native_parameter_name` |
 | `src/factory.py` | `GlmLoopForConditionalGeneration` factory, `validate`, TP-size validation |
-| `src/model.py` | P0 skeleton: CPU weight loading against the plan; forward raises until P2 |
+| `src/model.py` | Full P2 CPU model: embeddings, looped decoder execution + damp gates, saved first-cycle latent banks, final norm + LM head, checkpoint name loading |
+| `src/moe.py` | `GlmLoopMLP` (SwiGLU), `GlmLoopMoE` (256 routed experts top-8, noaux_tc float32 router, shared expert) |
+| `src/decoder.py` | `GlmLoopDecoderLayer`: pre-norm attention + dense MLP/MoE residual block |
+| `src/parallel.py` | `GlmLoopParallelPlan`: TP/EP sharding validation and per-rank dims (e.g. TP64/EP64 → 1 head, 4 experts/rank) |
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 47 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity |
+| `test/unit/` | 60 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan |
 
 ## P1 implementation (2026-12-25)
 
@@ -113,13 +116,45 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   block) and converts a checkpoint-like state dict into full-precision tensors
   that `GlmLoopMLA.load_weights` consumes.
 
+## P2 implementation (2026-12-28)
+
+- **Dense MLP + MoE (`src/moe.py`):** dense layers 0..2 are SwiGLU
+  (`intermediate_size=12288`). Layers 3..77 are MoE: 256 routed SwiGLU experts
+  (`moe_intermediate_size=2048`, top-8), float32 sigmoid `noaux_tc` router
+  where `e_score_correction_bias` affects selection only, selected weights are
+  the raw sigmoid scores normalized (`norm_topk_prob`) and scaled by
+  `routed_scaling_factor=2.5`, plus one shared expert added unscaled.
+- **Loop execution (`src/model.py`):** prelude layers 0..25 run once; loop
+  layers 26..53 run `loop_cycles=2` times with per-cycle damp gates
+  `beta = sigmoid(loop_region_gate_1_c(F.rms_norm(entry)))` and
+  `hidden = entry + beta * (loop_out - entry)`; coda layers 54..77 then run,
+  followed by final RMSNorm + untied LM head. Cycle 0 saves each loop layer's
+  latent bank `cat(kv_a_layernorm(latent), rotated k_rot)` and DSA top-K
+  selection. Cycle 1 queries from the new hidden state, selecting the saved
+  first-cycle bank keys via cycle-0 top-K plus the local causal window
+  (`loop_swa_window=128`) of the current-cycle bank in one softmax.
+- **Shared indexer / anchors:** shared layers own no indexer and reuse the
+  carried top-K; in cycle 1 each loop layer uses its own cycle-0 selection;
+  the carry into coda is the last cycle-0 loop selection.
+- **TP/EP plan (`src/parallel.py`):** validates divisibility and reports
+  per-rank dims; on one `trn2.48xlarge` with TP64/EP64: 1 attention head,
+  2,420 vocab rows, 192 dense channels, 32 MoE channels, 4 experts/rank
+  (expert range (252, 256) on rank 63).
+- **Tests (`test_moe.py`, `test_loop_attention_p2.py`, `test_full_model.py`):**
+  13 new CPU tests compare dense/MoE forward, router selection, loop repeat
+  attention (prefix selection + window, explicit/absorbed parity), and full
+  tiny-model logits against an independent brute-force reference (tiny config:
+  6 physical layers = 2 prelude + 2 loop × 2 cycles + 2 coda, T=10 >
+  `index_topk=8`, `loop_swa_window=4`); damp-gate tests verify β≈0 removes the
+  loop MLP contribution; TP/EP plan tests cover TP64/EP64 and invalid sizes.
+
 ## Run tests
 
-The P0/P1 tests are CPU-only (no Neuron device, no weights):
+The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 47 passed
+# 60 passed
 ```
 
 ## Install (for later phases)
@@ -137,7 +172,7 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | **P0** | Base/skeleton: config parser, HF config registration, loop layout, weight index + expected-weight plan, plugin/factory registration, CPU tests | **DONE (skeleton)** |
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
 | **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | Next |
-| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | Planned |
+| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | Next |
 | **P4** | Vision encoder + projector, long-context DSA performance, optional MTP | Planned |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
