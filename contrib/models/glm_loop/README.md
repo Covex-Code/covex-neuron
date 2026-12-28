@@ -97,7 +97,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 67 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, dequantizing loader slices, Neuron factory/engine validation |
+| `test/unit/` | 68 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
 
 ## P1 implementation (2026-12-25)
 
@@ -170,7 +170,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   slices satisfy it: 256/192/32 columns). Verified per-rank weight footprint
   on the full config: **12.78 GiB** (1.62 GiB replicated + 11.16 GiB sharded),
   leaving ~11 GiB of the 24 GiB logical-core HBM for KV/activations/graph.
-- **vLLM Neuron short-context model (`src/neuron_model.py`, 4 tests, 67 total):**
+- **vLLM Neuron short-context model (`src/neuron_model.py`, 5 tests, 68 total):**
   - Factory dispatch (`factory.py`) sends `from_configs` to the Neuron model
     under `vllm serve`/`LLM(...)` and validates the engine: BF16, TP divides
     heads/experts/MLP/vocab, `--enable-expert-parallel` required at TP > 1, no
@@ -211,7 +211,7 @@ The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 67 passed
+# 68 passed
 ```
 
 ## Install (for later phases)

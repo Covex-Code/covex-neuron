@@ -43,6 +43,7 @@ neuron_weights = _local_src.src_module("neuron_weights")
 neuron_model = _local_src.src_module("neuron_model")
 factory = _local_src.src_module("factory")
 full_tests = _unit_helper("test_full_model")
+weight_index = _local_src.src_module("weight_index")
 
 GlmLoopTextConfig = config_mod.GlmLoopTextConfig
 
@@ -201,3 +202,51 @@ def test_factory_dispatches_neuron_runtime_and_validates_engine(monkeypatch):
         factory.validate_neuron_engine(utils.tiny_top_config())
     monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(tp=2, max_len=8))
     factory.validate_neuron_engine(utils.tiny_top_config())
+
+def _quantize_mxfp8_tiny_state(cfg, state):
+    """Convert a tiny BF16/FP32 state dict to the released MXFP8 layout."""
+    specs = weight_index.expected_weight_specs(cfg, quantization="mxfp8")
+    out = {}
+    for name, tensor in state.items():
+        spec = specs[name]
+        if not spec.quantized:
+            out[name] = tensor.to(torch.float32)
+            continue
+        rows, cols = tensor.shape
+        blocks = (cols + 31) // 32
+        padded = torch.zeros(rows, blocks * 32, dtype=torch.float32)
+        padded[:, :cols] = tensor.float()
+        view = padded.view(rows, blocks, 32)
+        max_abs = view.abs().amax(-1).clamp_min(1e-12)
+        exp = torch.ceil(torch.log2(max_abs / 448.0)).clamp(-120, 120)
+        scale = torch.exp2(exp)
+        q = (view / scale[:, :, None]).clamp(-448.0, 448.0).reshape(rows, blocks * 32)
+        out[name] = q[:, :cols].to(torch.float8_e4m3fn)
+        out[name + "_scale_inv"] = (exp.to(torch.int32) + 127).clamp(0, 255).to(torch.uint8)
+    return out
+
+
+def test_tiny_neuron_model_loads_mxfp8_checkpoint_like_layout():
+    cfg = _tiny_cfg()
+    base_state = full_tests._make_full_state(cfg, seed=53)
+    quant_state = _quantize_mxfp8_tiny_state(cfg, base_state)
+
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(quant_state)
+    tokens = 6
+    ids = torch.tensor([4, 2, 7, 1, 5, 3])
+    positions = torch.arange(tokens)
+    meta = _meta_for(tokens, [[1, 2]])
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
+    attn_metadata = {
+        neuron_model._slot_cache_name(s): dict(meta)
+        for s in range(cfg.layout.effective_layers)
+    }
+    logits = model(ids, positions, attn_metadata=attn_metadata)
+
+    ref_state = loader_mod.dequantize_state_dict(quant_state, out_dtype=torch.float32)
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(ref_state.items())
+    ref_logits = ref_model(ids, positions)
+    assert logits.shape == ref_logits.shape
+    assert torch.allclose(logits, ref_logits, atol=3e-4, rtol=3e-4)
