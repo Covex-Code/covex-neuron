@@ -260,9 +260,12 @@ class RMSNorm(nn.Module):
 
 
 def _loop_gate_rms_norm(x: torch.Tensor) -> torch.Tensor:
-    """Weightless RMSNorm used before each loop damp gate."""
-    if hasattr(F, "rms_norm"):
-        return F.rms_norm(x, (x.shape[-1],))
+    """Weightless RMSNorm used before each loop damp gate.
+
+    Matches ``F.rms_norm(x, (x.shape[-1],))`` with its default
+    ``eps = torch.finfo(x.dtype).eps``, written from primitives so the Neuron
+    compiler does not need an RMSNorm lowering.
+    """
     eps = torch.finfo(x.dtype).eps
     xf = x.float()
     return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
@@ -718,15 +721,16 @@ class GlmLoopNeuronMLA(nn.Module):
             vals = vals_cur
 
         q_full = torch.cat((q_nope, q_rot), dim=-1)
-        scores = (
-            torch.einsum("thd,khd->thk", q_full.float(), keys.float())
-            * self.scaling
-        )
+        q_by_head = q_full.float().permute(1, 0, 2)  # [H, T, D]
+        k_by_head = keys.float().permute(1, 2, 0)  # [H, D, K]
+        scores = torch.matmul(q_by_head, k_by_head).permute(1, 0, 2) * self.scaling
         scores = torch.where(
             mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
         )
-        probs = torch.softmax(scores, dim=-1)
-        attn = torch.einsum("thk,khd->thd", probs, vals.float()).to(dtype)
+        probs = torch.softmax(scores, dim=-1)  # [T, H, K]
+        v_by_head = vals.float().permute(1, 0, 2)  # [H, K, Dv]
+        probs_by_head = probs.permute(1, 0, 2)  # [H, T, K]
+        attn = torch.matmul(probs_by_head, v_by_head).permute(1, 0, 2).to(dtype)
         attn = attn.reshape(t, self.heads * self.v_head)
         return F.linear(attn, self.o_proj.weight)
 
@@ -1310,6 +1314,19 @@ class GlmLoopForCausalLM(nn.Module):
         tensor_names = set(tensors)
         mappings = self.checkpoint_mappings(tensor_names)
         params = dict(self.named_parameters())
+
+        class _Slice:
+            """Mimic the safetensors slice API (`get_shape`) over a tensor."""
+
+            def __init__(self, tensor: torch.Tensor) -> None:
+                self._tensor = tensor
+
+            def get_shape(self):
+                return self._tensor.shape
+
+            def __getitem__(self, item):
+                return self._tensor[item]
+
         for name, param in params.items():
             keys = mappings.get(name, name)
             if isinstance(keys, str):
@@ -1323,7 +1340,9 @@ class GlmLoopForCausalLM(nn.Module):
             if loader.transform is None:
                 value = tensors[keys[0]][:]
             else:
-                value = loader.transform([tensors[k] for k in keys], self.rank)
+                value = loader.transform(
+                    [_Slice(tensors[k]) for k in keys], self.rank
+                )
             if tuple(value.shape) != tuple(param.shape):
                 raise ValueError(
                     f"{name}: loaded shape {tuple(value.shape)} != parameter "
