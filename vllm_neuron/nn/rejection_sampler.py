@@ -147,8 +147,13 @@ def rejection_sampler(
     batch_size = cu.shape[0]
 
     # Extract bonus tokens from interleaved structure: [drafts_0, bonus_0, drafts_1, bonus_1, ...]
+    # Clamp to target_token_ids.shape[0] - 1 so shared tail padding rows
+    # (VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1, where padding slots i >= n share row graph_rows - 1
+    # and cu[i] + i may exceed graph_rows - 1) never read out of bounds. Live slots i < n always
+    # satisfy cu[i] + i < live_rows <= target_token_ids.shape[0] - 1 and are unchanged.
     batch_idx = torch.arange(batch_size, device=device)
-    bonus_tokens = target_token_ids[cu + batch_idx]  # [batch_size]
+    bonus_idx = (cu + batch_idx).clamp(max=target_token_ids.shape[0] - 1)
+    bonus_tokens = target_token_ids[bonus_idx]  # [batch_size]
 
     # Setup 2D indexing: [batch_size, max_spec_len]
     pos = torch.arange(max_spec_len, device=device).unsqueeze(0)  # [1, max_spec_len]

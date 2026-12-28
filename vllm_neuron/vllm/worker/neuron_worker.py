@@ -2433,22 +2433,33 @@ class NeuronWorker(WorkerBase):
                 for variant in self.model_runner._rows_variants(batch_size):
                     if variant.target_rows is None:
                         continue
-                    kwargs = self.model_runner._build_decode_synthetic_inputs(
-                        batch_size,
-                        256,
-                        spec_decode_enabled=True,
-                        ctx_bucket=ctx_bucket,
-                        device=device,
-                        compiled_graph_input=True,
-                        rows_graph=variant.target_rows,
+                    profiles = self.model_runner._rows_tiered_profiles(
+                        batch_size, variant.target_rows, ctx_bucket
                     )
-                    jobs.append(
-                        self._build_trace_job(
-                            kwargs,
-                            native_compile_only=native_compile_only,
-                            graph_type="decode",
+                    profile_list = profiles if profiles else (None,)
+                    for profile in profile_list:
+                        extra_kw = (
+                            {"verify_chunk_widths": profile}
+                            if profile is not None
+                            else {}
                         )
-                    )
+                        kwargs = self.model_runner._build_decode_synthetic_inputs(
+                            batch_size,
+                            256,
+                            spec_decode_enabled=True,
+                            ctx_bucket=ctx_bucket,
+                            device=device,
+                            compiled_graph_input=True,
+                            rows_graph=variant.target_rows,
+                            **extra_kw,
+                        )
+                        jobs.append(
+                            self._build_trace_job(
+                                kwargs,
+                                native_compile_only=native_compile_only,
+                                graph_type="decode",
+                            )
+                        )
             else:
                 kwargs = self.model_runner._build_decode_synthetic_inputs(
                     batch_size,
