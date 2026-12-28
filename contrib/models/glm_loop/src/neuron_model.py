@@ -480,14 +480,18 @@ class GlmLoopNeuronMoE(nn.Module):
         )
 
         ei = self.expert_inter
+        # Stored matmul-ready: gate/up are [L, H, I] and down is [L, I, H] so
+        # the compiled graph multiplies the (small) activations against
+        # contiguous expert weights without materializing per-layer transposed
+        # weight copies in HBM.
         self.experts_gate = nn.Parameter(
-            torch.empty(self.num_local, ei, hidden, dtype=dtype)
+            torch.empty(self.num_local, hidden, ei, dtype=dtype)
         )
         self.experts_up = nn.Parameter(
-            torch.empty(self.num_local, ei, hidden, dtype=dtype)
+            torch.empty(self.num_local, hidden, ei, dtype=dtype)
         )
         self.experts_down = nn.Parameter(
-            torch.empty(self.num_local, hidden, ei, dtype=dtype)
+            torch.empty(self.num_local, ei, hidden, dtype=dtype)
         )
         self._expert_with_scale = True
         self.set_expert_loaders(True)
@@ -509,6 +513,7 @@ class GlmLoopNeuronMoE(nn.Module):
                 self.dtype,
                 rows_fn=lambda r: rows,
                 with_scale=with_scale,
+                transpose_last2=True,
             ),
         )
         set_weight_loader(
@@ -517,6 +522,7 @@ class GlmLoopNeuronMoE(nn.Module):
                 self.dtype,
                 rows_fn=lambda r: rows,
                 with_scale=with_scale,
+                transpose_last2=True,
             ),
         )
         set_weight_loader(
@@ -525,6 +531,7 @@ class GlmLoopNeuronMoE(nn.Module):
                 self.dtype,
                 cols_fn=lambda r: cols,
                 with_scale=with_scale,
+                transpose_last2=True,
             ),
         )
 
@@ -555,10 +562,14 @@ class GlmLoopNeuronMoE(nn.Module):
         )
         local_weights = dense.index_select(1, local_ids)  # [T, L]
 
-        gate = torch.einsum("th,lih->tli", x, self.experts_gate).float()
-        up = torch.einsum("th,lih->tli", x, self.experts_up).float()
+        # Explicit batched matmuls over the contiguous stored weight layouts:
+        # x [T, H] -> [L, T, H], gate/up [L, H, I] -> [L, T, I],
+        # act [L, T, I] @ down [L, I, H] -> [L, T, H] -> [T, L, H].
+        x_exp = x.unsqueeze(0).expand(self.num_local, t, x.shape[-1])
+        gate = torch.matmul(x_exp, self.experts_gate).float()
+        up = torch.matmul(x_exp, self.experts_up).float()
         act = (F.silu(gate) * up).to(x.dtype)
-        down = torch.einsum("tli,lhi->tlh", act, self.experts_down).float()
+        down = torch.matmul(act, self.experts_down).float().permute(1, 0, 2)
         routed = (down * local_weights.unsqueeze(-1)).sum(dim=1)
         shared = self.shared_experts(x).float()
         return routed + shared

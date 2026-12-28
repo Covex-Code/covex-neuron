@@ -168,8 +168,13 @@ def stacked_dequant_loader(
     rows_fn: Callable[[int], tuple[int, int]] | None = None,
     cols_fn: Callable[[int], tuple[int, int]] | None = None,
     with_scale: bool = True,
+    transpose_last2: bool = False,
 ):
-    """Loader that stacks several (weight[, scale]) tensors on a new dim 0."""
+    """Loader that stacks several (weight[, scale]) tensors on a new dim 0.
+
+    ``transpose_last2`` stores each expert matrix as its matmul-ready
+    transpose (no HBM weight-copy intermediate in the compiled Neuron graph).
+    """
 
     def transform(slices, rank):
         if with_scale and len(slices) % 2:
@@ -186,7 +191,10 @@ def stacked_dequant_loader(
             ).to(dtype)
             for i in range(0, len(slices), step)
         ]
-        return torch.stack(out, dim=0)
+        stacked = torch.stack(out, dim=0)
+        if transpose_last2:
+            stacked = stacked.transpose(-1, -2).contiguous()
+        return stacked
 
     return _make_loader(transform)
 
