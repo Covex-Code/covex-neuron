@@ -150,15 +150,6 @@ def validate_neuron_engine(hf_config: Any, neuron_config: Any = None) -> None:
                 "finds the request of each token from its KV-cache block. Set "
                 "--no-enable-prefix-caching."
             )
-        max_len = getattr(model_config, "max_model_len", 0) or 0
-        if max_len > text.index_topk:
-            raise ValueError(
-                f"max_model_len {max_len} is larger than {text.index_topk}. "
-                "The P3 GLM-5.4 Neuron path does not run the DSA indexer yet, "
-                f"so it is exact only up to index_topk = {text.index_topk} "
-                "tokens. Set --max-model-len "
-                f"{text.index_topk} or less."
-            )
 
 
 class GlmLoopForConditionalGeneration(nn.Module):

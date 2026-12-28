@@ -6,7 +6,8 @@ MXFP8 mixture-of-experts multimodal model with ~32B active parameters and a
 weight-shared looped middle decoder.
 
 > **Status: P0 + P1 + P2 CPU end-to-end tiny model + P3 rank-local MXFP8
-> sharding and vLLM Neuron model path (2026-12-28).** This folder provides the
+> sharding / vLLM Neuron model / full-checkpoint trn2 smoke + P4 DSA indexer
+> long-context path (2026-12-28).** This folder provides the
 > config parser, loop layout, HF `AutoConfig` + vLLM `ModelRegistry`
 > registration, the weight index reader/expected-weight plan, the MXFP8/BF16
 > dequantization loader, CPU parity implementations of MLA attention + DSA
@@ -15,12 +16,14 @@ weight-shared looped middle decoder.
 > norm → LM head), the TP/EP rank-local sharding plan with MXFP8 scale alignment
 > (12.78 GiB MXFP8 weights per rank at TP64/EP64 on trn2), and the P3
 > vLLM Neuron model (`neuron_model.py`) with paged 106-slot latent-KV caches,
-> loop-cycle repeat attention, dequantizing safetensor loaders, and a
-> short-context (`max_model_len <= index_topk = 2048`) dense path that skips
-> the DSA indexer. The tiny-model logits match an independent brute-force
-> reference (prefill and paged decode). A device smoke of the full 754B
-> checkpoint and long-context indexer/MTP/multimodal are the remaining P3–P5
-> work.
+> loop-cycle repeat attention, dequantizing safetensor loaders, and the P4 DSA
+> Lightning indexer with sparse top-2048 long-context masks (paged indexer key
+> cache per full layer, shared/loop carry semantics, chunked prefill and decode).
+> The tiny-model logits match an independent brute-force reference, including a
+> long-context T=11 > index_topk=8 case, chunked prefill and paged decode. The
+> full 754B checkpoint smoke passed on one `trn2.48xlarge` at `max_model_len=512`
+> (P3); device validation of the P4 indexer/long context, MXFP8/FP8 kernels,
+> accuracy/GSM8K, MTP and vision remain.
 
 ## Architecture (from the released config.json)
 
@@ -93,11 +96,11 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/parallel.py` | `GlmLoopParallelPlan`: TP/EP sharding validation and per-rank dims (e.g. TP64/EP64 → 1 head, 4 experts/rank) |
 | `src/sharding.py` | P3 rank-local weight specs: row/col TP slices (heads, dense/shared MLP, vocab), EP expert ownership, MXFP8 scale block alignment, `slice_tensor`, per-rank byte accounting |
 | `src/neuron_weights.py` | P3 MXFP8 dequantizing `SafetensorsWeightLoader` transforms (`read_dequantized`, `dequant_loader`, `stacked_dequant_loader`, `qkv_a_loader`, `plain_loader`); accept tensors or safetensor slices |
-| `src/neuron_model.py` | P3 vLLM Neuron model: 106-slot paged latent-KV caches, column-sharded low-rank `qkv_a`/head-sharded MLA, local EP experts, looped decoder with damp gates and cycle-1 prefix+window attention, short-context dense causal masks, checkpoint key mappings and streaming dequant load |
+| `src/neuron_model.py` | P3/P4 vLLM Neuron model: 106-slot paged latent-KV caches, column-sharded low-rank `qkv_a`/head-sharded MLA, local EP experts, looped decoder with damp gates and cycle-1 prefix+window attention, DSA Lightning indexer with paged 128-d key caches and sparse top-2048 masks, chunked prefill/decode, checkpoint key mappings and streaming dequant load |
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 68 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
+| `test/unit/` | 69 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
 
 ## P1 implementation (2026-12-25)
 
@@ -170,7 +173,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   slices satisfy it: 256/192/32 columns). Verified per-rank weight footprint
   on the full config: **12.78 GiB** (1.62 GiB replicated + 11.16 GiB sharded),
   leaving ~11 GiB of the 24 GiB logical-core HBM for KV/activations/graph.
-- **vLLM Neuron short-context model (`src/neuron_model.py`, 5 tests, 68 total):**
+- **vLLM Neuron short-context model (`src/neuron_model.py`, 6 tests, 69 total):**
   - Factory dispatch (`factory.py`) sends `from_configs` to the Neuron model
     under `vllm serve`/`LLM(...)` and validates the engine: BF16, TP divides
     heads/experts/MLP/vocab, `--enable-expert-parallel` required at TP > 1, no
@@ -200,8 +203,8 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   - **CPU validation:** tiny prefill and incremental paged-decode logits match
     the P2 CPU reference (`max abs diff 1.2e-7`); dequant loader slices and
     qkv_a fusion match the P1 `loader.dequantize_mxfp8_weight` reference.
-- **Next P3 steps:** add the DSA indexer for long context and MXFP8/FP8
-  kernels for speed; run accuracy/GSM8K validation.
+- **Next steps:** MXFP8/FP8 kernels for speed and accuracy/GSM8K validation;
+  the P4 DSA indexer for long context is described below.
 
 ### P3 device smoke (2026-12-28)
 
@@ -245,13 +248,50 @@ vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --ten
   path; accuracy benchmarks, long-context indexer, and MXFP8/FP8 kernels remain
   future work.
 
+## P4 progress (2026-12-28) — DSA indexer and long-context sparse attention
+
+- **Indexer implementation (`GlmLoopNeuronIndexer` in `src/neuron_model.py`):**
+  full-indexer physical layers (21 of 78 for GLM-5.4) load the released
+  `indexer.{wq_b,wk,k_norm,weights_proj}` weights (MXFP8 `wq_b`/`wk` via
+  dequantizing loaders; BF16 `k_norm`/`weights_proj`). For each forward it
+  computes `wk(x) → LayerNorm(eps=1e-6) → MRoPE(leading 64) → normalized
+  Hadamard(128)`, `wq_b(q_resid) → MRoPE → Hadamard`, and
+  `weights_proj(x) * 32^-0.5`, then float32 head-weighted ReLU scores
+  `sum_h w_h · relu(q_h·k·128^-0.5)`, masked to the request's causal keys and
+  top-`min(index_topk, B*S)` selected.
+- **Paged indexer key cache:** `get_kv_spec`/`bind_kv_cache` add one key-only
+  cache per full physical layer (`indexer.{phys}.keys`, width
+  `index_head_dim=128`): 21 extra caches for GLM-5.4. KV per token becomes
+  106 × 576 + 21 × 128 = 127,488 bytes (BF16) before block padding.
+- **Long-context attention masks:** selected indexer columns are scattered into
+  a `[T, B*S]` mask and intersected with the causal/request mask. Shared-indexer
+  layers reuse the carried top-K; full layers compute their own and update the
+  carry. Loop cycle 0 records each loop layer's selection; cycle 1 reuses it as
+  the cycle-0 prefix sparse mask and adds the 128-token local window of its own
+  bank; coda inherits the last cycle-0 selection (full coda layers compute new).
+- **Factory:** the `max_model_len <= index_topk` restriction is removed; the
+  indexer path works for any context length (including chunked prefill).
+- **Weight footprint:** the indexer weights are replicated on each rank:
+  +0.37 GiB BF16/rank, taking the TP64/EP64 footprint from 21.63 GiB to
+  **~22.0 GiB/rank** (still < 24 GiB logical-core HBM; freeing it by sharding
+  the indexer input projections is a possible optimization if device compile
+  headroom needs it).
+- **CPU validation (69 tests total):** the new tiny long-context test uses
+  T=11 > `index_topk=8`, checks full prefill logits against the P2 reference,
+  then chunked prefill (4+6 tokens) and a decode step at position 10 against
+  the same reference; the MXFP8-checkpoint test also loads MXFP8 indexer
+  weights/scales through the real mapping.
+- **Not yet device-tested:** device compile/runtime of the indexer path and
+  its extra ~0.37 GiB/rank plus 21 indexer caches are next; a >2048-token
+  smoke needs a new `trn2.48xlarge` Spot (notify before launching).
+
 ## Run tests
 
 The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 68 passed
+# 69 passed
 ```
 
 ## Install (for later phases)
@@ -268,9 +308,9 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 |---|---|---|
 | **P0** | Base/skeleton: config parser, HF config registration, loop layout, weight index + expected-weight plan, plugin/factory registration, CPU tests | **DONE (skeleton)** |
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
-| **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | Next |
-| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **IN PROGRESS** — rank-local MXFP8 weight sharding (`sharding.py`), streaming MXFP8 loaders (`neuron_weights.py`), and vLLM Neuron short-context model (`neuron_model.py`: 106-slot paged latent-KV, loop-repeat attention, TP/EP, 21.63 GiB BF16/rank) done + CPU parity; 64-rank device smoke next |
-| **P4** | Vision encoder + projector, long-context DSA performance, optional MTP | Planned |
+| **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | **DONE (CPU parity)** — 60 tests at P2 end |
+| **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **DONE (device smoke)** — 21.63 GiB BF16 weights/rank + 0.36 GiB KV, chat `"The capital of France is Paris."`, 0 errors (see P3 device smoke above) |
+| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **IN PROGRESS** — CPU indexer/long-context sparse masks + paged indexer key caches done (69 tests); device smoke >2048 context + kernels/accuracy + vision/MTP next |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
 ### Why P0 is a standalone plugin
