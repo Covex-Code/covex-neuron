@@ -200,10 +200,50 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   - **CPU validation:** tiny prefill and incremental paged-decode logits match
     the P2 CPU reference (`max abs diff 1.2e-7`); dequant loader slices and
     qkv_a fusion match the P1 `loader.dequantize_mxfp8_weight` reference.
-- **Next P3 steps:** download `zai-org/GLM-5.4`, run the 64-rank serve smoke
-  on a `trn2.48xlarge` Spot at `--max-model-len <= 2048`, capture startup time,
-  logits/GSM8K smoke and memory headroom, then add the DSA indexer for long
-  context and MXFP8/FP8 kernels for speed.
+- **Next P3 steps:** add the DSA indexer for long context and MXFP8/FP8
+  kernels for speed; run accuracy/GSM8K validation.
+
+### P3 device smoke (2026-12-28)
+
+The full released `zai-org/GLM-5.4` checkpoint (727 GB download, 282 shards)
+was served with this folder on one `trn2.48xlarge` Spot instance (16 chips,
+64 logical NeuronCores at LNC 2, 24 GiB HBM per logical core) using
+`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`
+(vLLM 0.32.0, vllm-neuron 0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0) and
+`pip install -e contrib/models/glm_loop`:
+
+```bash
+vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --tensor-parallel-size 64 --enable-expert-parallel   --max-model-len 512 --max-num-batched-tokens 128 --max-num-seqs 1   --gpu-memory-utilization 1.0 --no-enable-prefix-caching --no-async-scheduling   --additional-config '{"logical_nc_config": 2, "neuron_config": {
+      "on_device_sampling_config": {"all_greedy": true},
+      "num_batched_tokens_buckets": [128], "num_seqs_buckets": [1]}}'
+```
+
+- **Weight load:** 282 shards streamed/dequantized per rank in **282 s**
+  (10:13:25–10:18:40 UTC across ranks).
+- **HBM:** vLLM reported **21.63 GiB model weights** per rank with a 0.36 GiB
+  KV budget (`gpu_memory_utilization=1.0`, 24.00 GiB logical-core HBM).
+- **First compile attempt OOM:** peak 30.49 GB = 21.82 GB I/O tensors + 8.10 GB
+  intermediate tensors, because the unrolled loop-region expert weights needed
+  transposed HBM copies (28 loop MoE layers x 3 expert matrices). Storing the
+  expert parameters matmul-ready (`[L, H, I]` for gate/up, `[L, I, H]` for
+  down, transposed once in the loader) removed the copies; recompile fitted.
+- **Cold start:** trace/compile 10:18:41–11:37:24 UTC (~79 min for the
+  106-slot prefill graph on 64 ranks), decode warmup + server ready at
+  **11:38:54 UTC** (~86 min total from container start 10:12:34).
+- **Smoke outputs (`temperature=0`):**
+  - `/v1/completions` `"Count from one to ten: 1, 2, 3,"` (`max_tokens=12`):
+    `" 4, 5, 6, 7,"` in 5.61 s.
+  - `/v1/completions` `"Question: What is 17 multiplied by 23? Answer: 17 * 23 ="` (`max_tokens=8`):
+    `" 391\n\nQuestion: What is"` in 3.69 s.
+  - `/v1/chat/completions` `"What is the capital of France? Answer in one sentence."`
+    (`max_tokens=96`): coherent reasoning followed by
+    `"The capital of France is Paris."`, `finish_reason=stop`
+    (24 prompt + 56 completion tokens in **27.27 s**, ~2.1 completion tok/s).
+- **Scope:** single sequence, `max_model_len=512` (dense causal path, no DSA
+  indexer), greedy on-device sampling, BF16 dequantized weights evaluated with
+  PyTorch ops. This is a functional bring-up, not a performance-tuned kernel
+  path; accuracy benchmarks, long-context indexer, and MXFP8/FP8 kernels remain
+  future work.
 
 ## Run tests
 
