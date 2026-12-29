@@ -1490,10 +1490,15 @@ class NeuronScheduler(Scheduler):
             req for req in eligible[1:] if req.request_id in self._skip_needs
         ]
         pool = manager.block_pool
+        coordinator = getattr(manager, "coordinator", None)
+        sliding_pool = getattr(coordinator, "sliding_pool", None)
         stamp = (
             tuple(req.request_id for req in want),
             self._hit_cache_version(),
             pool.free_block_queue.num_free_blocks,
+            sliding_pool.free_block_queue.num_free_blocks
+            if sliding_pool is not None
+            else None,
         )
         if stamp == self._protected:
             return
@@ -1522,7 +1527,13 @@ class NeuronScheduler(Scheduler):
             hits.append(blocks)
             for touch in touchers:
                 touch(req, hbm_tokens)
-        self.hit_first_blocks_protected += move_hit_blocks_to_mru(pool, hits)
+        group_pools = [
+            getattr(sub, "block_pool", None)
+            for sub in getattr(coordinator, "single_type_managers", ()) or ()
+        ] or None
+        self.hit_first_blocks_protected += move_hit_blocks_to_mru(
+            pool, hits, group_pools=group_pools
+        )
         self._protected = stamp
         self._protected_at = now
 
@@ -1564,8 +1575,17 @@ class NeuronScheduler(Scheduler):
                     req.block_hashes, req.num_tokens - 1
                 )[0]
             )
-        self.prefix_refresh_blocks_moved += move_hit_blocks_to_mru(pool, hits)
-        # prefix_refresh_s refreshes blocks of the global pool only (not the split sliding pool).
+        group_pools = [
+            getattr(sub, "block_pool", None)
+            for sub in getattr(
+                getattr(manager, "coordinator", None), "single_type_managers", ()
+            )
+            or ()
+        ] or None
+        self.prefix_refresh_blocks_moved += move_hit_blocks_to_mru(
+            pool, hits, group_pools=group_pools
+        )
+        # Refreshes every KV pool (global and split sliding pool) on its own free queue.
         # Its cost on the scheduler thread, logged once a minute.
         self._refresh_calls += 1
         self._refresh_seconds += time.perf_counter() - started

@@ -755,6 +755,7 @@ class ErgoMoE(nn.Module):
                 dn_sc=self.dn_sc,
                 expert_norm=self.expert_norm,
                 eps=self.eps,
+                max_block_tiles=2 if x.shape[0] <= 512 else 4,
             )
             out = out[0] if isinstance(out, (tuple, list)) else out
             return out.float()
