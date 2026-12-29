@@ -650,9 +650,20 @@ class _LayerNorm(nn.Module):
 class GlmLoopNeuronIndexer(nn.Module):
     """DSA Lightning indexer for one full-indexer physical layer."""
 
-    def __init__(self, config: GlmLoopTextConfig, dtype: torch.dtype):
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        dtype: torch.dtype,
+        *,
+        tp_group,
+        world_size: int,
+        rank: int,
+    ):
         super().__init__()
         self.config = config
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.rank = rank
         self.heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.rope_dim = config.qk_rope_head_dim
@@ -663,15 +674,50 @@ class GlmLoopNeuronIndexer(nn.Module):
                 f"qk_rope_head_dim ({self.rope_dim}) must be <= index_head_dim "
                 f"({self.head_dim})"
             )
-        self.wq_b = _Weight(self.heads * self.head_dim, config.q_lora_rank, dtype)
-        self.wk = _Weight(self.head_dim, config.hidden_size, dtype)
+        if config.q_lora_rank % world_size:
+            raise ValueError(
+                f"TP {world_size} does not divide q_lora_rank {config.q_lora_rank}"
+            )
+        self.hidden_cols = config.hidden_size // world_size
+        self.q_cols = config.q_lora_rank // world_size
+        if config.q_lora_rank >= 32 and self.q_cols % 32:
+            raise ValueError(
+                "Indexer q_lora_rank shard "
+                f"{self.q_cols} is not aligned to the 32-column MXFP8 block"
+            )
+        if config.hidden_size >= 32 and self.hidden_cols % 32:
+            raise ValueError(
+                "Indexer hidden-size shard "
+                f"{self.hidden_cols} is not aligned to the 32-column MXFP8 block"
+            )
+        self.wq_b = _Weight(self.heads * self.head_dim, self.q_cols, dtype)
+        self.wk = _Weight(self.head_dim, self.hidden_cols, dtype)
         self.k_norm = _LayerNorm(self.head_dim, 1e-6, dtype)
-        self.weights_proj = _Weight(self.heads, config.hidden_size, dtype)
-        set_weight_loader(self.wq_b.weight, dequant_loader(dtype))
-        set_weight_loader(self.wk.weight, dequant_loader(dtype))
+        self.weights_proj = _Weight(self.heads, self.hidden_cols, dtype)
+        q_cols = self.q_cols
+        hidden_cols = self.hidden_cols
+        set_weight_loader(
+            self.wq_b.weight,
+            dequant_loader(
+                dtype, cols_fn=lambda r: (r * q_cols, (r + 1) * q_cols)
+            ),
+        )
+        set_weight_loader(
+            self.wk.weight,
+            dequant_loader(
+                dtype,
+                cols_fn=lambda r: (r * hidden_cols, (r + 1) * hidden_cols),
+            ),
+        )
         set_weight_loader(self.k_norm.weight, plain_loader(dtype))
         set_weight_loader(self.k_norm.bias, plain_loader(dtype))
-        set_weight_loader(self.weights_proj.weight, plain_loader(dtype))
+        set_weight_loader(
+            self.weights_proj.weight,
+            plain_loader(
+                dtype,
+                cols_fn=lambda r: (r * hidden_cols, (r + 1) * hidden_cols),
+            ),
+        )
 
     def forward(
         self,
@@ -684,12 +730,25 @@ class GlmLoopNeuronIndexer(nn.Module):
         cache: torch.Tensor,
     ) -> torch.Tensor:
         t = x.shape[0]
-        q = F.linear(q_resid, self.wq_b.weight).view(
-            t, self.heads, self.head_dim
-        )
+        dtype = x.dtype
+        if self.world_size > 1:
+            q0 = self.rank * self.q_cols
+            q1 = q0 + self.q_cols
+            partial = F.linear(q_resid[:, q0:q1], self.wq_b.weight)
+            q = self.tp_group.all_reduce(partial.float()).to(dtype)
+        else:
+            q = F.linear(q_resid, self.wq_b.weight)
+        q = q.view(t, self.heads, self.head_dim)
         q = _rotate_projected(q, cos, sin, self.rope_dim, self.head_dim)
 
-        k = self.k_norm(F.linear(x, self.wk.weight))
+        if self.world_size > 1:
+            c0 = self.rank * self.hidden_cols
+            c1 = c0 + self.hidden_cols
+            partial = F.linear(x[:, c0:c1], self.wk.weight)
+            k = self.tp_group.all_reduce(partial.float()).to(dtype)
+        else:
+            k = F.linear(x, self.wk.weight)
+        k = self.k_norm(k)
         k = _rotate_projected(k, cos, sin, self.rope_dim, self.head_dim)
         _write_cache(cache, k, meta)
 
@@ -716,9 +775,17 @@ class GlmLoopNeuronIndexer(nn.Module):
             q_by_head, k_flat.transpose(0, 1)
         )  # [H, T, B*S]
         per_head = torch.relu(per_head * self.softmax_scale)
-        weights = F.linear(
-            x.float(), self.weights_proj.weight.float()
-        ) * (self.heads**-0.5)  # [T, H] fp32
+        if self.world_size > 1:
+            c0 = self.rank * self.hidden_cols
+            c1 = c0 + self.hidden_cols
+            partial = F.linear(
+                x[:, c0:c1].float(), self.weights_proj.weight.float()
+            )
+            weights = self.tp_group.all_reduce(partial) * (self.heads**-0.5)
+        else:
+            weights = F.linear(
+                x.float(), self.weights_proj.weight.float()
+            ) * (self.heads**-0.5)  # [T, H] fp32
         scores = (
             per_head * weights.permute(1, 0).unsqueeze(-1)
         ).sum(dim=0)  # [T, B*S]
@@ -785,7 +852,13 @@ class GlmLoopNeuronMLA(nn.Module):
         )
         self.o_proj = _Weight(self.hidden, self.heads * self.v_head, dtype)
         self.indexer: GlmLoopNeuronIndexer | None = (
-            GlmLoopNeuronIndexer(config, dtype)
+            GlmLoopNeuronIndexer(
+                config,
+                dtype,
+                tp_group=tp_group,
+                world_size=world_size,
+                rank=rank,
+            )
             if config.has_indexer(layer_index)
             else None
         )

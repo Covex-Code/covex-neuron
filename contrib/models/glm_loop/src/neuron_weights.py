@@ -199,12 +199,15 @@ def stacked_dequant_loader(
     return _make_loader(transform)
 
 
-def plain_loader(dtype: torch.dtype):
-    """Loader for an unquantized tensor (full tensor cast to ``dtype``)."""
+def plain_loader(dtype: torch.dtype, *, cols_fn=None):
+    """Loader for an unquantized tensor (optionally column-sharded)."""
 
     def transform(slices, rank):
-        del rank
-        return slices[0][:].to(dtype)
+        tensor = slices[0]
+        if cols_fn is not None:
+            c0, c1 = cols_fn(rank)
+            tensor = tensor[:, c0:c1]
+        return tensor[:].to(dtype)
 
     return _make_loader(transform)
 

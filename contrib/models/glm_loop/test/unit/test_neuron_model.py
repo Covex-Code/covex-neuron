@@ -314,3 +314,92 @@ def test_tiny_neuron_model_long_context_indexer_sparse_selection():
         ids[10:11], positions[10:11], attn_metadata=_metadata(cfg, m3)
     )
     assert torch.allclose(out3, full[10:11], atol=3e-4, rtol=3e-4)
+
+
+def test_sharded_indexer_tp2_matches_full():
+    import threading
+
+    cfg = _tiny_cfg()
+    assert cfg.has_indexer(0)
+    state = full_tests._make_full_state(cfg, seed=71)
+    prefix = "model.language_model.layers.0.self_attn.indexer."
+
+    class _Slice:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def get_shape(self):
+            return self.tensor.shape
+
+        def __getitem__(self, item):
+            return self.tensor[item]
+
+    def load_indexer(module, rank):
+        for name, param in module.named_parameters():
+            loader = neuron_model.get_weight_loader(param)
+            value = loader.transform([_Slice(state[prefix + name])], rank)
+            assert tuple(value.shape) == tuple(param.shape)
+            param.data.copy_(value.to(param.dtype))
+
+    tokens = 8
+    torch.manual_seed(17)
+    x = torch.randn(tokens, cfg.hidden_size)
+    q_resid = torch.randn(tokens, cfg.q_lora_rank)
+    positions = torch.arange(tokens)
+    cos, sin = full_tests._cos_sin(cfg, positions)
+    meta = _meta_for(tokens, [[1, 2]])
+
+    ref = neuron_model.GlmLoopNeuronIndexer(
+        cfg, torch.float32, tp_group=neuron_model._SingleTPGroup(),
+        world_size=1, rank=0,
+    )
+    load_indexer(ref, 0)
+    ref_cache = torch.zeros(3, 1, 4, cfg.index_head_dim)
+    expected = ref(x, q_resid, cos, sin, positions, meta, ref_cache)
+
+    sync_lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=10)
+    partials = [None, None]
+
+    class _Group:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def all_reduce(self, tensor):
+            with sync_lock:
+                partials[self.rank] = tensor.clone()
+            barrier.wait()
+            out = partials[0] + partials[1]
+            barrier.wait()
+            return out
+
+    modules = []
+    for rank in (0, 1):
+        mod = neuron_model.GlmLoopNeuronIndexer(
+            cfg, torch.float32, tp_group=_Group(rank),
+            world_size=2, rank=rank,
+        )
+        load_indexer(mod, rank)
+        modules.append(mod)
+
+    outputs = [None, None]
+    errors = []
+
+    def run(rank):
+        try:
+            cache = torch.zeros(3, 1, 4, cfg.index_head_dim)
+            outputs[rank] = modules[rank](
+                x, q_resid, cos, sin, positions, meta, cache
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert not errors, errors
+    assert torch.equal(outputs[0], expected)
+    assert torch.equal(outputs[1], expected)

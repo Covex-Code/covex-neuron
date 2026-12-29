@@ -11,8 +11,11 @@ Sharding rules (matching the DeepSeek MLA/MoE Neuron precedent):
 
 * attention heads over TP: ``q_b_proj`` and ``kv_b_proj`` split rows per head,
   ``o_proj`` splits columns per head (v_head_dim columns each); ``q_a_proj``,
-  ``q_a_layernorm``, ``kv_a_proj_with_mqa``, ``kv_a_layernorm`` and the
-  indexer stay replicated;
+  ``q_a_layernorm``, ``kv_a_proj_with_mqa`` and ``kv_a_layernorm`` stay
+  replicated;
+* indexer input projections split columns over TP: ``wq_b`` splits
+  ``q_lora_rank``, ``wk`` and ``weights_proj`` split ``hidden_size``; ``k_norm``
+  stays replicated;
 * dense MLP and shared expert: gate/up split rows, down splits columns over TP;
 * routed experts over EP: rank owns ``n_routed_experts / ep_size`` complete
   experts (the GLM-5.4 full plan uses TP=EP=64, i.e. 4 experts per rank, so no
@@ -201,6 +204,13 @@ def _shard_rule(
     if suffix == "self_attn.o_proj.weight":
         cols_per_head = config.v_head_dim
         return "col", plan.attention_heads_per_rank * cols_per_head
+    if suffix == "self_attn.indexer.wq_b.weight":
+        return "col", config.q_lora_rank // plan.tp_size
+    if suffix in (
+        "self_attn.indexer.wk.weight",
+        "self_attn.indexer.weights_proj.weight",
+    ):
+        return "col", config.hidden_size // plan.tp_size
     if suffix.startswith("self_attn.indexer."):
         return "replicate", None
 

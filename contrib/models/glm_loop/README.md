@@ -100,7 +100,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 69 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
+| `test/unit/` | 70 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
 
 ## P1 implementation (2026-12-25)
 
@@ -165,15 +165,17 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 - **Rank-local weight sharding (`src/sharding.py`, 3 tests, 63 total pass):**
   maps every released checkpoint tensor (including MXFP8 `*_scale_inv`) to its
   TP/EP rank slice. Attention heads split `q_b_proj`/`kv_b_proj` rows and
-  `o_proj` columns; low-rank MLA projections and indexer replicate; dense and
+  `o_proj` columns; low-rank MLA projections replicate, and P4 indexer input
+  projections (`wq_b`, `wk`, `weights_proj`) split columns over TP with
+  `k_norm` replicated; dense and
   shared-expert MLPs split gate/up rows and down columns; routed experts are
   owned per EP rank (TP=EP=64 → 4 complete experts/rank); embeddings/LM head
   split vocabulary rows; norms/router/loop gates replicate. Column shards and
   their scales require 32-column MXFP8 block alignment (all GLM-5.4 TP64
-  slices satisfy it: 256/192/32 columns). Verified per-rank weight footprint
+  slices satisfy it: 256/192/96/32 columns). Verified per-rank weight footprint
   on the full config: **12.78 GiB** (1.62 GiB replicated + 11.16 GiB sharded),
   leaving ~11 GiB of the 24 GiB logical-core HBM for KV/activations/graph.
-- **vLLM Neuron short-context model (`src/neuron_model.py`, 6 tests, 69 total):**
+- **vLLM Neuron short-context model (`src/neuron_model.py`, 7 tests, 70 total):**
   - Factory dispatch (`factory.py`) sends `from_configs` to the Neuron model
     under `vllm serve`/`LLM(...)` and validates the engine: BF16, TP divides
     heads/experts/MLP/vocab, `--enable-expert-parallel` required at TP > 1, no
@@ -271,19 +273,24 @@ vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --ten
   bank; coda inherits the last cycle-0 selection (full coda layers compute new).
 - **Factory:** the `max_model_len <= index_topk` restriction is removed; the
   indexer path works for any context length (including chunked prefill).
-- **Weight footprint:** the indexer weights are replicated on each rank:
-  +0.37 GiB BF16/rank, taking the TP64/EP64 footprint from 21.63 GiB to
-  **~22.0 GiB/rank** (still < 24 GiB logical-core HBM; freeing it by sharding
-  the indexer input projections is a possible optimization if device compile
-  headroom needs it).
-- **CPU validation (69 tests total):** the new tiny long-context test uses
+- **Weight footprint:** indexer input projections are column-sharded over TP:
+  `wq_b` splits `q_lora_rank` (4096 × 32 MXFP8 + 4096 × 1 scale per rank at
+  TP64), `wk` splits `hidden_size` (128 × 96 + 128 × 3 scale), and
+  `weights_proj` splits `hidden_size` (32 × 96 BF16); `k_norm` stays
+  replicated. This keeps the TP64/EP64 footprint at **~21.64 GiB/rank**
+  (21.63 GiB P3 + ~6 MiB sharded indexer weights) instead of ~22.0 GiB with a
+  replicated indexer. Each full-indexer layer performs three fp32 all-reduces
+  in forward (`wq_b`, `wk`, `weights_proj` partials).
+- **CPU validation (70 tests total):** the tiny long-context test uses
   T=11 > `index_topk=8`, checks full prefill logits against the P2 reference,
   then chunked prefill (4+6 tokens) and a decode step at position 10 against
   the same reference; the MXFP8-checkpoint test also loads MXFP8 indexer
-  weights/scales through the real mapping.
-- **Not yet device-tested:** device compile/runtime of the indexer path and
-  its extra ~0.37 GiB/rank plus 21 indexer caches are next; a >2048-token
-  smoke needs a new `trn2.48xlarge` Spot (notify before launching).
+  weights/scales through the real mapping; a TP2 sharded-indexer test checks
+  the three all-reduce partials against the unsharded indexer.
+- **Not yet device-tested:** device compile/runtime of the indexer path plus
+  its 21 indexer caches are next; a >2048-token smoke needs a new
+  `trn2.48xlarge` Spot (notify before launching). Indexer input projections
+  are column-sharded over TP so the weight footprint stays ~21.64 GiB/rank.
 
 ## Run tests
 
@@ -291,7 +298,7 @@ The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 69 passed
+# 70 passed
 ```
 
 ## Install (for later phases)
@@ -310,7 +317,7 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
 | **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | **DONE (CPU parity)** — 60 tests at P2 end |
 | **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **DONE (device smoke)** — 21.63 GiB BF16 weights/rank + 0.36 GiB KV, chat `"The capital of France is Paris."`, 0 errors (see P3 device smoke above) |
-| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **IN PROGRESS** — CPU indexer/long-context sparse masks + paged indexer key caches done (69 tests); device smoke >2048 context + kernels/accuracy + vision/MTP next |
+| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **IN PROGRESS** — CPU indexer/long-context sparse masks + paged indexer key caches + TP-sharded indexer projections done (70 tests); device smoke >2048 context + kernels/accuracy + vision/MTP next |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
 ### Why P0 is a standalone plugin
