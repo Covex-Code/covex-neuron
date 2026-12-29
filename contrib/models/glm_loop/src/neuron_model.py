@@ -164,10 +164,15 @@ except Exception:  # pragma: no cover - CPU unit tests without vllm-neuron
 
 _NULL_BLOCK_ID = 0
 _SLOT_CACHE_PREFIX = "slots."
+_INDEXER_CACHE_PREFIX = "indexer."
 
 
 def _slot_cache_name(slot: int) -> str:
     return f"{_SLOT_CACHE_PREFIX}{slot}.attn"
+
+
+def _indexer_cache_name(physical_layer: int) -> str:
+    return f"{_INDEXER_CACHE_PREFIX}{physical_layer}.keys"
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +340,56 @@ def token_request_map(meta: dict, num_tokens: int, num_blocks: int) -> torch.Ten
     valid = blocks != _NULL_BLOCK_ID
     hit = (block_table.unsqueeze(0) == blocks.view(num_tokens, 1, 1)).any(dim=-1)
     return hit & valid.unsqueeze(1)
+
+
+def _sparse_context_mask(
+    topk_indices: torch.Tensor, num_tokens: int, num_cells: int
+) -> torch.Tensor:
+    """Build a ``[T, B*S]`` selected-key mask from indexer column indices.
+
+    Invalid entries (negative or outside ``B*S``) are ignored; the caller
+    intersects the result with its causal/request mask.
+    """
+    valid = (topk_indices >= 0) & (topk_indices < num_cells)
+    sentinel = torch.full_like(topk_indices, num_cells)
+    safe = torch.where(valid, topk_indices, sentinel).long()
+    padded = torch.zeros(
+        num_tokens,
+        num_cells + 1,
+        dtype=torch.float32,
+        device=topk_indices.device,
+    )
+    padded.scatter_(1, safe, valid.to(torch.float32))
+    return padded[:, :num_cells] > 0
+
+
+def _hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    """Normalized Walsh-Hadamard transform on a power-of-two last axis."""
+    width = x.shape[-1]
+    values = x.float()
+    stride = 1
+    while stride < width:
+        left, right = values.reshape(
+            *values.shape[:-1], -1, 2, stride
+        ).unbind(-2)
+        values = torch.stack((left + right, left - right), dim=-2).reshape_as(
+            values
+        )
+        stride *= 2
+    return values * (width**-0.5) * scale
+
+
+def _rotate_projected(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rope_dim: int,
+    head_dim: int,
+) -> torch.Tensor:
+    rot = x[..., :rope_dim]
+    plain = x[..., rope_dim:]
+    rotated = torch.cat((apply_rope(rot, cos, sin), plain), dim=-1)
+    return _hadamard_transform(rotated, scale=head_dim**-0.5).to(rotated.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +630,177 @@ class GlmLoopNeuronMoE(nn.Module):
         return routed + shared
 
 
+class _LayerNorm(nn.Module):
+    def __init__(self, dim: int, eps: float, dtype: torch.dtype):
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.empty(dim, dtype=dtype))
+        self.bias = nn.Parameter(torch.empty(dim, dtype=dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.layer_norm(
+            x.float(),
+            (x.shape[-1],),
+            self.weight.float(),
+            self.bias.float(),
+            self.eps,
+        ).to(x.dtype)
+
+
+class GlmLoopNeuronIndexer(nn.Module):
+    """DSA Lightning indexer for one full-indexer physical layer."""
+
+    def __init__(
+        self,
+        config: GlmLoopTextConfig,
+        dtype: torch.dtype,
+        *,
+        tp_group,
+        world_size: int,
+        rank: int,
+    ):
+        super().__init__()
+        self.config = config
+        self.tp_group = tp_group
+        self.world_size = world_size
+        self.rank = rank
+        self.heads = config.index_n_heads
+        self.head_dim = config.index_head_dim
+        self.rope_dim = config.qk_rope_head_dim
+        self.topk = config.index_topk
+        self.softmax_scale = float(self.head_dim**-0.5)
+        if self.rope_dim > self.head_dim:
+            raise ValueError(
+                f"qk_rope_head_dim ({self.rope_dim}) must be <= index_head_dim "
+                f"({self.head_dim})"
+            )
+        if config.q_lora_rank % world_size:
+            raise ValueError(
+                f"TP {world_size} does not divide q_lora_rank {config.q_lora_rank}"
+            )
+        self.hidden_cols = config.hidden_size // world_size
+        self.q_cols = config.q_lora_rank // world_size
+        if config.q_lora_rank >= 32 and self.q_cols % 32:
+            raise ValueError(
+                "Indexer q_lora_rank shard "
+                f"{self.q_cols} is not aligned to the 32-column MXFP8 block"
+            )
+        if config.hidden_size >= 32 and self.hidden_cols % 32:
+            raise ValueError(
+                "Indexer hidden-size shard "
+                f"{self.hidden_cols} is not aligned to the 32-column MXFP8 block"
+            )
+        self.wq_b = _Weight(self.heads * self.head_dim, self.q_cols, dtype)
+        self.wk = _Weight(self.head_dim, self.hidden_cols, dtype)
+        self.k_norm = _LayerNorm(self.head_dim, 1e-6, dtype)
+        self.weights_proj = _Weight(self.heads, self.hidden_cols, dtype)
+        q_cols = self.q_cols
+        hidden_cols = self.hidden_cols
+        set_weight_loader(
+            self.wq_b.weight,
+            dequant_loader(
+                dtype, cols_fn=lambda r: (r * q_cols, (r + 1) * q_cols)
+            ),
+        )
+        set_weight_loader(
+            self.wk.weight,
+            dequant_loader(
+                dtype,
+                cols_fn=lambda r: (r * hidden_cols, (r + 1) * hidden_cols),
+            ),
+        )
+        set_weight_loader(self.k_norm.weight, plain_loader(dtype))
+        set_weight_loader(self.k_norm.bias, plain_loader(dtype))
+        set_weight_loader(
+            self.weights_proj.weight,
+            plain_loader(
+                dtype,
+                cols_fn=lambda r: (r * hidden_cols, (r + 1) * hidden_cols),
+            ),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        q_resid: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        positions: torch.Tensor,
+        meta: dict,
+        cache: torch.Tensor,
+    ) -> torch.Tensor:
+        t = x.shape[0]
+        dtype = x.dtype
+        if self.world_size > 1:
+            q0 = self.rank * self.q_cols
+            q1 = q0 + self.q_cols
+            partial = F.linear(q_resid[:, q0:q1], self.wq_b.weight)
+            q = self.tp_group.all_reduce(partial.float()).to(dtype)
+        else:
+            q = F.linear(q_resid, self.wq_b.weight)
+        q = q.view(t, self.heads, self.head_dim)
+        q = _rotate_projected(q, cos, sin, self.rope_dim, self.head_dim)
+
+        if self.world_size > 1:
+            c0 = self.rank * self.hidden_cols
+            c1 = c0 + self.hidden_cols
+            partial = F.linear(x[:, c0:c1], self.wk.weight)
+            k = self.tp_group.all_reduce(partial.float()).to(dtype)
+        else:
+            k = F.linear(x, self.wk.weight)
+        k = self.k_norm(k)
+        k = _rotate_projected(k, cos, sin, self.rope_dim, self.head_dim)
+        _write_cache(cache, k, meta)
+
+        block_table = meta["block_table_tensor"].to(torch.long)
+        k_ctx = _gather_cache(cache, block_table)  # [B, S, index_head_dim]
+        b, s, _ = k_ctx.shape
+        token_req = token_request_map(meta, t, cache.shape[0])
+        pos = positions.to(torch.int64)
+        req_pos = torch.where(
+            token_req,
+            pos.unsqueeze(1),
+            torch.full_like(pos.unsqueeze(1), -1),
+        )
+        max_pos = req_pos.amax(dim=0)
+        ctx = torch.arange(s, device=x.device)
+        valid = ctx.unsqueeze(0) <= max_pos.unsqueeze(1)
+        k_ctx = torch.where(
+            valid.unsqueeze(-1), k_ctx, torch.zeros_like(k_ctx)
+        )
+        k_flat = k_ctx.reshape(b * s, self.head_dim).float()
+
+        q_by_head = q.float().permute(1, 0, 2)  # [H, T, D]
+        per_head = torch.matmul(
+            q_by_head, k_flat.transpose(0, 1)
+        )  # [H, T, B*S]
+        per_head = torch.relu(per_head * self.softmax_scale)
+        if self.world_size > 1:
+            c0 = self.rank * self.hidden_cols
+            c1 = c0 + self.hidden_cols
+            partial = F.linear(
+                x[:, c0:c1].float(), self.weights_proj.weight.float()
+            )
+            weights = self.tp_group.all_reduce(partial) * (self.heads**-0.5)
+        else:
+            weights = F.linear(
+                x.float(), self.weights_proj.weight.float()
+            ) * (self.heads**-0.5)  # [T, H] fp32
+        scores = (
+            per_head * weights.permute(1, 0).unsqueeze(-1)
+        ).sum(dim=0)  # [T, B*S]
+
+        p = pos.view(t, 1, 1)
+        req = token_req.unsqueeze(-1)
+        j = ctx.view(1, 1, s)
+        causal = (req & (j <= p)).reshape(t, b * s)
+        scores = torch.where(
+            causal, scores, torch.full_like(scores, float("-inf"))
+        )
+        k_sel = min(self.topk, b * s)
+        return torch.topk(scores, k_sel, dim=-1).indices
+
+
 class GlmLoopNeuronMLA(nn.Module):
     def __init__(
         self,
@@ -625,6 +851,17 @@ class GlmLoopNeuronMLA(nn.Module):
             self.heads * (self.qk_nope + self.v_head), self.kv_lora_rank, dtype
         )
         self.o_proj = _Weight(self.hidden, self.heads * self.v_head, dtype)
+        self.indexer: GlmLoopNeuronIndexer | None = (
+            GlmLoopNeuronIndexer(
+                config,
+                dtype,
+                tp_group=tp_group,
+                world_size=world_size,
+                rank=rank,
+            )
+            if config.has_indexer(layer_index)
+            else None
+        )
 
         cpr = self.cols_per_rank
         set_weight_loader(
@@ -674,7 +911,10 @@ class GlmLoopNeuronMLA(nn.Module):
         prefix_cache: torch.Tensor | None = None,
         prefix_meta: dict | None = None,
         loop_window: int | None = None,
-    ) -> torch.Tensor:
+        prev_topk: torch.Tensor | None = None,
+        indexer_meta: dict | None = None,
+        indexer_cache: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         t = x.shape[0]
         dtype = x.dtype
         if self.world_size > 1:
@@ -688,6 +928,35 @@ class GlmLoopNeuronMLA(nn.Module):
         q_in = proj[:, : self.q_lora_rank]
         kv_in = proj[:, self.q_lora_rank :]
         q_resid = self.q_a_layernorm(q_in)
+        if prefix_cache is not None:
+            if prev_topk is None:
+                raise ValueError(
+                    "A GLM-5.4 loop repeat pass requires prev_topk from the "
+                    "first cycle"
+                )
+            topk = prev_topk
+        elif self.indexer is not None:
+            if indexer_meta is None or indexer_cache is None:
+                raise ValueError(
+                    f"GLM-5.4 layer {self.layer_index} has an indexer but got no "
+                    "indexer cache metadata"
+                )
+            topk = self.indexer(
+                x,
+                q_resid,
+                cos,
+                sin,
+                positions,
+                indexer_meta,
+                indexer_cache,
+            )
+        elif prev_topk is not None:
+            topk = prev_topk
+        else:
+            raise ValueError(
+                f"GLM-5.4 layer {self.layer_index} has a shared indexer and "
+                "requires prev_topk"
+            )
         latent = self.kv_a_layernorm(kv_in[:, : self.kv_lora_rank])
         k_rot = apply_rope(kv_in[:, self.kv_lora_rank :], cos, sin)
         bank = torch.cat((latent, k_rot), dim=-1)
@@ -742,7 +1011,10 @@ class GlmLoopNeuronMLA(nn.Module):
                 pre_bank.reshape(b_p * s_pre, self.kv_lora_rank + self.qk_rope)
             )
             j_pre = ctx_pre.view(1, 1, s_pre)
-            pre_mask = (req & (j_pre <= p)).reshape(t, b * s_pre)
+            pre_causal = (req & (j_pre <= p)).reshape(t, b * s_pre)
+            pre_mask = _sparse_context_mask(
+                topk, t, b * s_pre
+            ) & pre_causal
             j_cur = ctx_cur.view(1, 1, s_cur)
             win = int(
                 loop_window
@@ -757,7 +1029,8 @@ class GlmLoopNeuronMLA(nn.Module):
             mask = torch.cat((pre_mask, win_mask), dim=-1)
         else:
             j_cur = ctx_cur.view(1, 1, s_cur)
-            mask = (req & (j_cur <= p)).reshape(t, b * s_cur)
+            causal = (req & (j_cur <= p)).reshape(t, b * s_cur)
+            mask = _sparse_context_mask(topk, t, b * s_cur) & causal
             keys = keys_cur
             vals = vals_cur
 
@@ -773,7 +1046,7 @@ class GlmLoopNeuronMLA(nn.Module):
         probs_by_head = probs.permute(1, 0, 2)  # [H, T, K]
         attn = torch.matmul(probs_by_head, v_by_head).permute(1, 0, 2).to(dtype)
         attn = attn.reshape(t, self.heads * self.v_head)
-        return F.linear(attn, self.o_proj.weight)
+        return F.linear(attn, self.o_proj.weight), topk
 
 
 class GlmLoopNeuronDecoderLayer(nn.Module):
@@ -846,7 +1119,8 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
         slot: int,
         prefix_slot: int | None = None,
         loop_window: int | None = None,
-    ) -> torch.Tensor:
+        prev_topk: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cur_name = _slot_cache_name(slot)
         meta = attn_metadata[cur_name]
         cache = kv_caches[cur_name]
@@ -857,7 +1131,19 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
         else:
             prefix_cache = None
             prefix_meta = None
-        attn_out = self.self_attn(
+        if self.self_attn.indexer is not None and prefix_slot is None:
+            idx_name = _indexer_cache_name(self.layer_index)
+            if idx_name not in kv_caches or idx_name not in attn_metadata:
+                raise RuntimeError(
+                    f"GLM-5.4 indexer cache for layer {self.layer_index} is not "
+                    "initialized. Check that get_kv_spec lists it."
+                )
+            indexer_meta = attn_metadata[idx_name]
+            indexer_cache = kv_caches[idx_name]
+        else:
+            indexer_meta = None
+            indexer_cache = None
+        attn_out, topk = self.self_attn(
             self.input_layernorm(x),
             positions,
             cos,
@@ -867,6 +1153,9 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
             prefix_cache,
             prefix_meta,
             loop_window,
+            prev_topk,
+            indexer_meta,
+            indexer_cache,
         )
         if self.world_size > 1:
             attn_out = self.tp_group.all_reduce(attn_out.float()).to(x.dtype)
@@ -875,7 +1164,7 @@ class GlmLoopNeuronDecoderLayer(nn.Module):
         if self.world_size > 1:
             mlp_out = self.tp_group.all_reduce(mlp_out.float())
         x = x + mlp_out.to(x.dtype)
-        return x
+        return x, topk
 
 
 class GlmLoopNeuronModel(nn.Module):
@@ -959,9 +1248,11 @@ class GlmLoopNeuronModel(nn.Module):
             dtype=hidden.dtype,
         )
 
+        topk_carry = None
+        loop_topk: list[torch.Tensor] = []
         for phys in range(layout.prelude_layers):
             slot = phys
-            hidden = self.layers[phys](
+            hidden, topk_carry = self.layers[phys](
                 hidden,
                 positions,
                 cos,
@@ -969,6 +1260,7 @@ class GlmLoopNeuronModel(nn.Module):
                 attn_metadata,
                 kv_caches,
                 slot=slot,
+                prev_topk=topk_carry,
             )
 
         for cycle in range(layout.cycles):
@@ -980,11 +1272,13 @@ class GlmLoopNeuronModel(nn.Module):
             beta = torch.sigmoid(
                 F.linear(normed, gate.weight, gate.bias)
             ).to(cycle_input.dtype)
+            if cycle == 0:
+                loop_topk = []
             for offset in range(layout.loop_layers):
                 phys = layout.prelude_layers + offset
                 slot = layout.prelude_layers + cycle * layout.loop_layers + offset
                 if cycle == 0:
-                    hidden = self.layers[phys](
+                    hidden, selected = self.layers[phys](
                         hidden,
                         positions,
                         cos,
@@ -992,9 +1286,12 @@ class GlmLoopNeuronModel(nn.Module):
                         attn_metadata,
                         kv_caches,
                         slot=slot,
+                        prev_topk=topk_carry,
                     )
+                    loop_topk.append(selected)
+                    topk_carry = selected
                 else:
-                    hidden = self.layers[phys](
+                    hidden, _ = self.layers[phys](
                         hidden,
                         positions,
                         cos,
@@ -1004,6 +1301,7 @@ class GlmLoopNeuronModel(nn.Module):
                         slot=slot,
                         prefix_slot=layout.prelude_layers + offset,
                         loop_window=c.loop_swa_window,
+                        prev_topk=loop_topk[offset],
                     )
             hidden = cycle_input + beta * (hidden - cycle_input)
 
@@ -1011,7 +1309,7 @@ class GlmLoopNeuronModel(nn.Module):
         for offset in range(layout.coda_layers):
             phys = first_coda_phys + offset
             slot = layout.first_coda_slot + offset
-            hidden = self.layers[phys](
+            hidden, topk_carry = self.layers[phys](
                 hidden,
                 positions,
                 cos,
@@ -1019,6 +1317,7 @@ class GlmLoopNeuronModel(nn.Module):
                 attn_metadata,
                 kv_caches,
                 slot=slot,
+                prev_topk=topk_carry,
             )
         return self.norm(hidden)
 
@@ -1203,12 +1502,29 @@ class GlmLoopForCausalLM(nn.Module):
             )
             for slot in range(self.config.layout.effective_layers)
         ]
+        for phys in range(self.config.num_hidden_layers):
+            if self.config.has_indexer(phys):
+                layers.append(
+                    LayerSpec(
+                        name=_indexer_cache_name(phys),
+                        num_kv_heads=1,
+                        head_size=self.config.index_head_dim,
+                        dtype=self.dtype,
+                        key_only=True,
+                    )
+                )
         return KVSpec(layers=layers)
 
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
         bound = {}
-        for slot in range(self.config.layout.effective_layers):
-            name = _slot_cache_name(slot)
+        names = [
+            _slot_cache_name(slot)
+            for slot in range(self.config.layout.effective_layers)
+        ]
+        for phys in range(self.config.num_hidden_layers):
+            if self.config.has_indexer(phys):
+                names.append(_indexer_cache_name(phys))
+        for name in names:
             if name not in kv_caches:
                 raise RuntimeError(
                     f"KV cache for {name} is not initialized. Check that "
@@ -1268,6 +1584,19 @@ class GlmLoopForCausalLM(nn.Module):
                         if has_q
                         else [q_base, kv_base]
                     )
+                elif leaf in (
+                    "self_attn.indexer.wq_b.weight",
+                    "self_attn.indexer.wk.weight",
+                ):
+                    base = prefix + leaf
+                    scale = base + "_scale_inv"
+                    mappings[name] = [base, scale] if scale in tensor_names else base
+                elif leaf in (
+                    "self_attn.indexer.k_norm.weight",
+                    "self_attn.indexer.k_norm.bias",
+                    "self_attn.indexer.weights_proj.weight",
+                ):
+                    mappings[name] = prefix + leaf
                 elif leaf in (
                     "self_attn.q_b_proj.weight",
                     "self_attn.kv_b_proj.weight",

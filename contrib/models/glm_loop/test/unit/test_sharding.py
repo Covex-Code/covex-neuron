@@ -64,7 +64,16 @@ def test_tiny_bf16_local_specs_row_col_and_expert_partition():
     assert o1.start == 8
     assert local0["model.language_model.layers.0.self_attn.q_a_proj.weight"].replicated
     assert local0["model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight"].replicated
-    assert local0["model.language_model.layers.0.self_attn.indexer.wk.weight"].replicated
+    idx_p = "model.language_model.layers.0.self_attn.indexer."
+    wk0 = local0[idx_p + "wk.weight"]
+    wk1 = local1[idx_p + "wk.weight"]
+    assert wk0.shape == (8, 8) and wk0.slice_dim == 1 and wk0.start == 0
+    assert wk1.start == 8
+    assert local0[idx_p + "weights_proj.weight"].shape == (2, 8)
+    assert local0[idx_p + "weights_proj.weight"].slice_dim == 1
+    assert local0[idx_p + "wq_b.weight"].shape == (16, 2)
+    assert local0[idx_p + "wq_b.weight"].slice_dim == 1
+    assert local0[idx_p + "k_norm.weight"].replicated
     assert local0["loop_region_gate_1_0.weight"].replicated
     assert local0["model.language_model.norm.weight"].replicated
 
@@ -113,7 +122,15 @@ def test_glm54_tp64_ep64_local_specs_and_memory_fit():
     assert local0[p + "0.self_attn.o_proj.weight_scale_inv"].shape == (6144, 8)
     assert local0[p + "0.self_attn.q_a_proj.weight"].replicated
     assert local0[p + "0.self_attn.kv_a_proj_with_mqa.weight"].replicated
-    assert local0[p + "6.self_attn.indexer.wq_b.weight"].shape == (4096, 2048)
+    assert local0[p + "6.self_attn.indexer.wq_b.weight"].shape == (4096, 32)
+    assert local0[p + "6.self_attn.indexer.wq_b.weight"].slice_dim == 1
+    assert local0[p + "6.self_attn.indexer.wq_b.weight_scale_inv"].shape == (4096, 1)
+    assert local0[p + "6.self_attn.indexer.wk.weight"].shape == (128, 96)
+    assert local0[p + "6.self_attn.indexer.wk.weight"].slice_dim == 1
+    assert local0[p + "6.self_attn.indexer.wk.weight_scale_inv"].shape == (128, 3)
+    assert local0[p + "6.self_attn.indexer.weights_proj.weight"].shape == (32, 96)
+    assert local0[p + "6.self_attn.indexer.weights_proj.weight"].slice_dim == 1
+    assert local0[p + "6.self_attn.indexer.k_norm.weight"].replicated
 
     assert local0[p + "0.mlp.gate_proj.weight"].shape == (192, 6144)
     assert local0[p + "0.mlp.gate_proj.weight_scale_inv"].shape == (192, 192)
@@ -138,6 +155,9 @@ def test_glm54_tp64_ep64_local_specs_and_memory_fit():
     assert local_last["lm_head.weight"].start == 63 * 2420
     assert local_last[p + "0.self_attn.q_b_proj.weight"].start == 63 * 256
     assert local_last[p + "0.self_attn.o_proj.weight"].start == 63 * 256
+    assert local_last[p + "6.self_attn.indexer.wq_b.weight"].start == 63 * 32
+    assert local_last[p + "6.self_attn.indexer.wk.weight"].start == 63 * 96
+    assert local_last[p + "6.self_attn.indexer.weights_proj.weight"].start == 63 * 96
     assert p + "3.mlp.experts.252.gate_proj.weight" in local_last
     assert p + "3.mlp.experts.255.gate_proj.weight" in local_last
     assert p + "3.mlp.experts.0.gate_proj.weight" not in local_last

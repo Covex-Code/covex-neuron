@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the P3 GLM-5.4 Neuron model path (short-context dense path)."""
+"""CPU tests for the P3/P4 GLM-5.4 Neuron model path (paged MLA + DSA indexer)."""
 
 from __future__ import annotations
 
@@ -69,9 +69,42 @@ def _meta_for(tokens: int, block_table: list[list[int]], block_size: int = 4):
 def _make_caches(cfg, num_blocks: int, block_size: int = 4, dtype=torch.float32):
     width = cfg.kv_lora_rank + cfg.qk_rope_head_dim
     names = [neuron_model._slot_cache_name(s) for s in range(cfg.layout.effective_layers)]
-    return {
+    caches = {
         name: [torch.zeros(num_blocks, 1, block_size, width, dtype=dtype)]
         for name in names
+    }
+    for phys in range(cfg.num_hidden_layers):
+        if cfg.has_indexer(phys):
+            caches[neuron_model._indexer_cache_name(phys)] = [
+                torch.zeros(
+                    num_blocks, 1, block_size, cfg.index_head_dim, dtype=dtype
+                )
+            ]
+    return caches
+
+
+def _metadata(cfg, meta: dict) -> dict:
+    out = {
+        neuron_model._slot_cache_name(s): dict(meta)
+        for s in range(cfg.layout.effective_layers)
+    }
+    for phys in range(cfg.num_hidden_layers):
+        if cfg.has_indexer(phys):
+            out[neuron_model._indexer_cache_name(phys)] = dict(meta)
+    return out
+
+
+def _meta_chunk(
+    start: int, count: int, block_table: list[list[int]], block_size: int = 4
+):
+    slots = []
+    for pos in range(start, start + count):
+        block = block_table[0][pos // block_size]
+        slots.append(block * block_size + pos % block_size)
+    return {
+        "slot_mapping": torch.tensor(slots, dtype=torch.long),
+        "block_size": block_size,
+        "block_table_tensor": torch.tensor(block_table, dtype=torch.long),
     }
 
 
@@ -86,10 +119,7 @@ def test_tiny_neuron_model_prefill_matches_p2_reference():
     positions = torch.arange(tokens)
     meta = _meta_for(tokens, [[1, 2]])
     model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
-    attn_metadata = {
-        neuron_model._slot_cache_name(s): dict(meta)
-        for s in range(cfg.layout.effective_layers)
-    }
+    attn_metadata = _metadata(cfg, meta)
     logits = model(ids, positions, attn_metadata=attn_metadata)
 
     ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
@@ -109,10 +139,7 @@ def test_tiny_neuron_model_paged_decode_matches_full_sequence():
     ids = torch.tensor([3, 1, 4, 1, 5, 9])
     positions = torch.arange(6)
     prefill_meta = _meta_for(4, [[1]])
-    prefill_ctx = {
-        neuron_model._slot_cache_name(s): dict(prefill_meta)
-        for s in range(cfg.layout.effective_layers)
-    }
+    prefill_ctx = _metadata(cfg, prefill_meta)
     prefill = model(ids[:4], positions[:4], attn_metadata=prefill_ctx)
 
     step_logits = []
@@ -123,10 +150,7 @@ def test_tiny_neuron_model_paged_decode_matches_full_sequence():
             "block_size": 4,
             "block_table_tensor": torch.tensor([[1, 2]], dtype=torch.long),
         }
-        ctx = {
-            neuron_model._slot_cache_name(s): dict(meta)
-            for s in range(cfg.layout.effective_layers)
-        }
+        ctx = _metadata(cfg, meta)
         step_logits.append(
             model(
                 ids[pos : pos + 1],
@@ -165,6 +189,24 @@ def test_mxfp8_read_dequantized_and_qkv_a_loader_slicing():
     assert torch.allclose(pair, torch.cat((expected_q, expected_kv), dim=0), atol=1e-5)
 
 
+def test_dequant_and_plain_loader_column_slicing():
+    torch.manual_seed(13)
+    weight = torch.randn(6, 64).to(torch.float8_e4m3fn)
+    scale = torch.randint(125, 130, (6, 2), dtype=torch.uint8)
+    dequant = neuron_weights.dequant_loader(
+        torch.float32, cols_fn=lambda r: (r * 32, (r + 1) * 32)
+    )
+    got = dequant.transform([weight, scale], 1)
+    expected = loader_mod.dequantize_mxfp8_weight(weight, scale)[:, 32:64]
+    assert torch.allclose(got, expected, atol=1e-5)
+
+    plain = torch.randn(6, 64)
+    plain_loader = neuron_weights.plain_loader(
+        torch.float32, cols_fn=lambda r: (r * 16, (r + 1) * 16)
+    )
+    assert torch.equal(plain_loader.transform([plain], 2), plain[:, 32:48])
+
+
 def test_factory_dispatches_neuron_runtime_and_validates_engine(monkeypatch):
     neuron_config = types.SimpleNamespace(
         on_device_sampling_config=None, max_logprobs=0
@@ -191,9 +233,8 @@ def test_factory_dispatches_neuron_runtime_and_validates_engine(monkeypatch):
                 max_model_len=kw.get("max_len", 8)
             )
 
-    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(max_len=9))
-    with pytest.raises(ValueError, match="max_model_len 9 is larger than 8"):
-        factory.validate_neuron_engine(utils.tiny_top_config())
+    monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(max_len=4096))
+    factory.validate_neuron_engine(utils.tiny_top_config())
     monkeypatch.setattr(factory, "_current_vllm_config", lambda: FakeVllmConfig(prefix=True))
     with pytest.raises(ValueError, match="prefix caching"):
         factory.validate_neuron_engine(utils.tiny_top_config())
@@ -238,10 +279,7 @@ def test_tiny_neuron_model_loads_mxfp8_checkpoint_like_layout():
     positions = torch.arange(tokens)
     meta = _meta_for(tokens, [[1, 2]])
     model.bind_kv_cache(_make_caches(cfg, num_blocks=3))
-    attn_metadata = {
-        neuron_model._slot_cache_name(s): dict(meta)
-        for s in range(cfg.layout.effective_layers)
-    }
+    attn_metadata = _metadata(cfg, meta)
     logits = model(ids, positions, attn_metadata=attn_metadata)
 
     ref_state = loader_mod.dequantize_state_dict(quant_state, out_dtype=torch.float32)
@@ -250,3 +288,136 @@ def test_tiny_neuron_model_loads_mxfp8_checkpoint_like_layout():
     ref_logits = ref_model(ids, positions)
     assert logits.shape == ref_logits.shape
     assert torch.allclose(logits, ref_logits, atol=3e-4, rtol=3e-4)
+
+def test_tiny_neuron_model_long_context_indexer_sparse_selection():
+    cfg = _tiny_cfg()
+    assert cfg.index_topk == 8
+    state = full_tests._make_full_state(cfg, seed=61)
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0, 2])
+    positions = torch.arange(ids.shape[0])
+
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(state.items())
+    full = ref_model(ids, positions)
+
+    # Long-context paged prefill (11 tokens > index_topk=8).
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=4))
+    meta = _meta_for(11, [[1, 2, 3]])
+    logits = model(ids, positions, attn_metadata=_metadata(cfg, meta))
+    assert torch.allclose(logits, full, atol=3e-4, rtol=3e-4)
+
+    # Chunked prefill (4 + 6 tokens) then decode token 10 reuses the paged
+    # indexer keys and selections.
+    chunk_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    chunk_model._load_from_tensor_map(state)
+    chunk_model.bind_kv_cache(_make_caches(cfg, num_blocks=4))
+    m1 = _meta_chunk(0, 4, [[1]])
+    out1 = chunk_model(
+        ids[:4], positions[:4], attn_metadata=_metadata(cfg, m1)
+    )
+    assert torch.allclose(out1, full[:4], atol=3e-4, rtol=3e-4)
+    m2 = _meta_chunk(4, 6, [[1, 2, 3]])
+    out2 = chunk_model(
+        ids[4:10], positions[4:10], attn_metadata=_metadata(cfg, m2)
+    )
+    assert torch.allclose(out2, full[4:10], atol=3e-4, rtol=3e-4)
+    m3 = {
+        "slot_mapping": torch.tensor([14], dtype=torch.long),
+        "block_size": 4,
+        "block_table_tensor": torch.tensor([[1, 2, 3]], dtype=torch.long),
+    }
+    out3 = chunk_model(
+        ids[10:11], positions[10:11], attn_metadata=_metadata(cfg, m3)
+    )
+    assert torch.allclose(out3, full[10:11], atol=3e-4, rtol=3e-4)
+
+
+def test_sharded_indexer_tp2_matches_full():
+    import threading
+
+    cfg = _tiny_cfg()
+    assert cfg.has_indexer(0)
+    state = full_tests._make_full_state(cfg, seed=71)
+    prefix = "model.language_model.layers.0.self_attn.indexer."
+
+    class _Slice:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def get_shape(self):
+            return self.tensor.shape
+
+        def __getitem__(self, item):
+            return self.tensor[item]
+
+    def load_indexer(module, rank):
+        for name, param in module.named_parameters():
+            loader = neuron_model.get_weight_loader(param)
+            value = loader.transform([_Slice(state[prefix + name])], rank)
+            assert tuple(value.shape) == tuple(param.shape)
+            param.data.copy_(value.to(param.dtype))
+
+    tokens = 8
+    torch.manual_seed(17)
+    x = torch.randn(tokens, cfg.hidden_size)
+    q_resid = torch.randn(tokens, cfg.q_lora_rank)
+    positions = torch.arange(tokens)
+    cos, sin = full_tests._cos_sin(cfg, positions)
+    meta = _meta_for(tokens, [[1, 2]])
+
+    ref = neuron_model.GlmLoopNeuronIndexer(
+        cfg, torch.float32, tp_group=neuron_model._SingleTPGroup(),
+        world_size=1, rank=0,
+    )
+    load_indexer(ref, 0)
+    ref_cache = torch.zeros(3, 1, 4, cfg.index_head_dim)
+    expected = ref(x, q_resid, cos, sin, positions, meta, ref_cache)
+
+    sync_lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=10)
+    partials = [None, None]
+
+    class _Group:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def all_reduce(self, tensor):
+            with sync_lock:
+                partials[self.rank] = tensor.clone()
+            barrier.wait()
+            out = partials[0] + partials[1]
+            barrier.wait()
+            return out
+
+    modules = []
+    for rank in (0, 1):
+        mod = neuron_model.GlmLoopNeuronIndexer(
+            cfg, torch.float32, tp_group=_Group(rank),
+            world_size=2, rank=rank,
+        )
+        load_indexer(mod, rank)
+        modules.append(mod)
+
+    outputs = [None, None]
+    errors = []
+
+    def run(rank):
+        try:
+            cache = torch.zeros(3, 1, 4, cfg.index_head_dim)
+            outputs[rank] = modules[rank](
+                x, q_resid, cos, sin, positions, meta, cache
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert not errors, errors
+    assert torch.equal(outputs[0], expected)
+    assert torch.equal(outputs[1], expected)
