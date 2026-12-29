@@ -1,0 +1,164 @@
+{
+  "date": "2026-12-29",
+  "model": "Amazon-FMR/Ergo",
+  "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+  "drafter_model": "Amazon-FMR/Ergo-dspark",
+  "instance_type": "trn2.48xlarge",
+  "chips_used": 16,
+  "parallelism": {
+    "tensor_parallel_size": 64,
+    "decode_context_parallel_size": 8,
+    "logical_neuroncore_config": 2
+  },
+  "engine_repository": "https://github.com/Covex-Code/covex-neuron",
+  "commit_sha": "8ae9ec7",
+  "base_main_commit_sha": "169a74480cd99dced2c293064bb36e944a4f0daf",
+  "vllm": "0.32.0",
+  "vllm_neuron": "0.32.0.1.3.0",
+  "neuron_sdk": "2.34",
+  "neuronx_cc": "2.29.16866.0+afdc7c06",
+  "nki": "0.8.0+44686950052.g5b291982",
+  "torch": "2.13.0+cpu",
+  "transformers": "5.17.0",
+  "change": {
+    "summary": "Fix cross-pool free-list corruption in split-pool prefix refresh (hit_first.py, scheduler.py), skip redundant second _prepare_model_input() after composition-change async materialization (neuron_model_runner.py), slim T<=512 MXFP4 CTE prefill (moe.py), and align two stale unit test stubs on main.",
+    "flags": "None (bug fixes and host-prep optimization active automatically on split-pool waiting_order=hit_first / prefix_refresh_s, --async-scheduling composition changes, and VLLM_NEURON_ERGO_MXFP4_CTE_OPT=1 T<=512)"
+  },
+  "status": "internal, unofficial; 498/498 CPU unit tests plus full 64-layer stacked C24 and C32 1-hour zero-error AgentX validation and full greedy accuracy suite on trn2.48xlarge, not a 6-point headline curve promotion",
+  "scorer": "benchmarks/agentx/score.py (--chips 16)",
+  "sanitized_records": {
+    "c24": "2026-12-29-ergo-split-pool-refresh-and-host-prep/c24/profile_export.jsonl",
+    "c32": "2026-12-29-ergo-split-pool-refresh-and-host-prep/c32/profile_export.jsonl"
+  },
+  "unit_tests": {
+    "modules": 15,
+    "passed": 498,
+    "failed": 0,
+    "deselected": 5,
+    "duration_s": 106.36
+  },
+  "dspark_window_record": {
+    "draft_kv_dtype": "bfloat16",
+    "draft_weight_dtype": "bfloat16",
+    "effective_window": 32768,
+    "meets_shipped_window": true,
+    "ring_bytes_per_core": 420188320,
+    "ring_len": 32776,
+    "ring_slots": 32,
+    "shipped_window": 32768
+  },
+  "kv_cache_tokens": 6092643,
+  "kv_cache_dtype": "fp8_e4m3_global_bf16_sliding",
+  "kv_split_pool": {
+    "total_block_ids": 45298,
+    "global_fp8_block_ids": 26298,
+    "sliding_bf16_block_ids": 19000,
+    "host_offload_gib_total": 480.0
+  },
+  "zeroed_mxfp4_blocks": 0,
+  "accuracy": {
+    "gsm8k_reasoning_off": {
+      "correct": 1252,
+      "total": 1319,
+      "accuracy_pct": 94.92,
+      "errors": 0,
+      "truncated": 0,
+      "minutes": 11.0
+    },
+    "needle_in_a_haystack": {
+      "passed": 12,
+      "total": 12,
+      "max_context_tokens": 403046,
+      "repeat_identical": true
+    },
+    "echo": {
+      "pass": true,
+      "echo_30k": 1.0,
+      "echo_128k": 1.0
+    },
+    "tokenizer_mismatches": 0
+  },
+  "full_stack_validation_disclosure": "End-to-end 64-layer C24 and C32 AgentX runs validated these fixes on a stacked opt-in native MXFP4 + split FP8-global/BF16-sliding KV (S=19,000) + 480 GiB async Host RAM offload + BF16 DSpark K=7 server (including opt-in flags from open PR #63 such as VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1 and num_batched_tokens_buckets=[4096]; see companion .md for the full env list). Split-pool free-list invariants and duplicate-prepare elimination are also isolated in dedicated unit tests.",
+  "points": {
+    "c24": {
+      "duration_s": 3629.1,
+      "profiling_requests_ok": 776,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 18,
+      "warmup_requests_error": 33,
+      "peak_concurrent_requests": 28,
+      "requests_per_min": 12.83,
+      "mean_input_tokens": 101104,
+      "mean_output_tokens": 660,
+      "p90_interactivity_tok_s_per_user": 4.802,
+      "mean_interactivity_tok_s_per_user": 7.23,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 3.124,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 6.533,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 5.099,
+      "total_tok_s_per_chip": 1360.0,
+      "output_tok_s_per_chip": 8.816,
+      "input_tok_s": 21618.8,
+      "output_tok_s": 141.05,
+      "ttft_p50_s": 5.09,
+      "ttft_p90_s": 18.3,
+      "e2e_p50_s": 36.22,
+      "e2e_p90_s": 229.1,
+      "itl_p50_ms": 126.2,
+      "itl_p90_ms": 208.234,
+      "total_tokens_per_usd_millions": {
+        "sa": 8.441,
+        "aws_capacity_block": 2.191
+      },
+      "prefix_cache_hit_hbm_pct": 89.5,
+      "prefix_cache_hit_host_offload_pct": 4.3,
+      "prefix_cache_hit_combined_pct": 93.8,
+      "kv_usage_mean_pct": 42.8,
+      "kv_usage_peak_pct": 65.5,
+      "prefill_host_prepare_p50_ms_64k": 3.171,
+      "prefill_host_prepare_p50_ms_262k": 3.799,
+      "prefill_host_prepare_p50_ms_512k": 3.394,
+      "mean_accept_len": 3.07,
+      "preemptions": 0
+    },
+    "c32": {
+      "duration_s": 3625.9,
+      "profiling_requests_ok": 656,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 18,
+      "warmup_requests_error": 49,
+      "peak_concurrent_requests": 36,
+      "requests_per_min": 10.855,
+      "mean_input_tokens": 125057,
+      "mean_output_tokens": 724,
+      "p90_interactivity_tok_s_per_user": 4.058,
+      "mean_interactivity_tok_s_per_user": 6.86,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 2.253,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 5.774,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 3.274,
+      "total_tok_s_per_chip": 1422.3,
+      "output_tok_s_per_chip": 8.189,
+      "input_tok_s": 22625.5,
+      "output_tok_s": 131.03,
+      "ttft_p50_s": 7.86,
+      "ttft_p90_s": 40.78,
+      "e2e_p50_s": 53.71,
+      "e2e_p90_s": 262.19,
+      "itl_p50_ms": 121.88,
+      "itl_p90_ms": 246.439,
+      "total_tokens_per_usd_millions": {
+        "sa": 8.828,
+        "aws_capacity_block": 2.291
+      },
+      "prefix_cache_hit_hbm_pct": 91.7,
+      "prefix_cache_hit_host_offload_pct": 3.4,
+      "prefix_cache_hit_combined_pct": 95.1,
+      "kv_usage_mean_pct": 54.5,
+      "kv_usage_peak_pct": 68.6,
+      "prefill_host_prepare_p50_ms_64k": 3.484,
+      "prefill_host_prepare_p50_ms_262k": 4.046,
+      "prefill_host_prepare_p50_ms_512k": 3.531,
+      "mean_accept_len": 2.73,
+      "preemptions": 0
+    }
+  }
+}
