@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM ModelRegistry entry for MuseGlimmerForConditionalGeneration (the HF architecture)."""
 
-import math
-
 import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
@@ -90,21 +88,6 @@ class MuseGlimmerForConditionalGeneration(nn.Module):
             if buckets
             else None
         )
-
-    @classmethod
-    def get_max_encoder_blocks_per_request(
-        cls, hf_config, encoder_neuron_config
-    ) -> int:
-        from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
-
-        buckets = encoder_neuron_config.num_encoder_input_buckets
-        if not buckets:
-            return 0
-        embeds = max(buckets) // cls.get_vision_token_merge_factor(hf_config)
-        block = get_encoder_cache_block_size(
-            hf_config, encoder_neuron_config.encoder_attention_block_size
-        )
-        return math.ceil(embeds / block)
 
     @classmethod
     def from_configs(
