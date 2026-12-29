@@ -124,8 +124,41 @@ class MuseGlimmerForConditionalGeneration(nn.Module):
             raise ValueError(
                 f"quantization={quantization!r} is not supported; Muse-Glimmer runs BF16"
             )
+        cls._validate_lora(quantization)
         from .model_bf16 import MuseGlimmerForCausalLM
 
         return MuseGlimmerForCausalLM.from_configs(
             hf_config, neuron_config, encoder_neuron_config
         )
+
+    @classmethod
+    def _validate_lora(cls, quantization: str | None) -> None:
+        """Reject LoRA configurations the Muse-Glimmer torch LoRA path cannot serve.
+
+        Per vLLM Neuron's custom-model LoRA guide, LoRA weights must match the
+        bfloat16 activations and the base model must be unquantized BF16.
+        """
+        from vllm.config import get_current_vllm_config
+
+        try:
+            vllm_config = get_current_vllm_config()
+        except Exception:
+            return
+        lora_config = getattr(vllm_config, "lora_config", None)
+        if lora_config is None:
+            return
+        problems = []
+        if quantization not in (None, "bf16"):
+            problems.append(f"neuron_config.quantization is {quantization!r}")
+        dtype = vllm_config.model_config.dtype
+        if dtype != torch.bfloat16:
+            problems.append(f"the model dtype is {dtype}")
+        elif getattr(lora_config, "lora_dtype", torch.bfloat16) != torch.bfloat16:
+            problems.append(f"the LoRA dtype is {lora_config.lora_dtype}")
+        if problems:
+            raise ValueError(
+                "Multi-LoRA on Muse-Glimmer supports only an unquantized bfloat16 "
+                f"model with bfloat16 LoRA weights, but {'; '.join(problems)}. "
+                "Use an unquantized bfloat16 model with --dtype bfloat16 and "
+                "--lora-dtype bfloat16, or disable LoRA."
+            )

@@ -83,6 +83,43 @@ curl http://localhost:8000/v1/chat/completions \
 
 Images and videos go in as OpenAI `image_url` / `video_url` content parts (URLs or base64 data URLs).
 
+### Multi-LoRA serving (vLLM Neuron 0.32+)
+
+Muse-Glimmer declares `SupportsLoRA` and integrates with vLLM Neuron's native
+multi-LoRA framework (`vllm_neuron.vllm.lora`): no model-private loader or
+endpoint is needed. Start the server with the standard vLLM LoRA arguments and
+load adapters at runtime through `/v1/load_lora_adapter`:
+
+```bash
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve /opt/models/Muse-Glimmer-30B \
+    --served-model-name Muse-Glimmer-30B \
+    --tensor-parallel-size 4 \
+    --enable-lora --max-loras 2 --max-lora-rank 16 --lora-dtype bfloat16
+# Add the remaining serving arguments from Usage (buckets, sampling, etc.).
+curl http://localhost:8000/v1/load_lora_adapter -H 'Content-Type: application/json' \
+    -d '{"lora_name": "my-adapter", "lora_path": "/path/to/peft-adapter"}'
+```
+
+Then select `"model": "my-adapter"` in a request, or use `load_inplace: true`
+to reload changed weights into the resident adapter's slot. `/v1/models` lists
+the base model and loaded adapters. `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` is
+for trusted clients only; see vLLM's LoRA documentation.
+
+The text decoder applies each adapter with the per-slot A/B weights supplied by
+the native framework (`adapter_ids`, one slot per token). Prefill uses the
+single-adapter fast path; decode computes dense slot projections and selects
+each token's slot, which keeps the compiled decode graphs within the Neuron
+compiler instruction limit. The model's LoRA math is plain PyTorch; it does not
+use NKI LoRA kernels.
+
+Validated on `trn2.48xlarge` TP=4 BF16 (LNC=2, host sampling, no prefix
+caching) with vLLM Neuron `0.32.0.1.3.0`: startup `--enable-lora` compile,
+runtime load and unload, rank-8 adapter padding under `--max-lora-rank 16`,
+`load_inplace` reload from a new path, base rollback, and concurrent
+base + two-adapter requests (first-token logprobs match sequential requests
+for every slot). On vLLM Neuron `0.29.0.1.2.0` the native multi-LoRA framework
+is not present.
+
 ### Offline inference with the Python API
 
 ```python
@@ -138,6 +175,7 @@ Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py
 | On-device greedy sampling | ✅ |
 | Prefix caching | ❌ on vLLM Neuron 0.29.0.1.2.0 (see Usage) |
 | Model Runner V2 | ❌ (runs on MRv1) |
+| Native multi-LoRA (`--enable-lora`, `/v1/load_lora_adapter`) | ✅ Trn2 TP=4 BF16 on vLLM Neuron 0.32.0.1.3.0 (plain-PyTorch LoRA math; runtime load/unload/load_inplace; mixed base + 2 adapters) |
 
 ## Accuracy
 

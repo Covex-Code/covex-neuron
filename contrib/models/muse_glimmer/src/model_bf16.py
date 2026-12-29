@@ -26,6 +26,8 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import SupportsLoRA
+from vllm.model_executor.models.utils import WeightsMapper
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
@@ -44,6 +46,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import MuseGlimmerTextConfig
+from .lora import lora_contribution
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +210,14 @@ class MuseGlimmerAttention(nn.Module):
         k = torch.ones((1, self.head_dim), dtype=self.dtype, device=device)
         return q, k
 
-    def forward(self, hidden_states, positions, position_embeddings, attn_metadata):
+    def forward(
+        self,
+        hidden_states,
+        positions,
+        position_embeddings,
+        attn_metadata,
+        adapter_ids=None,
+    ):
         md = attn_metadata[self.layer_name]
         is_decode = md["max_query_len"] <= md["decode_token_threshold"]
         if not is_decode and self.world_size > 1:
@@ -215,7 +225,12 @@ class MuseGlimmerAttention(nn.Module):
                 hidden_states, dim=0
             )  # SP shard -> full sequence
         out = self._attention(
-            hidden_states, positions, position_embeddings, md
+            hidden_states,
+            positions,
+            position_embeddings,
+            md,
+            adapter_ids=adapter_ids,
+            is_prefill=not is_decode,
         )  # [T, H], partial over heads
         if self.world_size > 1:
             if is_decode:
@@ -224,7 +239,15 @@ class MuseGlimmerAttention(nn.Module):
                 out = self.tp_group.reduce_scatter(out, dim=0)  # back to SP layout
         return out
 
-    def _attention(self, hidden_states, positions, position_embeddings, md):
+    def _attention(
+        self,
+        hidden_states,
+        positions,
+        position_embeddings,
+        md,
+        adapter_ids=None,
+        is_prefill: bool = True,
+    ):
         """Same math as the validated HF path (MuseGlimmerTextAttention, eager/SDPA), in plain
         PyTorch, for prefill and decode alike. The only difference is where cached K/V live:
         vLLM's paged cache, read through the block table, instead of HF's StaticCache.
@@ -253,6 +276,51 @@ class MuseGlimmerAttention(nn.Module):
         q_gamma, k_gamma = self._qk_gammas(hidden_states.device)
 
         qkv = hidden_states @ self.qkv_proj_weight
+        lora_qkv_B = getattr(self, "lora_qkv_B", None)
+        if lora_qkv_B is not None and adapter_ids is not None:
+            q_size, kv_size = self.q_size, self.kv_size
+            d_q = lora_contribution(
+                hidden_states,
+                getattr(self, "lora_q_A", None),
+                lora_qkv_B[:, :, :q_size],
+                adapter_ids,
+                is_prefill=is_prefill,
+            )
+            d_k = lora_contribution(
+                hidden_states,
+                getattr(self, "lora_k_A", None),
+                lora_qkv_B[:, :, q_size : q_size + kv_size],
+                adapter_ids,
+                is_prefill=is_prefill,
+            )
+            d_v = lora_contribution(
+                hidden_states,
+                getattr(self, "lora_v_A", None),
+                lora_qkv_B[:, :, q_size + kv_size :],
+                adapter_ids,
+                is_prefill=is_prefill,
+            )
+            if d_q is not None:
+                qkv = torch.cat(
+                    [qkv[:, :q_size] + d_q, qkv[:, q_size:]], dim=-1
+                )
+            if d_k is not None:
+                qkv = torch.cat(
+                    [
+                        qkv[:, :q_size],
+                        qkv[:, q_size : q_size + kv_size] + d_k,
+                        qkv[:, q_size + kv_size :],
+                    ],
+                    dim=-1,
+                )
+            if d_v is not None:
+                qkv = torch.cat(
+                    [
+                        qkv[:, : q_size + kv_size],
+                        qkv[:, q_size + kv_size :] + d_v,
+                    ],
+                    dim=-1,
+                )
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
         q = (_rms(q.view(tokens, nq, D), self.eps) * q_gamma.float().view(1, 1, -1)).to(
             self.dtype
@@ -323,13 +391,28 @@ class MuseGlimmerAttention(nn.Module):
             self.dtype
         )  # [B, nq, S, D]
 
-        gate = (
-            torch.sigmoid(hidden_states @ self.gate_proj_weight)
-            .view(B, S, nq, D)
-            .permute(0, 2, 1, 3)
+        gate_logits = hidden_states @ self.gate_proj_weight
+        gate_lora = lora_contribution(
+            hidden_states,
+            getattr(self, "lora_gate_A", None),
+            getattr(self, "lora_gate_B", None),
+            adapter_ids,
+            is_prefill=is_prefill,
         )
+        if gate_lora is not None:
+            gate_logits = gate_logits + gate_lora
+        gate = torch.sigmoid(gate_logits).view(B, S, nq, D).permute(0, 2, 1, 3)
         attn = (attn * gate.to(attn.dtype)).permute(0, 2, 1, 3).reshape(tokens, nq * D)
         out = attn @ self.o_proj_weight
+        out_lora = lora_contribution(
+            attn,
+            getattr(self, "lora_o_A", None),
+            getattr(self, "lora_o_B", None),
+            adapter_ids,
+            is_prefill=is_prefill,
+        )
+        if out_lora is not None:
+            out = out + out_lora
 
         self._write_kv(
             k.transpose(0, 1), v.transpose(0, 1), slot_mapping, bs
@@ -392,14 +475,41 @@ class MuseGlimmerMLP(nn.Module):
             ),
         )
 
-    def forward(self, x, is_prefill: bool):
+    def forward(self, x, is_prefill: bool, adapter_ids=None):
         if is_prefill and self.world_size > 1:
             x = self.tp_group.all_gather(x, dim=0)
         # HF MuseGlimmerTextMLP: down(silu(gate(x)) * up(x))
-        out = (
-            torch.nn.functional.silu(x @ self.gate_proj_weight)
-            * (x @ self.up_proj_weight)
-        ) @ self.down_proj_weight
+        gate = x @ self.gate_proj_weight
+        up = x @ self.up_proj_weight
+        gate_lora = lora_contribution(
+            x,
+            getattr(self, "lora_gate_A", None),
+            getattr(self, "lora_gate_B", None),
+            adapter_ids,
+            is_prefill=is_prefill,
+        )
+        if gate_lora is not None:
+            gate = gate + gate_lora
+        up_lora = lora_contribution(
+            x,
+            getattr(self, "lora_up_A", None),
+            getattr(self, "lora_up_B", None),
+            adapter_ids,
+            is_prefill=is_prefill,
+        )
+        if up_lora is not None:
+            up = up + up_lora
+        hidden = torch.nn.functional.silu(gate) * up
+        out = hidden @ self.down_proj_weight
+        down_lora = lora_contribution(
+            hidden,
+            getattr(self, "lora_down_A", None),
+            getattr(self, "lora_down_B", None),
+            adapter_ids,
+            is_prefill=is_prefill,
+        )
+        if down_lora is not None:
+            out = out + down_lora
         if self.world_size > 1:
             if is_prefill:
                 out = self.tp_group.reduce_scatter(out, dim=0)
@@ -423,7 +533,13 @@ class MuseGlimmerDecoderLayer(nn.Module):
         self.mlp = MuseGlimmerMLP(config)
 
     def forward(
-        self, hidden_states, positions, position_embeddings, attn_metadata, is_prefill
+        self,
+        hidden_states,
+        positions,
+        position_embeddings,
+        attn_metadata,
+        is_prefill,
+        adapter_ids=None,
     ):
         residual = hidden_states
         x = self.self_attn(
@@ -431,11 +547,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
             positions,
             position_embeddings,
             attn_metadata,
+            adapter_ids=adapter_ids,
         )
         hidden_states = residual + self.post_attention_layernorm(x)
         residual = hidden_states
         x = self.mlp(
-            self.pre_feedforward_layernorm(hidden_states), is_prefill=is_prefill
+            self.pre_feedforward_layernorm(hidden_states),
+            is_prefill=is_prefill,
+            adapter_ids=adapter_ids,
         )
         return residual + self.post_feedforward_layernorm(x)
 
@@ -482,6 +601,7 @@ class MuseGlimmerTextModel(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        adapter_ids=None,
     ):
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
@@ -509,15 +629,39 @@ class MuseGlimmerTextModel(nn.Module):
             )
         pos_emb = self.rotary_emb(positions, device=h.device, dtype=h.dtype)
         for layer in self.layers:
-            h = layer(h, positions, pos_emb, attn_metadata, is_prefill)
+            h = layer(
+                h, positions, pos_emb, attn_metadata, is_prefill, adapter_ids
+            )
         h = self.norm(h)
         if sp and self.world_size > 1:
             h = self.tp_group.all_gather(h, dim=0)
         return h
 
 
-class MuseGlimmerForCausalLM(nn.Module):
+class MuseGlimmerForCausalLM(nn.Module, SupportsLoRA):
     """Muse-Glimmer for vLLM Neuron: text decoder + (optional) vision encoder for images."""
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    }
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "language_model.": "model.",
+        }
+    )
+
+    def get_lora_layout(self) -> tuple[str, ...]:
+        # qkv_proj is fused into one weight; gate_proj_weight exists on both
+        # self_attn (attention output gate) and mlp (SwiGLU gate), and the
+        # suffix match in lora_plan picks up both modules.
+        return (
+            "qkv_proj_weight",
+            "gate_proj_weight",
+            "o_proj_weight",
+            "up_proj_weight",
+            "down_proj_weight",
+        )
 
     def __init__(
         self, config: MuseGlimmerTextConfig, hf_config=None, encoder_neuron_config=None
@@ -593,6 +737,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        adapter_ids=None,
         **kwargs,
     ):
         if spec_decode_metadata is not None:
@@ -617,6 +762,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             encoder_embedding_buffer=encoder_embedding_buffer,
             encoder_block_ids=encoder_block_ids,
             encoder_positions=encoder_positions,
+            adapter_ids=adapter_ids,
         )
         if (
             not is_prefill
