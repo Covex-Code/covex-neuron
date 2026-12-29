@@ -189,6 +189,24 @@ def test_mxfp8_read_dequantized_and_qkv_a_loader_slicing():
     assert torch.allclose(pair, torch.cat((expected_q, expected_kv), dim=0), atol=1e-5)
 
 
+def test_dequant_and_plain_loader_column_slicing():
+    torch.manual_seed(13)
+    weight = torch.randn(6, 64).to(torch.float8_e4m3fn)
+    scale = torch.randint(125, 130, (6, 2), dtype=torch.uint8)
+    dequant = neuron_weights.dequant_loader(
+        torch.float32, cols_fn=lambda r: (r * 32, (r + 1) * 32)
+    )
+    got = dequant.transform([weight, scale], 1)
+    expected = loader_mod.dequantize_mxfp8_weight(weight, scale)[:, 32:64]
+    assert torch.allclose(got, expected, atol=1e-5)
+
+    plain = torch.randn(6, 64)
+    plain_loader = neuron_weights.plain_loader(
+        torch.float32, cols_fn=lambda r: (r * 16, (r + 1) * 16)
+    )
+    assert torch.equal(plain_loader.transform([plain], 2), plain[:, 32:48])
+
+
 def test_factory_dispatches_neuron_runtime_and_validates_engine(monkeypatch):
     neuron_config = types.SimpleNamespace(
         on_device_sampling_config=None, max_logprobs=0
