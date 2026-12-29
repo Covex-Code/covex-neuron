@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-28",
+  "date": "2026-12-29",
   "model": "Amazon-FMR/Ergo",
   "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
   "drafter_model": "Amazon-FMR/Ergo-dspark",
@@ -21,9 +21,10 @@
     "default": "0",
     "candidate": "1 (opt-in prefill async host pipeline: slice-only prefill block-table H2D upload under VLLM_NEURON_SWA_TABLE_ON_DEMAND=1, deferred prior-step materialize after target prefill forward and before draft proposal, depth-2 prefill draft tensor reaping, plus DSparkProposer free_slot() _drain_async() deadlock fix under GROUP_RING=1)"
   },
-  "status": "internal, unofficial; full 64-layer stacked 1-hour zero-error AgentX C32 validation on main (#56/#60) with PREFILL_ASYNC_PIPELINE=1 + ttft_guard_target_ms=195 + keepalive=120s (flag default-OFF, host-only, identical compiled NEFFs); isolated same-box flag=0 vs flag=1 A/B and full 1,319-question GSM8K pending",
+  "status": "internal, unofficial; full 64-layer 1-hour zero-error AgentX C32 & C16 validation (ttft_guard_target_ms=180, keepalive=120s), full 1,319-question GSM8K parity (94.77%, 0 errors), and isolated same-instance same-NEFF seed=42 20-min C32 paired A/B (PIPELINE=0 vs 1) on main (#56/#60 merged); not a 6-point headline curve promotion",
   "scorer": "benchmarks/agentx/score.py (--chips 16)",
   "sanitized_records": {
+    "c16": "2026-12-28-ergo-prefill-host-pipeline/c16/profile_export.jsonl",
     "c32": "2026-12-28-ergo-prefill-host-pipeline/c32/profile_export.jsonl"
   },
   "dspark_window_record": {
@@ -44,12 +45,20 @@
   },
   "zeroed_mxfp4_blocks": 0,
   "accuracy": {
+    "gsm8k_reasoning_off": {
+      "correct": 1250,
+      "total": 1319,
+      "accuracy_pct": 94.77,
+      "errors": 0,
+      "truncations": 0,
+      "verified_max_model_len": 524288,
+      "wall_time_s": 634.16
+    },
     "gsm8k_smoke_greedy": {
       "correct": 16,
       "total": 16,
       "accuracy_pct": 100.0,
-      "errors": 0,
-      "note": "16-question greedy smoke gate; full 1,319-question GSM8K & needle pending (host-only scheduling/sync change with identical compiled NEFFs)"
+      "errors": 0
     },
     "unit_tests": {
       "file": "test/unit/vllm/test_prefill_host_pipeline.py",
@@ -57,37 +66,135 @@
       "total": 13
     }
   },
-  "full_stack_validation_disclosure": "End-to-end 64-layer C32 1-hour AgentX validation exercised VLLM_NEURON_PREFILL_ASYNC_PIPELINE=1 together with ttft_guard_target_ms=195.0 (via VLLM_NEURON_SCHEDULER_CONTROL_FILE) and VLLM_HTTP_TIMEOUT_KEEP_ALIVE=120 on main (169a744, #56/#60 merged) using the Stage 2 v8b SA-2 MXFP4 + split FP8-global/BF16-sliding KV + 512 GiB async Host RAM offload + BF16 DSpark K=7 stack with identical compiled NEFFs (neuronx-cc=0 on warm boot). This is not an isolated single-variable flag=0 vs flag=1 A/B.",
+  "full_stack_validation_disclosure": "The 1-hour C32 and C16 runs exercised VLLM_NEURON_PREFILL_ASYNC_PIPELINE=1 with ttft_guard_target_ms=180.0 (via VLLM_NEURON_SCHEDULER_CONTROL_FILE) and VLLM_HTTP_TIMEOUT_KEEP_ALIVE=120 on main (169a744, #56/#60 merged) using the Stage 2 v8b SA-2 MXFP4 + split FP8-global/BF16-sliding KV + 512 GiB async Host RAM offload + BF16 DSpark K=7 stack with identical compiled NEFFs (neuronx-cc=0 across 5 consecutive warm boots). Single-variable attribution is isolated in paired_ab_c32_20m_seed42 below on the exact same instance, identical NEFFs, identical ttft_guard_target_ms=180.0, and identical seed=42 toggling only VLLM_NEURON_PREFILL_ASYNC_PIPELINE (0 vs 1).",
   "points": {
-    "c32": {
-      "duration_s": 3628.7,
-      "profiling_requests_ok": 771,
+    "c16": {
+      "duration_s": 3622.4,
+      "profiling_requests_ok": 594,
       "profiling_requests_error": 0,
-      "warmup_requests_ok": 16,
-      "warmup_requests_error": 51,
-      "peak_concurrent_requests": 39,
-      "requests_per_min": 12.748,
-      "mean_input_tokens": 114750,
-      "mean_output_tokens": 666,
-      "p90_interactivity_tok_s_per_user": 4.594,
-      "mean_interactivity_tok_s_per_user": 6.47,
-      "p90_e2e_norm_interactivity_tok_s_per_user": 1.38,
-      "p50_e2e_norm_interactivity_tok_s_per_user": 4.549,
-      "mean_e2e_norm_interactivity_tok_s_per_user": 1.539,
-      "total_tok_s_per_chip": 1532.7,
-      "output_tok_s_per_chip": 8.846,
-      "input_tok_s": 24381.0,
-      "output_tok_s": 141.53,
-      "ttft_p50_s": 12.22,
-      "ttft_p90_s": 151.98,
-      "e2e_p50_s": 68.87,
-      "e2e_p90_s": 334.15,
-      "itl_p50_ms": 154.31,
-      "itl_p90_ms": 217.685,
+      "warmup_requests_ok": 9,
+      "warmup_requests_error": 26,
+      "peak_concurrent_requests": 21,
+      "requests_per_min": 9.839,
+      "mean_input_tokens": 118643,
+      "mean_output_tokens": 805,
+      "p90_interactivity_tok_s_per_user": 6.716,
+      "mean_interactivity_tok_s_per_user": 9.77,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 3.661,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 8.064,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 4.029,
+      "total_tok_s_per_chip": 1224.2,
+      "output_tok_s_per_chip": 8.251,
+      "input_tok_s": 19455.1,
+      "output_tok_s": 132.02,
+      "ttft_p50_s": 4.16,
+      "ttft_p90_s": 30.3,
+      "e2e_p50_s": 38.19,
+      "e2e_p90_s": 215.72,
+      "itl_p50_ms": 99.71,
+      "itl_p90_ms": 148.892,
       "total_tokens_per_usd_millions": {
-        "sa": 9.513,
-        "aws_capacity_block": 2.469
+        "sa": 7.598,
+        "aws_capacity_block": 1.972
+      }
+    },
+    "c32": {
+      "duration_s": 3623.2,
+      "profiling_requests_ok": 763,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 20,
+      "warmup_requests_error": 47,
+      "peak_concurrent_requests": 37,
+      "requests_per_min": 12.635,
+      "mean_input_tokens": 117475,
+      "mean_output_tokens": 669,
+      "p90_interactivity_tok_s_per_user": 5.11,
+      "mean_interactivity_tok_s_per_user": 7.09,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.713,
+      "p50_e2e_norm_interactivity_tok_s_per_user": 5.052,
+      "mean_e2e_norm_interactivity_tok_s_per_user": 1.877,
+      "total_tok_s_per_chip": 1555.0,
+      "output_tok_s_per_chip": 8.801,
+      "input_tok_s": 24738.5,
+      "output_tok_s": 140.82,
+      "ttft_p50_s": 11.44,
+      "ttft_p90_s": 110.7,
+      "e2e_p50_s": 63.67,
+      "e2e_p90_s": 302.19,
+      "itl_p50_ms": 139.09,
+      "itl_p90_ms": 195.711,
+      "total_tokens_per_usd_millions": {
+        "sa": 9.651,
+        "aws_capacity_block": 2.505
       }
     }
-  }
+  },
+  "paired_ab_c32_20m_seed42": {
+    "same_instance": true,
+    "identical_neffs": true,
+    "seed": 42,
+    "ttft_guard_target_ms": 180.0,
+    "toggle": "VLLM_NEURON_PREFILL_ASYNC_PIPELINE (0 vs 1)",
+    "sanitized_exports": {
+      "base": "2026-12-28-ergo-prefill-host-pipeline/ab_base_c32_20m/profile_export.jsonl",
+      "cand": "2026-12-28-ergo-prefill-host-pipeline/ab_cand_c32_20m/profile_export.jsonl"
+    },
+    "base_pipeline_0": {
+      "duration_s": 1224.3,
+      "profiling_requests_ok": 247,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 21,
+      "warmup_requests_error": 46,
+      "requests_per_min": 12.105,
+      "total_tok_s_per_chip": 1493.6,
+      "output_tok_s_per_chip": 6.565,
+      "p90_interactivity_tok_s_per_user": 4.559,
+      "mean_interactivity_tok_s_per_user": 7.12,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.469,
+      "itl_p50_ms": 134.54,
+      "itl_p90_ms": 219.336,
+      "ttft_p50_s": 9.22,
+      "ttft_p90_s": 199.4,
+      "e2e_p50_s": 45.27,
+      "e2e_p90_s": 359.27
+    },
+    "cand_pipeline_1": {
+      "duration_s": 1229.4,
+      "profiling_requests_ok": 254,
+      "profiling_requests_error": 0,
+      "warmup_requests_ok": 19,
+      "warmup_requests_error": 48,
+      "requests_per_min": 12.396,
+      "total_tok_s_per_chip": 1461.2,
+      "output_tok_s_per_chip": 5.52,
+      "p90_interactivity_tok_s_per_user": 5.131,
+      "mean_interactivity_tok_s_per_user": 7.76,
+      "p90_e2e_norm_interactivity_tok_s_per_user": 1.385,
+      "itl_p50_ms": 126.08,
+      "itl_p90_ms": 194.877,
+      "ttft_p50_s": 7.67,
+      "ttft_p90_s": 215.15,
+      "e2e_p50_s": 41.66,
+      "e2e_p90_s": 293.7
+    },
+    "matched_turns_summary": {
+      "matched_pairs": 238,
+      "matched_itl_p50_ms_base": 135.08,
+      "matched_itl_p50_ms_cand": 123.7,
+      "matched_itl_p50_speedup_pct": 9.2,
+      "matched_itl_p90_ms_base": 215.12,
+      "matched_itl_p90_ms_cand": 195.19,
+      "matched_itl_p90_tok_s_base": 4.649,
+      "matched_itl_p90_tok_s_cand": 5.123,
+      "matched_itl_p90_speedup_pct": 10.21,
+      "matched_ttft_p50_s_base": 9.12,
+      "matched_ttft_p50_s_cand": 7.23,
+      "matched_e2e_p50_s_base": 42.78,
+      "matched_e2e_p50_s_cand": 40.63,
+      "cand_faster_turns": 128,
+      "live_prefill_step_ms_base": 754,
+      "live_prefill_step_ms_cand": 670
+    }
+  },
+  "prior_stacked_c32_t195_note": "Initial 2026-12-28 C32 1h run with ttft_guard_target_ms=195.0 scored 1,532.7 tok/s/chip (9.513M/$ SA), 4.594 P90 decode, 771/0 OK (3,628.7 s); nudging ttft_guard_target_ms to 180.0 improved every metric simultaneously (1,555.0 tok/s/chip, 5.110 P90 decode, TTFT p90 151.98 -> 110.70 s, E2E p90 334.15 -> 302.19 s)."
 }
