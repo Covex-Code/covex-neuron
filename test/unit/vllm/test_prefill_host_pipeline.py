@@ -617,3 +617,12 @@ def test_dspark_free_slot_drains_async_before_ring_clear(prefix_cache_on):
     assert slot == 4
     assert events == ["drain_async", "free_slot:4"]
 
+
+def test_dspark_drain_async_safe_without_init_attr():
+    """Mock subclasses that bypass DSparkProposer.__init__() must not raise AttributeError."""
+    from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer
+
+    prop = DSparkProposer.__new__(DSparkProposer)
+    prop._drain_async()  # no _async_drain_fn attribute -> safe no-op
+
+
