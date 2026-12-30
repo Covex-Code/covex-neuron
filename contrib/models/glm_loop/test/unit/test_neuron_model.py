@@ -577,6 +577,48 @@ def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
     assert torch.allclose(dec, full[19:20], atol=3e-4, rtol=3e-4)
 
 
+def test_prefix_cache_restored_suffix_matches_full_prefill():
+    cfg = _tiny_cfg()
+    assert cfg.index_topk == 8
+    state = full_tests._make_full_state(cfg, seed=79)
+    tokens = 20
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0] * 2)
+    positions = torch.arange(tokens)
+    block_table = [[1, 2, 3, 4, 5]]
+
+    full_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    full_model._load_from_tensor_map(state)
+    full_model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    meta = _meta_for(tokens, block_table)
+    full = full_model(ids, positions, attn_metadata=_metadata(cfg, meta))
+
+    # Fill the caches for positions 0..10 (the cached prefix), then restore a
+    # fresh model (as a prefix-cache hit does) and only prefill the suffix
+    # positions 11..19. Cached blocks carry both MLA and indexer keys.
+    prefix_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    prefix_model._load_from_tensor_map(state)
+    prefix_caches = _make_caches(cfg, num_blocks=6)
+    prefix_model.bind_kv_cache(prefix_caches)
+    prefix_model(
+        ids[:11],
+        positions[:11],
+        attn_metadata=_metadata(cfg, _meta_chunk(0, 11, block_table)),
+    )
+    restored_caches = {
+        name: [cache.clone() for cache in caches]
+        for name, caches in prefix_caches.items()
+    }
+    suffix_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    suffix_model._load_from_tensor_map(state)
+    suffix_model.bind_kv_cache(restored_caches)
+    out = suffix_model(
+        ids[11:],
+        positions[11:],
+        attn_metadata=_metadata(cfg, _meta_chunk(11, 9, block_table)),
+    )
+    assert torch.allclose(out, full[11:], atol=3e-4, rtol=3e-4)
+
+
 def test_fp8_kv_cache_path_and_clamp():
     cfg = _tiny_cfg()
     state = full_tests._make_full_state(cfg, seed=61)
