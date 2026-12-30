@@ -15,15 +15,15 @@
 
 Four targeted reliability and host-prep fixes (no new environment flags):
 
-1. **Prevent silent cross-pool free-list corruption under `VLLM_NEURON_KV_SPLIT_POOL=1` (`vllm_neuron/vllm/hit_first.py`, `vllm_neuron/vllm/scheduler.py`):**
+1. **Prevent silent cross-pool free-list corruption under `VLLM_NEURON_KV_SPLIT_POOL=1` (`vllm_neuron/vllm/core/hit_first.py`, `vllm_neuron/vllm/core/scheduler.py`):**
    - `KVCacheBlock` has no `.pool` attribute, so `getattr(block, "pool", None) in (None, pool)` in `move_hit_blocks_to_mru()` previously matched blocks from *both* `global_pool` and `sliding_pool`. Whenever `waiting_order=hit_first` (`_protect_hit_paths`) or `prefix_refresh_s` (`_refresh_waiting_prefixes`) ran with split KV pools enabled, free sliding-window blocks were unlinked from `sliding_pool.free_block_queue` (without updating `sliding_pool.num_free_blocks`) and spliced onto `global_pool.free_block_queue`.
    - Fix: resolve each KV group's owning `BlockPool` via `group_pools` (`[sub.block_pool for sub in coordinator.single_type_managers]`) and verify ownership via `owner.blocks[block_id] is block` (defensively blocking cross-pool splicing even if `group_pools` is omitted). Both pools refresh their own MRU free queues cleanly, and `_protect_hit_paths` tracks `sliding_pool.free_block_queue.num_free_blocks` in its change stamp.
-2. **Skip duplicate `_prepare_model_input()` after composition-change async materialization (`vllm_neuron/worker/neuron_model_runner.py`):**
-   - On batch-composition-change steps under `--async-scheduling`, `execute_model()` already materializes the previous async output before the first `_prepare_model_input()`. Checking `self._async_output_materialized_this_step` in the `swap_declined` fallback prevents re-running `_prepare_model_input()` a second time, running only `_apply_async_fallback_token_fixup()` instead, and avoids materializing/re-prepping pure-prefill steps with no decode rows.
+2. **Skip duplicate `_prepare_model_input()` after composition-change async materialization (`vllm_neuron/vllm/worker/neuron_model_runner.py`):**
+   - On batch-composition-change steps under `--async-scheduling`, `execute_model()` already materializes the previous async output before the first `_prepare_model_input()`. Checking `self._async_output_materialized_this_step` in the `swap_declined` fallback prevents re-running `_prepare_model_input()` a second time, running only `_apply_async_fallback_token_fixup()` instead. For non-materialized `swap_declined` steps (such as non-spec `_use_async_reorder()` decode-to-prefill transitions), `_materialize_pending_async_output()` still drains the pending output while pure-prefill rows skip the redundant `_prepare_model_input()`.
 3. **Slim `T <= 512` MXFP4 CTE prefill (`contrib/models/ergo/src/moe.py`):**
-   - Pass `max_block_tiles=2 if x.shape[0] <= 512 else 4` to `ergo_moe_cte_mx_opt_kernel` so `T <= 512` tail chunks omit the unreachable `B=512` loop.
-4. **Align two stale unit test stubs on `main` (`test/unit/worker/test_kv_cache_dtype_skip_layers.py`, `test/unit/worker/test_spec_prep_cache.py`):**
-   - Mock `nmr.make_input_batch` (restoring 8 `test_split_kv_pool.py` tests) and initialize `_SpyDSpark._prefix_cache_on = False` (restoring 2 `test_spec_prep_cache.py` tests).
+   - Pass `max_block_tiles=2 if x.shape[0] <= 512 else 4` to `ergo_moe_cte_mx_opt_kernel` so `T <= 512` tail chunks omit the `B=512` loop (unreachable for `T <= 256` and rarely hit at `T = 512`, where two `B=256` tiles remain exact).
+4. **Align two stale unit test stubs on `main` (`test/unit/vllm/test_kv_cache_dtype_skip_layers.py`, `test/unit/vllm/test_spec_prep_cache.py`):**
+   - Mock `nmr.make_input_batch` (restoring 8 `test/unit/vllm/test_split_kv_pool.py` tests) and initialize `_SpyDSpark._prefix_cache_on = False` and `_SpyDSpark._async_drain_fn = None` (restoring 2 `test/unit/vllm/test_spec_prep_cache.py` tests).
 
 ## 1. Full 64-Layer End-to-End Serving Validation (`C24` & `C32`, 1h Zero-Error AgentX)
 
@@ -118,6 +118,6 @@ agentx profile --url http://localhost:8000 --endpoint /v1/chat/completions --mod
   - **Tokenizer parity:** `0 / 307` mismatches.
 - **CPU Unit Test Suite (Trn2 Neuron venv, 15 test modules):**
   - **`498 passed, 0 failed`** (`5` deselected, `106.36 s`), including:
-    - `test_move_hit_blocks_to_mru_split_pool_no_cross_pool_corruption` (`test/unit/vllm/test_hit_first.py`): verifies both `global_pool` and `sliding_pool` maintain exact `num_free_blocks` and disjoint free-queue membership across MRU refreshes, plus defensive rejection of foreign blocks when `group_pools` is omitted.
-    - `test_execute_model_skips_duplicate_prepare_after_composition_materialize` (`test/unit/worker/test_spec_prep_cache.py`): verifies `_prepare_model_input()` is called once (not twice) when composition-change async materialization already ran, while `_apply_async_fallback_token_fixup()` still executes.
-    - All 8 restored `test/unit/worker/test_split_kv_pool.py` tests and all `test/unit/worker/test_spec_prep_cache.py` tests.
+    - `test_move_hit_blocks_to_mru_split_pool_no_cross_pool_corruption` (`test/unit/core/test_scheduler_hit_first.py`): verifies both `global_pool` and `sliding_pool` maintain exact `num_free_blocks` and disjoint free-queue membership across MRU refreshes, plus defensive rejection of foreign blocks when `group_pools` is omitted.
+    - `test_execute_model_skips_duplicate_prepare_after_composition_materialize` and `test_execute_model_async_reorder_pure_prefill_drains_without_reprep` (`test/unit/vllm/test_spec_prep_cache.py`): verifies `_prepare_model_input()` is called once (not twice) when composition-change async materialization already ran while `_apply_async_fallback_token_fixup()` still executes, and verifies `_use_async_reorder()` decode-to-prefill steps still drain the pending decode output without re-prepping.
+    - All 8 restored `test/unit/vllm/test_split_kv_pool.py` tests and all `test/unit/vllm/test_spec_prep_cache.py` tests.

@@ -8425,38 +8425,39 @@ class NeuronModelRunner(
                     input_ids = self._apply_async_fallback_token_fixup(
                         input_ids, scheduler_output
                     )
-                elif any(
-                    self._is_decode_row(r)
-                    for r in range(self.input_batch.num_reqs)
-                ) and self._materialize_pending_async_output(
+                elif self._materialize_pending_async_output(
                     "async future shape/dtype mismatch"
                 ):
-                    # Re-prep after materializing stale async output. The batch
-                    # composition is unchanged from the first _prepare_model_input
-                    # above (only token *values* were refreshed), so the cross-DP
-                    # padding decision is identical — reuse it instead of issuing
-                    # a SECOND _get_dp_padding all-reduce. A second host reduce
-                    # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
-                    # desyncs the DP ranks' two collective streams, deadlocking
-                    # cross-DP EP under DI (one rank stuck in the host reduce while
-                    # peers are in the device EP collective).
-                    (
-                        input_ids,
-                        positions,
-                        logits_indices,
-                        attn_metadata,
-                        spec_decode_metadata,
-                        rotary_position_ids,
-                        mm_kwargs,
-                    ) = self._prepare_model_input(
-                        scheduler_output, reuse_dp_padding=True
-                    )
+                    if any(
+                        self._is_decode_row(r)
+                        for r in range(self.input_batch.num_reqs)
+                    ):
+                        # Re-prep after materializing stale async output. The batch
+                        # composition is unchanged from the first _prepare_model_input
+                        # above (only token *values* were refreshed), so the cross-DP
+                        # padding decision is identical — reuse it instead of issuing
+                        # a SECOND _get_dp_padding all-reduce. A second host reduce
+                        # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
+                        # desyncs the DP ranks' two collective streams, deadlocking
+                        # cross-DP EP under DI (one rank stuck in the host reduce while
+                        # peers are in the device EP collective).
+                        (
+                            input_ids,
+                            positions,
+                            logits_indices,
+                            attn_metadata,
+                            spec_decode_metadata,
+                            rotary_position_ids,
+                            mm_kwargs,
+                        ) = self._prepare_model_input(
+                            scheduler_output, reuse_dp_padding=True
+                        )
 
-                    # The re-prep above refreshes token *values* only where
-                    # this rank's write cursor reached; off-rank cursors lag.
-                    input_ids = self._apply_async_fallback_token_fixup(
-                        input_ids, scheduler_output
-                    )
+                        # The re-prep above refreshes token *values* only where
+                        # this rank's write cursor reached; off-rank cursors lag.
+                        input_ids = self._apply_async_fallback_token_fixup(
+                            input_ids, scheduler_output
+                        )
 
             # Populate spec_decode_metadata.draft_token_ids from the previous
             # step's draft NEFF output. The draft NEFF emits a separate
