@@ -516,6 +516,45 @@ def test_sparse_context_path_matches_dense_path(monkeypatch):
     assert torch.allclose(sparse, dense, atol=3e-4, rtol=3e-4)
 
 
+def test_padded_block_table_and_nan_cache_rows(monkeypatch):
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=89)
+    tokens = 11
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0, 2])
+    positions = torch.arange(tokens)
+    clean_meta = _meta_for(tokens, [[1, 2, 3]])
+    padded_meta = _meta_for(tokens, [[1, 2, 3, -1, -1]])
+
+    clean_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    clean_model._load_from_tensor_map(state)
+    clean_model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    clean = clean_model(
+        ids, positions, attn_metadata=_metadata(cfg, clean_meta)
+    )
+
+    def dirty_model():
+        model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+        model._load_from_tensor_map(state)
+        caches = _make_caches(cfg, num_blocks=6)
+        for entries in caches.values():
+            entries[0].fill_(float("nan"))
+        model.bind_kv_cache(caches)
+        return model
+
+    dense = dirty_model()(
+        ids, positions, attn_metadata=_metadata(cfg, padded_meta)
+    )
+    assert torch.isfinite(dense).all()
+    assert torch.allclose(dense, clean, atol=3e-4, rtol=3e-4)
+
+    monkeypatch.setattr(neuron_model, "_prefer_sparse_context", lambda s, d: True)
+    sparse = dirty_model()(
+        ids, positions, attn_metadata=_metadata(cfg, padded_meta)
+    )
+    assert torch.isfinite(sparse).all()
+    assert torch.allclose(sparse, clean, atol=3e-4, rtol=3e-4)
+
+
 def test_absorbed_sparse_attention_matches_explicit_expansion():
     cfg = _tiny_cfg()
     state = full_tests._make_full_state(cfg, seed=71)

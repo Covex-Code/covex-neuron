@@ -358,11 +358,24 @@ def _write_cache(cache: torch.Tensor, values: torch.Tensor, meta: dict) -> None:
         )
 
 
+def _safe_block_table(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
+    """Clamp block ids to the cache's block range.
+
+    Runner block tables pad unused/trimmed slots with ``-1``. Negative ids are
+    valid for eager advanced indexing (wrap to the last block) but become
+    out-of-range indices in the lowered ``index_select`` / indirect DMA and
+    wedge the NEFF queue (``nrta status=1006``). Clamped cells are masked by
+    the request/causal masks.
+    """
+    num_blocks = cache.shape[0]
+    return block_table.to(torch.long).clamp(0, max(num_blocks - 1, 0))
+
+
 def _gather_cache(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
     b, nb = block_table.shape
     block_size = cache.shape[2]
     width = cache.shape[-1]
-    blocks = block_table.to(torch.long)
+    blocks = _safe_block_table(cache, block_table)
     row_ids = (
         blocks.unsqueeze(-1) * block_size
         + torch.arange(block_size, device=blocks.device).view(1, 1, block_size)
@@ -458,7 +471,7 @@ def _gather_selected_bank(
     ctx_pos = safe % s
     # Leading-dim index_select on flat cache rows keeps this lowering to the
     # compact gather op (no multi-index advanced indexing).
-    table = block_table.to(torch.long).reshape(-1)
+    table = _safe_block_table(cache, block_table).reshape(-1)
     block_ids = table.index_select(
         0, (req_idx * nb + ctx_pos // block_size).reshape(-1)
     ).reshape_as(ctx_pos)
@@ -491,7 +504,7 @@ def _gather_window_bank(
     win_pos = positions.to(torch.int64).unsqueeze(1) + offsets.unsqueeze(0)
     valid = (win_pos >= 0) & (win_pos < s)
     safe = win_pos.clamp(0, s - 1)
-    table = block_table.to(torch.long).reshape(-1)
+    table = _safe_block_table(cache, block_table).reshape(-1)
     req = req_idx.to(torch.long).unsqueeze(1)
     block_ids = table.index_select(
         0, (req * nb + safe // block_size).reshape(-1)
@@ -938,7 +951,9 @@ class GlmLoopNeuronIndexer(nn.Module):
             block_end = min(nb, block_start + chunk_blocks)
             chunk_nb = block_end - block_start
             chunk_len = chunk_nb * block_size
-            blocks = block_table[:, block_start:block_end]
+            blocks = _safe_block_table(
+                cache, block_table[:, block_start:block_end]
+            )
             if cache.dtype in _FP8_CACHE_DTYPES:
                 k_chunk = (
                     cache.view(torch.uint8)[blocks]
@@ -1105,6 +1120,9 @@ class GlmLoopNeuronMLA(nn.Module):
         (one matmul at TP64 where each rank holds one head).
         """
         t = q_nope.shape[0]
+        # Zero rows masked out for this token: they can be uninitialized cache
+        # cells (NaN); probs=0 times NaN would poison the latent output.
+        bank = torch.where(mask.unsqueeze(-1), bank, torch.zeros_like(bank))
         latent = bank[..., : self.kv_lora_rank]
         rot = bank[..., self.kv_lora_rank :]
         w = self.kv_b_proj.weight.view(
@@ -1161,6 +1179,12 @@ class GlmLoopNeuronMLA(nn.Module):
         short contexts), with 2D matmuls per head (one head at TP64).
         """
         t = q_nope.shape[0]
+        # Null out rows masked for every token (uninitialized/padded cache
+        # cells may hold NaN; zero times NaN would poison probs @ latent).
+        valid_any = mask.to(torch.float32).sum(dim=0) > 0.0
+        bank_flat = torch.where(
+            valid_any.unsqueeze(-1), bank_flat, torch.zeros_like(bank_flat)
+        )
         latent_f = bank_flat[..., : self.kv_lora_rank].float()
         rot_f = bank_flat[..., self.kv_lora_rank :].float()
         latent_t = latent_f.transpose(0, 1)
