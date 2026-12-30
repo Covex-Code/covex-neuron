@@ -495,6 +495,27 @@ def test_chunked_indexer_tie_break_matches_dense_reference(monkeypatch):
     )
 
 
+def test_sparse_context_path_matches_dense_path(monkeypatch):
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=83)
+    tokens = 20
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0] * 2)
+    positions = torch.arange(tokens)
+    meta = _meta_for(tokens, [[1, 2, 3, 4, 5]])
+
+    dense_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    dense_model._load_from_tensor_map(state)
+    dense_model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    dense = dense_model(ids, positions, attn_metadata=_metadata(cfg, meta))
+
+    monkeypatch.setattr(neuron_model, "_prefer_sparse_context", lambda s, d: True)
+    sparse_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    sparse_model._load_from_tensor_map(state)
+    sparse_model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    sparse = sparse_model(ids, positions, attn_metadata=_metadata(cfg, meta))
+    assert torch.allclose(sparse, dense, atol=3e-4, rtol=3e-4)
+
+
 def test_absorbed_sparse_attention_matches_explicit_expansion():
     cfg = _tiny_cfg()
     state = full_tests._make_full_state(cfg, seed=71)
@@ -544,8 +565,10 @@ def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
     positions = torch.arange(tokens)
     block_table = [[1, 2, 3, 4, 5]]
 
-    # Force several indexer chunks (2 blocks x 4 tokens = 8 tokens/chunk).
+    # Force several indexer chunks (2 blocks x 4 tokens = 8 tokens/chunk) and
+    # the gathered sparse path (dense would be smaller at T=20).
     monkeypatch.setattr(neuron_model, "_INDEXER_CHUNK_TOKENS", 8)
+    monkeypatch.setattr(neuron_model, "_prefer_sparse_context", lambda s, d: True)
     model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
     model._load_from_tensor_map(state)
     model.bind_kv_cache(_make_caches(cfg, num_blocks=6))

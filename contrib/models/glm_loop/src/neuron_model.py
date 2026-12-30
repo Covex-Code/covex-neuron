@@ -360,8 +360,20 @@ def _write_cache(cache: torch.Tensor, values: torch.Tensor, meta: dict) -> None:
 
 def _gather_cache(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
     b, nb = block_table.shape
-    g = cache[block_table.to(torch.long)]  # [B, nb, 1, bs, W]
-    return g.reshape(b, nb * cache.shape[2], cache.shape[3])
+    block_size = cache.shape[2]
+    width = cache.shape[-1]
+    blocks = block_table.to(torch.long)
+    row_ids = (
+        blocks.unsqueeze(-1) * block_size
+        + torch.arange(block_size, device=blocks.device).view(1, 1, block_size)
+    ).reshape(-1)
+    cache_rows = cache.reshape(cache.shape[0] * cache.shape[1] * block_size, width)
+    if cache.dtype in _FP8_CACHE_DTYPES:
+        rows = cache_rows.view(torch.uint8)
+        return rows.index_select(0, row_ids).reshape(
+            b, nb * block_size, width
+        ).view(cache.dtype)
+    return cache_rows.index_select(0, row_ids).reshape(b, nb * block_size, width)
 
 
 def token_request_map(meta: dict, num_tokens: int, num_blocks: int) -> torch.Tensor:
@@ -401,6 +413,11 @@ _INDEXER_MAX_CHUNKS = 8
 #: Cap the float32 score elements ``heads * T * B * chunk_tokens`` per chunk
 #: (~64 MiB) so growing the chunk for long contexts stays within HBM.
 _INDEXER_CHUNK_SCORE_BUDGET = 16 * 1024 * 1024
+
+
+def _prefer_sparse_context(sparse_rows: int, dense_rows: int) -> bool:
+    """Use gathered sparse attention when fewer rows are gathered than dense."""
+    return sparse_rows <= dense_rows
 
 
 def _indexer_chunk_blocks(
@@ -1129,6 +1146,51 @@ class GlmLoopNeuronMLA(nn.Module):
             attn = torch.cat(outs, dim=1)
         return attn.reshape(t, self.heads * self.v_head)
 
+    def _absorbed_dense_attention(
+        self,
+        q_nope: torch.Tensor,
+        q_rot: torch.Tensor,
+        bank_flat: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Absorbed MLA attention over a shared context bank.
+
+        ``bank_flat`` is ``[K, kv_lora_rank + qk_rope]`` shared by every
+        token; ``mask`` is ``[T, K]`` (selected + causal). Used when the dense
+        context has fewer cells than ``T * k_sel`` gathered rows (prefill and
+        short contexts), with 2D matmuls per head (one head at TP64).
+        """
+        t = q_nope.shape[0]
+        latent_f = bank_flat[..., : self.kv_lora_rank].float()
+        rot_f = bank_flat[..., self.kv_lora_rank :].float()
+        latent_t = latent_f.transpose(0, 1)
+        rot_t = rot_f.transpose(0, 1)
+        w = self.kv_b_proj.weight.view(
+            self.heads, self.qk_nope + self.v_head, self.kv_lora_rank
+        )
+        w_kc = w[:, : self.qk_nope, :]
+        w_vc = w[:, self.qk_nope :, :]
+        outs = []
+        for h in range(self.heads):
+            q_latent_h = torch.matmul(q_nope[:, h, :], w_kc[h])
+            scores_h = torch.matmul(q_latent_h.float(), latent_t)
+            scores_h = scores_h + torch.matmul(
+                q_rot[:, h, :].float(), rot_t
+            )
+            scores_h = scores_h * self.scaling
+            scores_h = torch.where(
+                mask, scores_h, torch.full_like(scores_h, float("-inf"))
+            )
+            probs_h = torch.softmax(scores_h, dim=-1)
+            latent_out_h = torch.matmul(probs_h, latent_f).to(q_nope.dtype)
+            outs.append(
+                torch.matmul(
+                    latent_out_h, w_vc[h].to(q_nope.dtype).transpose(0, 1)
+                ).unsqueeze(1)
+            )
+        attn = torch.cat(outs, dim=1)
+        return attn.reshape(t, self.heads * self.v_head)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1206,6 +1268,16 @@ class GlmLoopNeuronMLA(nn.Module):
         topk_long = topk.to(torch.long)
         total_cur = b * s_cur
 
+        width = cache.shape[-1]
+        p = pos.view(t, 1, 1)
+        req = token_req.unsqueeze(-1)
+        win = int(
+            loop_window
+            if loop_window is not None
+            else self.config.loop_swa_window
+        )
+        k_sel = topk_long.shape[1]
+
         if prefix_cache is not None:
             pmeta = prefix_meta if prefix_meta is not None else meta
             pre_table = pmeta["block_table_tensor"].to(torch.long)
@@ -1216,30 +1288,48 @@ class GlmLoopNeuronMLA(nn.Module):
                 )
             s_pre = pre_table.shape[1] * prefix_cache.shape[2]
             total_pre = b * s_pre
-            bank_pre = _gather_selected_bank(
-                prefix_cache, pre_table, topk_long
-            ).to(dtype)
-            safe_pre = topk_long.clamp(0, total_pre - 1)
-            b_pre = safe_pre // s_pre
-            c_pre = safe_pre % s_pre
-            req_match_pre = token_req.gather(1, b_pre)
-            valid_pre = (topk_long >= 0) & (topk_long < total_pre)
-            mask_pre = valid_pre & req_match_pre & (c_pre <= pos.unsqueeze(1))
+            if _prefer_sparse_context(t * k_sel + t * win, b * (s_pre + s_cur)):
+                bank_pre = _gather_selected_bank(
+                    prefix_cache, pre_table, topk_long
+                ).to(dtype)
+                safe_pre = topk_long.clamp(0, total_pre - 1)
+                b_pre = safe_pre // s_pre
+                c_pre = safe_pre % s_pre
+                req_match_pre = token_req.gather(1, b_pre)
+                valid_pre = (topk_long >= 0) & (topk_long < total_pre)
+                mask_pre = valid_pre & req_match_pre & (c_pre <= pos.unsqueeze(1))
 
-            win = int(
-                loop_window
-                if loop_window is not None
-                else self.config.loop_swa_window
-            )
-            req_idx = token_req.to(torch.int64).argmax(dim=1)
-            has_req = token_req.any(dim=1)
-            bank_win, _, win_valid = _gather_window_bank(
-                cache, block_table, req_idx, pos, win
-            )
-            mask_win = win_valid & has_req.unsqueeze(1)
-            bank = torch.cat((bank_pre, bank_win.to(dtype)), dim=1)
-            mask = torch.cat((mask_pre, mask_win), dim=1)
-        else:
+                req_idx = token_req.to(torch.int64).argmax(dim=1)
+                has_req = token_req.any(dim=1)
+                bank_win, _, win_valid = _gather_window_bank(
+                    cache, block_table, req_idx, pos, win
+                )
+                mask_win = win_valid & has_req.unsqueeze(1)
+                bank = torch.cat((bank_pre, bank_win.to(dtype)), dim=1)
+                mask = torch.cat((mask_pre, mask_win), dim=1)
+                attn = self._absorbed_sparse_attention(q_nope, q_rot, bank, mask)
+            else:
+                pre_bank = _gather_cache(prefix_cache, pre_table).reshape(
+                    total_pre, width
+                ).to(dtype)
+                cur_bank = _gather_cache(cache, block_table).reshape(
+                    total_cur, width
+                ).to(dtype)
+                j_pre = torch.arange(s_pre, device=x.device).view(1, 1, s_pre)
+                pre_causal = (req & (j_pre <= p)).reshape(t, total_pre)
+                mask_pre = (
+                    _sparse_context_mask(topk_long, t, total_pre) & pre_causal
+                )
+                j_cur = torch.arange(s_cur, device=x.device).view(1, 1, s_cur)
+                mask_win = (
+                    req & (j_cur <= p) & (j_cur >= p + 1 - win)
+                ).reshape(t, total_cur)
+                bank_flat = torch.cat((pre_bank, cur_bank), dim=0)
+                mask_flat = torch.cat((mask_pre, mask_win), dim=1)
+                attn = self._absorbed_dense_attention(
+                    q_nope, q_rot, bank_flat, mask_flat
+                )
+        elif _prefer_sparse_context(t * k_sel, total_cur):
             bank = _gather_selected_bank(cache, block_table, topk_long).to(dtype)
             safe = topk_long.clamp(0, total_cur - 1)
             b_idx = safe // s_cur
@@ -1247,8 +1337,17 @@ class GlmLoopNeuronMLA(nn.Module):
             valid = (topk_long >= 0) & (topk_long < total_cur)
             req_match = token_req.gather(1, b_idx)
             mask = valid & req_match & (c_idx <= pos.unsqueeze(1))
-
-        attn = self._absorbed_sparse_attention(q_nope, q_rot, bank, mask)
+            attn = self._absorbed_sparse_attention(q_nope, q_rot, bank, mask)
+        else:
+            bank_flat = _gather_cache(cache, block_table).reshape(
+                total_cur, width
+            ).to(dtype)
+            j_cur = torch.arange(s_cur, device=x.device).view(1, 1, s_cur)
+            causal = (req & (j_cur <= p)).reshape(t, total_cur)
+            mask_flat = _sparse_context_mask(topk_long, t, total_cur) & causal
+            attn = self._absorbed_dense_attention(
+                q_nope, q_rot, bank_flat, mask_flat
+            )
         return F.linear(attn, self.o_proj.weight), topk
 
 class GlmLoopNeuronDecoderLayer(nn.Module):
