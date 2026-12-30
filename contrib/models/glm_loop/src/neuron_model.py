@@ -363,6 +363,52 @@ def _sparse_context_mask(
     return padded[:, :num_cells] > 0
 
 
+_INDEXER_CHUNK_TOKENS = 1024
+
+
+def _gather_selected_bank(
+    cache: torch.Tensor, block_table: torch.Tensor, cells: torch.Tensor
+) -> torch.Tensor:
+    """Gather only the selected paged bank rows for flattened ``[B*S]`` cells.
+
+    ``cells`` has shape ``[T, K]`` of global context cells (request * S +
+    context position). Returns ``[T, K, latent_width]``. Out-of-range cells
+    are clamped to a valid slot; callers mask them separately.
+    """
+    b_layout, nb = block_table.shape
+    block_size = cache.shape[2]
+    s = nb * block_size
+    total = b_layout * s
+    safe = cells.to(torch.long).clamp(0, max(total - 1, 0))
+    req_idx = safe // s
+    ctx_pos = safe % s
+    block_ids = block_table.to(torch.long)[req_idx, ctx_pos // block_size]
+    offsets = ctx_pos % block_size
+    return cache[block_ids, 0, offsets]
+
+
+def _gather_window_bank(
+    cache: torch.Tensor,
+    block_table: torch.Tensor,
+    req_idx: torch.Tensor,
+    positions: torch.Tensor,
+    window: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather each token's causal local window from its own request cache."""
+    block_size = cache.shape[2]
+    nb = block_table.shape[1]
+    s = nb * block_size
+    offsets = torch.arange(1 - window, 1, device=positions.device)
+    win_pos = positions.to(torch.int64).unsqueeze(1) + offsets.unsqueeze(0)
+    valid = (win_pos >= 0) & (win_pos < s)
+    safe = win_pos.clamp(0, s - 1)
+    table_rows = block_table.to(torch.long)[req_idx]
+    block_ids = table_rows.gather(1, safe // block_size)
+    offsets_in_block = safe % block_size
+    bank = cache[block_ids, 0, offsets_in_block]
+    return bank, win_pos, valid
+
+
 def _hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     """Normalized Walsh-Hadamard transform on a power-of-two last axis."""
     width = x.shape[-1]
@@ -753,28 +799,14 @@ class GlmLoopNeuronIndexer(nn.Module):
         _write_cache(cache, k, meta)
 
         block_table = meta["block_table_tensor"].to(torch.long)
-        k_ctx = _gather_cache(cache, block_table)  # [B, S, index_head_dim]
-        b, s, _ = k_ctx.shape
+        b, nb = block_table.shape
+        block_size = cache.shape[2]
+        s = nb * block_size
+        total_cells = b * s
         token_req = token_request_map(meta, t, cache.shape[0])
         pos = positions.to(torch.int64)
-        req_pos = torch.where(
-            token_req,
-            pos.unsqueeze(1),
-            torch.full_like(pos.unsqueeze(1), -1),
-        )
-        max_pos = req_pos.amax(dim=0)
-        ctx = torch.arange(s, device=x.device)
-        valid = ctx.unsqueeze(0) <= max_pos.unsqueeze(1)
-        k_ctx = torch.where(
-            valid.unsqueeze(-1), k_ctx, torch.zeros_like(k_ctx)
-        )
-        k_flat = k_ctx.reshape(b * s, self.head_dim).float()
 
         q_by_head = q.float().permute(1, 0, 2)  # [H, T, D]
-        per_head = torch.matmul(
-            q_by_head, k_flat.transpose(0, 1)
-        )  # [H, T, B*S]
-        per_head = torch.relu(per_head * self.softmax_scale)
         if self.world_size > 1:
             c0 = self.rank * self.hidden_cols
             c1 = c0 + self.hidden_cols
@@ -786,20 +818,59 @@ class GlmLoopNeuronIndexer(nn.Module):
             weights = F.linear(
                 x.float(), self.weights_proj.weight.float()
             ) * (self.heads**-0.5)  # [T, H] fp32
-        scores = (
-            per_head * weights.permute(1, 0).unsqueeze(-1)
-        ).sum(dim=0)  # [T, B*S]
+        w_by_head = weights.float().permute(1, 0).unsqueeze(-1)  # [H, T, 1]
 
+        k_sel = min(self.topk, total_cells)
+        run_vals = torch.full(
+            (t, k_sel), float("-inf"), dtype=torch.float32, device=x.device
+        )
+        run_idx = torch.full((t, k_sel), -1, dtype=torch.long, device=x.device)
+        chunk_blocks = max(1, _INDEXER_CHUNK_TOKENS // block_size)
         p = pos.view(t, 1, 1)
         req = token_req.unsqueeze(-1)
-        j = ctx.view(1, 1, s)
-        causal = (req & (j <= p)).reshape(t, b * s)
-        scores = torch.where(
-            causal, scores, torch.full_like(scores, float("-inf"))
-        )
-        k_sel = min(self.topk, b * s)
-        return torch.topk(scores, k_sel, dim=-1).indices
+        req_ids = torch.arange(b, device=x.device)
 
+        # Stream paged context in block chunks and merge running top-k, so the
+        # full [T, H, B*S] score tensor and [B, S, D] key gather are never built.
+        for block_start in range(0, nb, chunk_blocks):
+            block_end = min(nb, block_start + chunk_blocks)
+            chunk_nb = block_end - block_start
+            chunk_len = chunk_nb * block_size
+            blocks = block_table[:, block_start:block_end]
+            k_chunk = cache[blocks].reshape(b, chunk_len, self.head_dim)
+            k_flat = k_chunk.reshape(b * chunk_len, self.head_dim).float()
+            per_head = torch.matmul(q_by_head, k_flat.transpose(0, 1))
+            per_head = torch.relu(per_head * self.softmax_scale)
+            scores_chunk = (per_head * w_by_head).sum(dim=0)  # [T, B*chunk]
+            c_start = block_start * block_size
+            ctx_chunk = torch.arange(
+                c_start, c_start + chunk_len, device=x.device
+            )
+            causal = (req & (ctx_chunk.view(1, 1, chunk_len) <= p)).reshape(
+                t, b * chunk_len
+            )
+            scores_chunk = torch.where(
+                causal,
+                scores_chunk,
+                torch.full_like(scores_chunk, float("-inf")),
+            )
+            global_idx = (req_ids[:, None] * s + ctx_chunk[None, :]).reshape(-1)
+            combined_vals = torch.cat((run_vals, scores_chunk), dim=1)
+            combined_idx = torch.cat(
+                (run_idx, global_idx.unsqueeze(0).expand(t, -1)), dim=1
+            )
+            # Deterministic tie-break: lower global cell index wins, matching
+            # the dense torch.topk order on CPU for equal scores (ReLU zeros).
+            by_index = torch.argsort(combined_idx, dim=1, stable=True)
+            vals_by_index = combined_vals.gather(1, by_index)
+            idx_by_index = combined_idx.gather(1, by_index)
+            by_value = torch.argsort(
+                vals_by_index, dim=1, descending=True, stable=True
+            )
+            picked = by_value[:, :k_sel]
+            run_vals = vals_by_index.gather(1, picked)
+            run_idx = idx_by_index.gather(1, picked)
+        return run_idx.to(torch.long)
 
 class GlmLoopNeuronMLA(nn.Module):
     def __init__(
@@ -969,85 +1040,87 @@ class GlmLoopNeuronMLA(nn.Module):
 
         _write_cache(cache, bank, meta)
         block_table = meta["block_table_tensor"].to(torch.long)
-        cur_bank = _gather_cache(cache, block_table)
-        b, s_cur, _ = cur_bank.shape
-
+        b, nb = block_table.shape
+        block_size = cache.shape[2]
+        s_cur = nb * block_size
         token_req = token_request_map(meta, t, cache.shape[0])
         pos = positions.to(torch.int64)
-        req_pos = torch.where(
-            token_req,
-            pos.unsqueeze(1),
-            torch.full_like(pos.unsqueeze(1), -1),
-        )
-        max_pos = req_pos.amax(dim=0)
+        topk_long = topk.to(torch.long)
+        total_cur = b * s_cur
 
-        ctx_cur = torch.arange(s_cur, device=x.device)
-        cur_valid = ctx_cur.unsqueeze(0) <= max_pos.unsqueeze(1)
-        cur_bank = torch.where(
-            cur_valid.unsqueeze(-1), cur_bank, torch.zeros_like(cur_bank)
-        )
-        keys_cur, vals_cur = self._expand_bank(
-            cur_bank.reshape(b * s_cur, self.kv_lora_rank + self.qk_rope)
-        )
-
-        p = pos.view(t, 1, 1)
-        req = token_req.unsqueeze(-1)  # [T, B, 1]
         if prefix_cache is not None:
             pmeta = prefix_meta if prefix_meta is not None else meta
             pre_table = pmeta["block_table_tensor"].to(torch.long)
-            pre_bank = _gather_cache(prefix_cache, pre_table)
-            b_p, s_pre, _ = pre_bank.shape
-            if b_p != b:
+            if pre_table.shape[0] != b:
                 raise ValueError(
                     "GLM-5.4 loop repeat prefix and current caches have different "
-                    f"batch sizes ({b_p} vs {b})"
+                    f"batch sizes ({pre_table.shape[0]} vs {b})"
                 )
-            ctx_pre = torch.arange(s_pre, device=x.device)
-            pre_valid = ctx_pre.unsqueeze(0) <= max_pos.unsqueeze(1)
-            pre_bank = torch.where(
-                pre_valid.unsqueeze(-1), pre_bank, torch.zeros_like(pre_bank)
-            )
-            keys_pre, vals_pre = self._expand_bank(
-                pre_bank.reshape(b_p * s_pre, self.kv_lora_rank + self.qk_rope)
-            )
-            j_pre = ctx_pre.view(1, 1, s_pre)
-            pre_causal = (req & (j_pre <= p)).reshape(t, b * s_pre)
-            pre_mask = _sparse_context_mask(
-                topk, t, b * s_pre
-            ) & pre_causal
-            j_cur = ctx_cur.view(1, 1, s_cur)
+            s_pre = pre_table.shape[1] * prefix_cache.shape[2]
+            total_pre = b * s_pre
+            bank_pre = _gather_selected_bank(prefix_cache, pre_table, topk_long)
+            safe_pre = topk_long.clamp(0, total_pre - 1)
+            b_pre = safe_pre // s_pre
+            c_pre = safe_pre % s_pre
+            req_match_pre = token_req.gather(1, b_pre)
+            valid_pre = (topk_long >= 0) & (topk_long < total_pre)
+            mask_pre = valid_pre & req_match_pre & (c_pre <= pos.unsqueeze(1))
+
             win = int(
                 loop_window
                 if loop_window is not None
                 else self.config.loop_swa_window
             )
-            win_mask = (req & (j_cur <= p) & (j_cur >= p + 1 - win)).reshape(
-                t, b * s_cur
+            req_idx = token_req.to(torch.int64).argmax(dim=1)
+            has_req = token_req.any(dim=1)
+            bank_win, _, win_valid = _gather_window_bank(
+                cache, block_table, req_idx, pos, win
             )
-            keys = torch.cat((keys_pre, keys_cur), dim=0)
-            vals = torch.cat((vals_pre, vals_cur), dim=0)
-            mask = torch.cat((pre_mask, win_mask), dim=-1)
+            mask_win = win_valid & has_req.unsqueeze(1)
+            bank = torch.cat((bank_pre, bank_win), dim=1)
+            mask = torch.cat((mask_pre, mask_win), dim=1)
         else:
-            j_cur = ctx_cur.view(1, 1, s_cur)
-            causal = (req & (j_cur <= p)).reshape(t, b * s_cur)
-            mask = _sparse_context_mask(topk, t, b * s_cur) & causal
-            keys = keys_cur
-            vals = vals_cur
+            bank = _gather_selected_bank(cache, block_table, topk_long)
+            safe = topk_long.clamp(0, total_cur - 1)
+            b_idx = safe // s_cur
+            c_idx = safe % s_cur
+            valid = (topk_long >= 0) & (topk_long < total_cur)
+            req_match = token_req.gather(1, b_idx)
+            mask = valid & req_match & (c_idx <= pos.unsqueeze(1))
 
+        k_sel = bank.shape[1]
+        keys, vals = self._expand_bank(
+            bank.reshape(t * k_sel, self.kv_lora_rank + self.qk_rope)
+        )
+        keys = keys.reshape(t, k_sel, self.heads, self.qk_head)
+        vals = vals.reshape(t, k_sel, self.heads, self.v_head)
         q_full = torch.cat((q_nope, q_rot), dim=-1)
-        q_by_head = q_full.float().permute(1, 0, 2)  # [H, T, D]
-        k_by_head = keys.float().permute(1, 2, 0)  # [H, D, K]
-        scores = torch.matmul(q_by_head, k_by_head).permute(1, 0, 2) * self.scaling
+        attn = self._sparse_attention(q_full, keys, vals, mask)
+        return F.linear(attn, self.o_proj.weight), topk
+
+    def _sparse_attention(
+        self,
+        q: torch.Tensor,
+        keys: torch.Tensor,
+        vals: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-token attention over only the gathered selected keys/window.
+
+        ``q`` is ``[T, H, D]``; ``keys`` ``[T, K, H, D]``; ``vals``
+        ``[T, K, H, Dv]``; ``mask`` ``[T, K]``.
+        """
+        t = q.shape[0]
+        qf = q.float().unsqueeze(2)  # [T, H, 1, D]
+        kf = keys.float().permute(0, 2, 3, 1)  # [T, H, D, K]
+        scores = torch.matmul(qf, kf).squeeze(2) * self.scaling  # [T, H, K]
         scores = torch.where(
             mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
         )
-        probs = torch.softmax(scores, dim=-1)  # [T, H, K]
-        v_by_head = vals.float().permute(1, 0, 2)  # [H, K, Dv]
-        probs_by_head = probs.permute(1, 0, 2)  # [H, T, K]
-        attn = torch.matmul(probs_by_head, v_by_head).permute(1, 0, 2).to(dtype)
-        attn = attn.reshape(t, self.heads * self.v_head)
-        return F.linear(attn, self.o_proj.weight), topk
-
+        probs = torch.softmax(scores, dim=-1)
+        vf = vals.float().permute(0, 2, 1, 3)  # [T, H, K, Dv]
+        attn = torch.matmul(probs.unsqueeze(2), vf).squeeze(2)
+        return attn.to(q.dtype).reshape(t, self.heads * self.v_head)
 
 class GlmLoopNeuronDecoderLayer(nn.Module):
     def __init__(

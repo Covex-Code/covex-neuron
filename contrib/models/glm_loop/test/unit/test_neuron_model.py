@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 
 def _local_src():
@@ -332,6 +333,150 @@ def test_tiny_neuron_model_long_context_indexer_sparse_selection():
         ids[10:11], positions[10:11], attn_metadata=_metadata(cfg, m3)
     )
     assert torch.allclose(out3, full[10:11], atol=3e-4, rtol=3e-4)
+
+
+def _dense_indexer_scores(idx, x, q_resid, cos, sin, positions, meta, cache):
+    """Dense P4 indexer score path, used as the chunked-selection reference."""
+    t = x.shape[0]
+    q = F.linear(q_resid, idx.wq_b.weight).view(t, idx.heads, idx.head_dim)
+    q = neuron_model._rotate_projected(q, cos, sin, idx.rope_dim, idx.head_dim)
+    k = F.linear(x, idx.wk.weight)
+    k = idx.k_norm(k)
+    k = neuron_model._rotate_projected(k, cos, sin, idx.rope_dim, idx.head_dim)
+    neuron_model._write_cache(cache, k, meta)
+    block_table = meta["block_table_tensor"].to(torch.long)
+    k_ctx = neuron_model._gather_cache(cache, block_table)
+    b, s, _ = k_ctx.shape
+    token_req = neuron_model.token_request_map(meta, t, cache.shape[0])
+    pos = positions.to(torch.int64)
+    req_pos = torch.where(
+        token_req, pos.unsqueeze(1), torch.full_like(pos.unsqueeze(1), -1)
+    )
+    max_pos = req_pos.amax(dim=0)
+    ctx = torch.arange(s, device=x.device)
+    valid = ctx.unsqueeze(0) <= max_pos.unsqueeze(1)
+    k_ctx = torch.where(valid.unsqueeze(-1), k_ctx, torch.zeros_like(k_ctx))
+    k_flat = k_ctx.reshape(b * s, idx.head_dim).float()
+    q_by_head = q.float().permute(1, 0, 2)
+    per_head = torch.relu(
+        torch.matmul(q_by_head, k_flat.transpose(0, 1)) * idx.softmax_scale
+    )
+    weights = F.linear(x.float(), idx.weights_proj.weight.float()) * (
+        idx.heads**-0.5
+    )
+    scores = (per_head * weights.permute(1, 0).unsqueeze(-1)).sum(dim=0)
+    p = pos.view(t, 1, 1)
+    req = token_req.unsqueeze(-1)
+    j = ctx.view(1, 1, s)
+    causal = (req & (j <= p)).reshape(t, b * s)
+    scores = torch.where(causal, scores, torch.full_like(scores, float("-inf")))
+    return scores, causal
+
+
+def _selected_mask(topk, total_cells, causal):
+    valid = (topk >= 0) & (topk < total_cells)
+    safe = torch.where(valid, topk, torch.full_like(topk, total_cells)).long()
+    padded = torch.zeros(
+        topk.shape[0], total_cells + 1, dtype=torch.bool, device=topk.device
+    )
+    padded.scatter_(1, safe, True)
+    return padded[:, :total_cells] & causal
+
+
+def test_chunked_indexer_topk_matches_dense_selection(monkeypatch):
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=67)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    idx = next(
+        layer.self_attn.indexer
+        for layer in model.model.layers
+        if layer.self_attn.indexer is not None
+    )
+    tokens = 20
+    torch.manual_seed(5)
+    x = torch.randn(tokens, cfg.hidden_size)
+    q_resid = torch.randn(tokens, cfg.q_lora_rank)
+    positions = torch.arange(tokens)
+    cos, sin = neuron_model.build_mrope_cos_sin(
+        positions,
+        rope_dim=cfg.qk_rope_head_dim,
+        theta=cfg.rope_theta,
+        mrope_section=cfg.rope_parameters["mrope_section"],
+        dtype=torch.float32,
+    )
+    meta = _meta_for(tokens, [[1, 2, 3, 4, 5]])
+
+    monkeypatch.setattr(neuron_model, "_INDEXER_CHUNK_TOKENS", 8)
+    chunked = idx(
+        x,
+        q_resid,
+        cos,
+        sin,
+        positions,
+        meta,
+        torch.zeros(6, 1, 4, cfg.index_head_dim),
+    )
+    dense_scores, causal = _dense_indexer_scores(
+        idx,
+        x,
+        q_resid,
+        cos,
+        sin,
+        positions,
+        meta,
+        torch.zeros(6, 1, 4, cfg.index_head_dim),
+    )
+    # Deterministic tie-break reference: equal scores prefer lower cell index.
+    order = torch.argsort(dense_scores, dim=-1, descending=True, stable=True)
+    dense_topk = order[:, : min(idx.topk, tokens)]
+    total_cells = tokens
+    assert torch.equal(
+        _selected_mask(chunked, total_cells, causal),
+        _selected_mask(dense_topk, total_cells, causal),
+    )
+
+
+def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
+    cfg = _tiny_cfg()
+    assert cfg.index_topk == 8
+    state = full_tests._make_full_state(cfg, seed=67)
+    tokens = 20
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0] * 2)
+    positions = torch.arange(tokens)
+    block_table = [[1, 2, 3, 4, 5]]
+
+    # Force several indexer chunks (2 blocks x 4 tokens = 8 tokens/chunk).
+    monkeypatch.setattr(neuron_model, "_INDEXER_CHUNK_TOKENS", 8)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    meta = _meta_for(tokens, block_table)
+    full = model(ids, positions, attn_metadata=_metadata(cfg, meta))
+
+    # Chunked prefill across 7 + 7 + 5 tokens, then decode token 19. The sparse
+    # attention/window path must match the single-shot prefill of the same
+    # model across chunk boundaries.
+    chunk_model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    chunk_model._load_from_tensor_map(state)
+    chunk_model.bind_kv_cache(_make_caches(cfg, num_blocks=6))
+    for start, count in ((0, 7), (7, 7), (14, 5)):
+        m = _meta_chunk(start, count, block_table)
+        out = chunk_model(
+            ids[start : start + count],
+            positions[start : start + count],
+            attn_metadata=_metadata(cfg, m),
+        )
+        assert torch.allclose(out, full[start : start + count], atol=3e-4, rtol=3e-4)
+    dec_meta = {
+        "slot_mapping": torch.tensor([23], dtype=torch.long),
+        "block_size": 4,
+        "block_table_tensor": torch.tensor(block_table, dtype=torch.long),
+    }
+    dec = chunk_model(
+        ids[19:20], positions[19:20], attn_metadata=_metadata(cfg, dec_meta)
+    )
+    assert torch.allclose(dec, full[19:20], atol=3e-4, rtol=3e-4)
 
 
 def test_sharded_indexer_tp2_matches_full():

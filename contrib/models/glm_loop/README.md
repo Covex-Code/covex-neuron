@@ -7,7 +7,8 @@ weight-shared looped middle decoder.
 
 > **Status: P0 + P1 + P2 CPU end-to-end tiny model + P3 rank-local MXFP8
 > sharding / vLLM Neuron model / full-checkpoint trn2 smoke + P4 DSA indexer
-> long-context path (2026-12-28).** This folder provides the
+> long-context path + P4 >2048 device smoke PASS (2026-12-30) + M1 chunked
+> indexer / gathered sparse attention (CPU parity, 2026-12-30).** This folder provides the
 > config parser, loop layout, HF `AutoConfig` + vLLM `ModelRegistry`
 > registration, the weight index reader/expected-weight plan, the MXFP8/BF16
 > dequantization loader, CPU parity implementations of MLA attention + DSA
@@ -22,8 +23,11 @@ weight-shared looped middle decoder.
 > The tiny-model logits match an independent brute-force reference, including a
 > long-context T=11 > index_topk=8 case, chunked prefill and paged decode. The
 > full 754B checkpoint smoke passed on one `trn2.48xlarge` at `max_model_len=512`
-> (P3); device validation of the P4 indexer/long context, MXFP8/FP8 kernels,
-> accuracy/GSM8K, MTP and vision remain.
+> (P3) and at `max_model_len=2304` with a 2100-token prompt through the DSA indexer
+> (P4, 2026-12-30); M1 replaces the dense context-wide score/mask tensors with a
+> chunked top-k indexer and per-token gathered sparse attention (CPU parity).
+> Native MXFP8/FP8 kernels, FP8 KV/offload, concurrency/prefix caching, MTP,
+> accuracy/GSM8K and vision remain.
 
 ## Architecture (from the released config.json)
 
@@ -100,7 +104,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 71 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
+| `test/unit/` | 73 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
 
 ## P1 implementation (2026-12-25)
 
@@ -175,7 +179,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   slices satisfy it: 256/192/96/32 columns). Verified per-rank weight footprint
   on the full config: **12.78 GiB** (1.62 GiB replicated + 11.16 GiB sharded),
   leaving ~11 GiB of the 24 GiB logical-core HBM for KV/activations/graph.
-- **vLLM Neuron short-context model (`src/neuron_model.py`, 8 tests, 71 total):**
+- **vLLM Neuron short-context model (`src/neuron_model.py`, 10 tests, 73 total):**
   - Factory dispatch (`factory.py`) sends `from_configs` to the Neuron model
     under `vllm serve`/`LLM(...)` and validates the engine: BF16, TP divides
     heads/experts/MLP/vocab, `--enable-expert-parallel` required at TP > 1, no
@@ -281,7 +285,7 @@ vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --ten
   (21.63 GiB P3 + ~6 MiB sharded indexer weights) instead of ~22.0 GiB with a
   replicated indexer. Each full-indexer layer performs three fp32 all-reduces
   in forward (`wq_b`, `wk`, `weights_proj` partials).
-- **CPU validation (71 tests total):** the tiny long-context test uses
+- **CPU validation (73 tests total):** the tiny long-context test uses
   T=11 > `index_topk=8`, checks full prefill logits against the P2 reference,
   then chunked prefill (4+6 tokens) and a decode step at position 10 against
   the same reference; the MXFP8-checkpoint test also loads MXFP8 indexer
@@ -292,13 +296,45 @@ vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --ten
   `trn2.48xlarge` Spot (notify before launching). Indexer input projections
   are column-sharded over TP so the weight footprint stays ~21.64 GiB/rank.
 
+## M1 progress (2026-12-30) — chunked indexer and gathered sparse attention
+
+Starting the long-context memory work from `INFERENCEX_GLM54_PLAN.md` M1
+(`feat/shivam-glm54-m1-long-context`, stacked on the P4 branch):
+
+- **Chunked indexer top-k (`GlmLoopNeuronIndexer`):** context blocks are
+  streamed in `_INDEXER_CHUNK_TOKENS = 1024`-token chunks; each chunk computes
+  its `[T, H, chunk]` scores and merges a running top-`min(index_topk, B*S)`
+  by global cell index. The full `[B, S, 128]` key gather and
+  `[T, H, B*S]` score tensor are never built. Equal scores break ties by lower
+  global cell index (the dense `torch.topk` CPU tie order is not stable across
+  chunk shapes; this makes selection deterministic).
+- **Gathered sparse attention (`GlmLoopNeuronMLA`):** instead of gathering the
+  whole paged cache, expanding every context position through `kv_b_proj` and
+  scoring `[T, H, K]` over all cells, the model gathers only the selected
+  top-k cells per token (`_gather_selected_bank`) and, in the loop-cycle-1
+  path, the selected cycle-0 prefix cells plus each token's own local window
+  (`_gather_window_bank`). Attention runs per token over the gathered
+  `[T, K, H, D]` keys/values with the sparse+causal mask; the full context is
+  never expanded. Masks still intersect selection with causal/request maps;
+  `_sparse_context_mask` and `_gather_cache` remain for tests/reference.
+- **Tests (73 total):** new chunked-indexer test exercises multiple chunks
+  (forced `_INDEXER_CHUNK_TOKENS=8`) against a dense score reference; new
+  T=20 long-context test checks full prefill and 7+7+5 chunked prefill plus
+  decode across chunk boundaries. Existing P2 reference, paged decode, MXFP8
+  load and TP2 sharded-indexer tests remain green.
+- **Not yet device-tested / limitations:** the chunk loop and argsort tie-break
+  run in eager PyTorch on CPU; lowering this to Neuron compiled graphs needs a
+  static/NKI kernel (dynamic context chunk loop and sort are not practical to
+  unroll for 1M context). Next M1 steps: NKI sparse indexer/MLA kernel,
+  FP8 KV + DCP/offload, native MXFP8/FP8 weight path.
+
 ## Run tests
 
 The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 71 passed
+# 73 passed
 ```
 
 ## Install (for later phases)
@@ -317,7 +353,7 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
 | **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | **DONE (CPU parity)** — 60 tests at P2 end |
 | **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **DONE (device smoke)** — 21.63 GiB BF16 weights/rank + 0.36 GiB KV, chat `"The capital of France is Paris."`, 0 errors (see P3 device smoke above) |
-| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **IN PROGRESS** — CPU indexer/long-context sparse masks + paged indexer key caches + TP-sharded indexer projections done (71 tests); device smoke >2048 context + kernels/accuracy + vision/MTP next |
+| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **DONE (device smoke) + M1 CPU start** — max_model_len=2304, 2100-token prompt served on trn2 (0 errors); chunked top-k indexer + gathered sparse attention CPU parity (73 tests); MXFP8/FP8 kernels, FP8 KV/offload, concurrency/MTP, accuracy, vision next |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
 ### Why P0 is a standalone plugin
