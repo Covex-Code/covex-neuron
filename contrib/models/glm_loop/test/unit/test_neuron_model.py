@@ -495,6 +495,46 @@ def test_chunked_indexer_tie_break_matches_dense_reference(monkeypatch):
     )
 
 
+def test_absorbed_sparse_attention_matches_explicit_expansion():
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=71)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    attn = next(
+        layer.self_attn
+        for layer in model.model.layers
+        if layer.self_attn.indexer is not None
+    )
+    torch.manual_seed(3)
+    tokens, k_sel = 5, 7
+    q_nope = torch.randn(tokens, attn.heads, attn.qk_nope)
+    q_rot = torch.randn(tokens, attn.heads, attn.qk_rope)
+    bank = torch.randn(tokens, k_sel, attn.kv_lora_rank + attn.qk_rope)
+    mask = torch.rand(tokens, k_sel) > 0.2
+    mask[:, 0] = True
+    got = attn._absorbed_sparse_attention(q_nope, q_rot, bank, mask)
+
+    latent = bank[..., : attn.kv_lora_rank].reshape(tokens * k_sel, -1)
+    rot = bank[..., attn.kv_lora_rank :].reshape(tokens, k_sel, 1, attn.qk_rope)
+    proj = F.linear(latent, attn.kv_b_proj.weight).view(
+        tokens, k_sel, attn.heads, attn.qk_nope + attn.v_head
+    )
+    k_nope, v = proj.split((attn.qk_nope, attn.v_head), dim=-1)
+    keys = torch.cat(
+        (k_nope, rot.expand(tokens, k_sel, attn.heads, attn.qk_rope)), dim=-1
+    )
+    q_full = torch.cat((q_nope, q_rot), dim=-1)
+    scores = (
+        torch.einsum("thd,tkhd->thk", q_full.float(), keys.float()) * attn.scaling
+    )
+    scores = scores.masked_fill(~mask.unsqueeze(1), float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    expected = torch.einsum("thk,tkhv->thv", probs, v.float()).reshape(
+        tokens, attn.heads * attn.v_head
+    )
+    assert torch.allclose(got, expected, atol=1e-5, rtol=1e-5)
+
+
 def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
     cfg = _tiny_cfg()
     assert cfg.index_topk == 8

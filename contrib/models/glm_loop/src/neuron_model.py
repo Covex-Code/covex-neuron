@@ -1071,17 +1071,63 @@ class GlmLoopNeuronMLA(nn.Module):
             dequant_loader(dtype, cols_fn=lambda r: (r * o_cols, (r + 1) * o_cols)),
         )
 
-    def _expand_bank(self, bank_flat: torch.Tensor):
-        latent = bank_flat[:, : self.kv_lora_rank]
-        rot = bank_flat[:, self.kv_lora_rank :]
-        k = bank_flat.shape[0]
-        proj = F.linear(latent, self.kv_b_proj.weight)
-        proj = proj.view(k, self.heads, self.qk_nope + self.v_head)
-        k_nope, v = proj.split((self.qk_nope, self.v_head), dim=-1)
-        keys = torch.cat(
-            (k_nope, rot.unsqueeze(1).expand(k, self.heads, self.qk_rope)), dim=-1
+    def _absorbed_sparse_attention(
+        self,
+        q_nope: torch.Tensor,
+        q_rot: torch.Tensor,
+        bank: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-token sparse MLA attention in the absorbed latent form.
+
+        ``q_nope`` is ``[T, H, qk_nope]``; ``q_rot`` ``[T, H, qk_rope]``;
+        ``bank`` ``[T, K, kv_lora_rank + qk_rope]``; ``mask`` ``[T, K]``.
+        Folds ``kv_b_proj``'s k side into the query and its v side onto the
+        output, so the gathered latent rows are never expanded per token
+        through ``kv_b_proj``. Uses 3D batched matmuls and a static head loop
+        (one matmul at TP64 where each rank holds one head).
+        """
+        t = q_nope.shape[0]
+        latent = bank[..., : self.kv_lora_rank]
+        rot = bank[..., self.kv_lora_rank :]
+        w = self.kv_b_proj.weight.view(
+            self.heads, self.qk_nope + self.v_head, self.kv_lora_rank
         )
-        return keys, v
+        w_kc = w[:, : self.qk_nope, :]
+        w_vc = w[:, self.qk_nope :, :]
+        q_latent = torch.matmul(
+            q_nope.permute(1, 0, 2), w_kc
+        ).permute(1, 0, 2)  # [T, H, kv_lora]
+        latent_f = latent.float()
+        rot_f = rot.float()
+        scores = torch.matmul(
+            latent_f, q_latent.float().transpose(1, 2)
+        ).transpose(1, 2)  # [T, H, K]
+        scores = scores + torch.matmul(
+            rot_f, q_rot.float().transpose(1, 2)
+        ).transpose(1, 2)
+        scores = scores * self.scaling
+        scores = torch.where(
+            mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
+        )
+        probs = torch.softmax(scores, dim=-1)  # [T, H, K]
+        if self.heads == 1:
+            latent_out = torch.matmul(probs, latent_f).to(q_nope.dtype)
+            attn = torch.matmul(
+                latent_out, w_vc[0].to(q_nope.dtype).transpose(0, 1)
+            )  # [T, 1, v_head]
+        else:
+            outs = []
+            for h in range(self.heads):
+                probs_h = probs[:, h : h + 1, :]
+                latent_out_h = torch.matmul(probs_h, latent_f).to(q_nope.dtype)
+                outs.append(
+                    torch.matmul(
+                        latent_out_h, w_vc[h].to(q_nope.dtype).transpose(0, 1)
+                    )
+                )
+            attn = torch.cat(outs, dim=1)
+        return attn.reshape(t, self.heads * self.v_head)
 
     def forward(
         self,
@@ -1202,50 +1248,8 @@ class GlmLoopNeuronMLA(nn.Module):
             req_match = token_req.gather(1, b_idx)
             mask = valid & req_match & (c_idx <= pos.unsqueeze(1))
 
-        k_sel = bank.shape[1]
-        keys, vals = self._expand_bank(
-            bank.reshape(t * k_sel, self.kv_lora_rank + self.qk_rope)
-        )
-        keys = keys.reshape(t, k_sel, self.heads, self.qk_head)
-        vals = vals.reshape(t, k_sel, self.heads, self.v_head)
-        q_full = torch.cat((q_nope, q_rot), dim=-1)
-        attn = self._sparse_attention(q_full, keys, vals, mask)
+        attn = self._absorbed_sparse_attention(q_nope, q_rot, bank, mask)
         return F.linear(attn, self.o_proj.weight), topk
-
-    def _sparse_attention(
-        self,
-        q: torch.Tensor,
-        keys: torch.Tensor,
-        vals: torch.Tensor,
-        mask: torch.Tensor,
-    ) -> torch.Tensor:
-        """Per-token attention over only the gathered selected keys/window.
-
-        ``q`` is ``[T, H, D]``; ``keys`` ``[T, K, H, D]``; ``vals``
-        ``[T, K, H, Dv]``; ``mask`` ``[T, K]``.
-        """
-        t, heads, k_sel = keys.shape[0], keys.shape[2], keys.shape[1]
-        # 3D batched matmuls over (token, head) pairs, matching the dense P4
-        # lowering; avoids 4D broadcast matmul in the compiled graph.
-        qf = q.float().reshape(t * heads, 1, q.shape[-1])
-        kf = (
-            keys.float()
-            .permute(0, 2, 3, 1)
-            .reshape(t * heads, q.shape[-1], k_sel)
-        )
-        scores = torch.matmul(qf, kf).reshape(t, heads, k_sel) * self.scaling
-        scores = torch.where(
-            mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
-        )
-        probs = torch.softmax(scores, dim=-1)
-        vf = (
-            vals.float()
-            .permute(0, 2, 1, 3)
-            .reshape(t * heads, k_sel, self.v_head)
-        )
-        attn = torch.matmul(probs.reshape(t * heads, 1, k_sel), vf)
-        attn = attn.reshape(t, heads, self.v_head)
-        return attn.to(q.dtype).reshape(t, self.heads * self.v_head)
 
 class GlmLoopNeuronDecoderLayer(nn.Module):
     def __init__(
