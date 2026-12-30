@@ -437,6 +437,64 @@ def test_chunked_indexer_topk_matches_dense_selection(monkeypatch):
     )
 
 
+def test_indexer_chunk_plan_bounds_decode_chunks():
+    # 1M-token decode (block_size 32, 32 indexer heads, 1 token): chunk grows
+    # to 131072 tokens so the static chunk loop is 8 iterations.
+    assert neuron_model._indexer_chunk_blocks(
+        32768, 32, 1, 1, 32
+    ) == 4096
+    # P4-scale 2304-token context keeps the 1024-token chunk (3 chunks).
+    assert neuron_model._indexer_chunk_blocks(72, 32, 128, 1, 32) == 32
+    # Dense prefill (T=128) stays within the per-chunk score budget.
+    assert neuron_model._indexer_chunk_blocks(
+        32768, 32, 128, 1, 32
+    ) == 128
+
+
+def test_chunked_indexer_tie_break_matches_dense_reference(monkeypatch):
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=73)
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    # Zero every indexer projection so every causal score is an exact 0.0 tie.
+    for layer in model.model.layers:
+        if layer.self_attn.indexer is not None:
+            with torch.no_grad():
+                layer.self_attn.indexer.wq_b.weight.zero_()
+                layer.self_attn.indexer.wk.weight.zero_()
+                layer.self_attn.indexer.weights_proj.weight.zero_()
+    idx = next(
+        layer.self_attn.indexer
+        for layer in model.model.layers
+        if layer.self_attn.indexer is not None
+    )
+    tokens = 20
+    torch.manual_seed(7)
+    x = torch.randn(tokens, cfg.hidden_size)
+    q_resid = torch.randn(tokens, cfg.q_lora_rank)
+    positions = torch.arange(tokens)
+    cos, sin = neuron_model.build_mrope_cos_sin(
+        positions,
+        rope_dim=cfg.qk_rope_head_dim,
+        theta=cfg.rope_theta,
+        mrope_section=cfg.rope_parameters["mrope_section"],
+        dtype=torch.float32,
+    )
+    meta = _meta_for(tokens, [[1, 2, 3, 4, 5]])
+    cache = torch.zeros(6, 1, 4, cfg.index_head_dim)
+    monkeypatch.setattr(neuron_model, "_INDEXER_CHUNK_TOKENS", 8)
+    chunked = idx(x, q_resid, cos, sin, positions, meta, cache)
+    dense_scores, causal = _dense_indexer_scores(
+        idx, x, q_resid, cos, sin, positions, meta, cache
+    )
+    order = torch.argsort(dense_scores, dim=-1, descending=True, stable=True)
+    dense_topk = order[:, : min(idx.topk, tokens)]
+    assert torch.equal(
+        _selected_mask(chunked, tokens, causal),
+        _selected_mask(dense_topk, tokens, causal),
+    )
+
+
 def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
     cfg = _tiny_cfg()
     assert cfg.index_topk == 8

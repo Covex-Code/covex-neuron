@@ -104,7 +104,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
 | `src/rope.py` | Interleaved MRoPE (`build_mrope_axis_map`, `build_rope_cos_sin`, `apply_rope`) and normalized Walsh-Hadamard transform |
 | `src/loader.py` | MXFP8 `F8_E4M3` + UE8M0 `*_scale_inv` dequantization and mixed MXFP8/BF16 state-dict conversion |
 | `src/attention.py` | `GlmLoopIndexer` (DSA top-K) and `GlmLoopMLA` (explicit + absorbed-latent sparse attention, shared-indexer reuse, weight loading) |
-| `test/unit/` | 74 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
+| `test/unit/` | 76 CPU tests: layout anchors, config validation, HF config registration, weight plan (tiny + full 117,064), checkpoint loading, plugin registration, MRoPE/Hadamard, MXFP8 loader, MLA/indexer parity, MoE routing/forward, loop repeat attention, full tiny-model logits parity, TP/EP plan, rank-local MXFP8 weight sharding, Neuron model prefill/paged-decode parity, long-context indexer/chunked-prefill parity, MXFP8 checkpoint load parity, dequantizing loader slices, Neuron factory/engine validation |
 
 ## P1 implementation (2026-12-25)
 
@@ -179,7 +179,7 @@ the HF-5.28 native names `model.language_model.loop_damp_gates.{cycle}.*`
   slices satisfy it: 256/192/96/32 columns). Verified per-rank weight footprint
   on the full config: **12.78 GiB** (1.62 GiB replicated + 11.16 GiB sharded),
   leaving ~11 GiB of the 24 GiB logical-core HBM for KV/activations/graph.
-- **vLLM Neuron short-context model (`src/neuron_model.py`, 11 tests, 74 total):**
+- **vLLM Neuron short-context model (`src/neuron_model.py`, 13 tests, 76 total):**
   - Factory dispatch (`factory.py`) sends `from_configs` to the Neuron model
     under `vllm serve`/`LLM(...)` and validates the engine: BF16, TP divides
     heads/experts/MLP/vocab, `--enable-expert-parallel` required at TP > 1, no
@@ -285,7 +285,7 @@ vllm serve /path/to/GLM-5.4 --served-model-name glm-5.4   --dtype bfloat16 --ten
   (21.63 GiB P3 + ~6 MiB sharded indexer weights) instead of ~22.0 GiB with a
   replicated indexer. Each full-indexer layer performs three fp32 all-reduces
   in forward (`wq_b`, `wk`, `weights_proj` partials).
-- **CPU validation (74 tests total):** the tiny long-context test uses
+- **CPU validation (76 tests total):** the tiny long-context test uses
   T=11 > `index_topk=8`, checks full prefill logits against the P2 reference,
   then chunked prefill (4+6 tokens) and a decode step at position 10 against
   the same reference; the MXFP8-checkpoint test also loads MXFP8 indexer
@@ -302,40 +302,62 @@ Starting the long-context memory work from `INFERENCEX_GLM54_PLAN.md` M1
 (`feat/shivam-glm54-m1-long-context`, stacked on the P4 branch):
 
 - **Chunked indexer top-k (`GlmLoopNeuronIndexer`):** context blocks are
-  streamed in `_INDEXER_CHUNK_TOKENS = 1024`-token chunks; each chunk computes
-  its `[T, H, chunk]` scores and merges a running top-`min(index_topk, B*S)`
-  by global cell index. The full `[B, S, 128]` key gather and
-  `[T, H, B*S]` score tensor are never built. Equal scores break ties by lower
-  global cell index (the dense `torch.topk` CPU tie order is not stable across
-  chunk shapes; this makes selection deterministic).
+  streamed in chunks of at least `_INDEXER_CHUNK_TOKENS = 1024` tokens; each
+  chunk computes its `[T, H, chunk]` scores and merges a running
+  top-`min(index_topk, B*S)` by global cell index. The full `[B, S, 128]` key
+  gather and `[T, H, B*S]` score tensor are never built. Equal scores break
+  ties by lower global cell index; selection is deterministic across chunk
+  shapes. `_indexer_chunk_blocks` grows the chunk for long contexts so decode
+  scans 1M tokens in at most `_INDEXER_MAX_CHUNKS = 8` loop iterations while
+  capping per-chunk scores at 16M floats (64 MiB); prefill T=128 at 1M context
+  still needs 256; the remaining ~1M-prefill case needs the NKI scan kernel.
+- **Neuron-friendly lowering of the chunk merge:** no `sort`/`argsort` in the
+  graph. Each chunk merges with `torch.topk(sorted=False)` to get the k-th
+  value, then `>`/`==`/`cumsum` over the combined candidates and a single
+  `scatter_` compact the selected cells. Because previous chunks only hold
+  smaller global cells and the current chunk appends ascending cells,
+  combined column order is global-index order, so threshold ties pick the
+  lower cell with `cumsum(equal) <= need`. The Python chunk loop has a static
+  trip count for a fixed block-table width (unrolled by the compiler).
 - **Gathered sparse attention (`GlmLoopNeuronMLA`):** instead of gathering the
   whole paged cache, expanding every context position through `kv_b_proj` and
   scoring `[T, H, K]` over all cells, the model gathers only the selected
   top-k cells per token (`_gather_selected_bank`) and, in the loop-cycle-1
   path, the selected cycle-0 prefix cells plus each token's own local window
-  (`_gather_window_bank`). Attention runs per token over the gathered
-  `[T, K, H, D]` keys/values with the sparse+causal mask; the full context is
-  never expanded. Masks still intersect selection with causal/request maps;
-  `_sparse_context_mask` and `_gather_cache` remain for tests/reference.
-- **Tests (74 total):** new chunked-indexer test exercises multiple chunks
+  (`_gather_window_bank`). Both gathers are flat `index_select` on
+  `cache.reshape(-1, width)` (no multi-index advanced indexing), with a
+  byte-view `index_select` for FP8 caches. Attention runs per token as 3D
+  `(token, head)` batched matmuls over the gathered `[T, K, H, D]` keys/values
+  with the sparse+causal mask; the full context is never expanded. Masks still
+  intersect selection with causal/request maps; `_sparse_context_mask` and
+  `_gather_cache` remain for tests/reference.
+- **Tests (76 total):** new chunked-indexer test exercises multiple chunks
   (forced `_INDEXER_CHUNK_TOKENS=8`) against a dense score reference; new
-  T=20 long-context test checks full prefill and 7+7+5 chunked prefill plus
-  decode across chunk boundaries. Existing P2 reference, paged decode, MXFP8
-  load and TP2 sharded-indexer tests remain green.
+  all-zero-indexer tie-break test checks exact ties pick the lowest cells; new
+  chunk-plan test covers 1M decode (8 chunks), P4 scale (3 chunks) and T=128
+  prefill memory bound; new T=20 long-context test checks full prefill and
+  7+7+5 chunked prefill plus decode across chunk boundaries. Existing P2
+  reference, paged decode, MXFP8 load and TP2 sharded-indexer tests remain
+  green.
 - **FP8 KV cache support:** `_write_cache` handles `torch.float8_e4m3fn` caches
   (selected with `--kv-cache-dtype fp8_e4m3` by the vLLM Neuron runner) with
-  static unit-scale clamping to the TRN2 e4m3 finite range (240) and writes via
-  a `uint8` view (CPU torch lacks float8 `index_put_`/gather/cat); indexer
-  chunk reads, selected-bank gather and window gather reinterpret the same
-  view and cast back to the model dtype. FP8 KV halves latent+indexer KV
+  static unit-scale clamping to the TRN2 e4m3 finite range (240). On device it
+  uses float8 `index_put_` (same op as the dense FP8 contrib caches); CPU tests
+  use a `uint8` flat-write fallback (CPU torch lacks float8 `index_put_`). The
+  indexer chunk reads and both gathers use the byte-view `index_select` and
+  cast back to the model dtype. FP8 KV halves latent+indexer KV
   (127,488 -> 63,744 B/token), enabling ~1 GiB/rank/seq at 1M context. CPU
   test: tiny T=11 long-context FP8-cache logits stay within max 0.012 / mean
   0.002 of the fp32 reference, plus clamp round-trip check.
-- **Not yet device-tested / limitations:** the chunk loop and argsort tie-break
-  run in eager PyTorch on CPU; lowering this to Neuron compiled graphs needs a
-  static/NKI kernel (dynamic context chunk loop and sort are not practical to
-  unroll for 1M context). Next M1 steps: NKI sparse indexer/MLA kernel,
-  FP8 KV + DCP/offload, native MXFP8/FP8 weight path.
+- **Not yet device-tested / limitations:** the lowered chunk merge, flat
+  gathers and 3D sparse attention are compile-friendly torch ops (no
+  argsort/sort; topk, cumsum, scatter_, index_select, 3D matmul) but still
+  need a P4-compile-on-Trn2 run. The chunk loop is statically unrolled for a
+  fixed block-table width (≤3 chunks at P4 2304 context, 8 for long-context
+  decode); long-context prefill (T=128 at 1M tokens) still needs a single NKI
+  scan kernel with an internal block loop. Also still open: DCP/offload,
+  native MXFP8/FP8 weight path, per-token expansion cost at prefill for large
+  top-k, and device validation of FP8 KV.
 
 ## Run tests
 
@@ -343,7 +365,7 @@ The P0–P2 tests are CPU-only (no Neuron device, no weights):
 
 ```bash
 pytest contrib/models/glm_loop/test/unit -q
-# 74 passed
+# 76 passed
 ```
 
 ## Install (for later phases)
@@ -362,7 +384,7 @@ This adds the `vllm.general_plugins` entry point `glm_loop = glm_loop_neuron:reg
 | **P1** | MLA projections/attention + DSA indexer top-2048 + shared-indexer anchors; MXFP8/BF16 loader; per-layer CPU parity vs reference on tiny config | **DONE (CPU parity)** — `rope.py`, `loader.py`, `attention.py`; 17 new tests (47 total) |
 | **P2** | 256-expert top-8 sigmoid routing + shared expert; prelude/loop×2/coda execution + loop gate; KV cache, TP/EP sharding; tiny logits parity | **DONE (CPU parity)** — 60 tests at P2 end |
 | **P3** | Full 754B bring-up on `trn2.48xlarge` (MXFP8 on device, TP/EP, compile, short-context text smoke) | **DONE (device smoke)** — 21.63 GiB BF16 weights/rank + 0.36 GiB KV, chat `"The capital of France is Paris."`, 0 errors (see P3 device smoke above) |
-| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **DONE (device smoke) + M1 CPU start** — max_model_len=2304, 2100-token prompt served on trn2 (0 errors); chunked top-k indexer + gathered sparse attention CPU parity (74 tests); MXFP8/FP8 kernels, FP8 KV/offload, concurrency/MTP, accuracy, vision next |
+| **P4** | DSA indexer long context, MXFP8/FP8 performance kernels, accuracy; vision encoder + projector, optional MTP | **DONE (device smoke) + M1 CPU start** — max_model_len=2304, 2100-token prompt served on trn2 (0 errors); chunked top-k indexer + gathered sparse attention CPU parity (76 tests); MXFP8/FP8 kernels, FP8 KV/offload, concurrency/MTP, accuracy, vision next |
 | **P5** | Accuracy/latency benchmarks, docs, upstream PR | Planned |
 
 ### Why P0 is a standalone plugin

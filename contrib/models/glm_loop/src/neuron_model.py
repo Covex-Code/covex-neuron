@@ -341,6 +341,10 @@ def _write_cache(cache: torch.Tensor, values: torch.Tensor, meta: dict) -> None:
             .to(cache.dtype)
             .contiguous()
         )
+        if not cache.is_cpu:
+            # Device float8 index_put_ (same op as dense FP8 contrib caches).
+            cache.index_put_((blocks, heads, offsets), stored)
+            return
         width = cache.shape[-1]
         slots = blocks * block_size + offsets
         flat_idx = (
@@ -391,6 +395,31 @@ def _sparse_context_mask(
 
 
 _INDEXER_CHUNK_TOKENS = 1024
+#: Bound the static chunk-loop trip count for compiled graphs (long-context
+#: decode scans the whole paged context in at most this many chunks).
+_INDEXER_MAX_CHUNKS = 8
+#: Cap the float32 score elements ``heads * T * B * chunk_tokens`` per chunk
+#: (~64 MiB) so growing the chunk for long contexts stays within HBM.
+_INDEXER_CHUNK_SCORE_BUDGET = 16 * 1024 * 1024
+
+
+def _indexer_chunk_blocks(
+    nb: int, block_size: int, num_tokens: int, batch: int, heads: int
+) -> int:
+    """Pick the block-table chunk width for the indexer scan.
+
+    Keeps at least ``_INDEXER_CHUNK_TOKENS`` tokens per chunk. For long
+    contexts the chunk grows (bounded by the per-chunk score budget) so
+    decode completes the scan in at most ``_INDEXER_MAX_CHUNKS`` static loop
+    iterations.
+    """
+    min_blocks = max(1, _INDEXER_CHUNK_TOKENS // block_size)
+    target = max(1, -(-nb // _INDEXER_MAX_CHUNKS))
+    budget_tokens = _INDEXER_CHUNK_SCORE_BUDGET // max(
+        num_tokens * batch * heads, 1
+    )
+    budget_blocks = max(1, budget_tokens // block_size)
+    return max(min_blocks, min(target, budget_blocks))
 
 
 def _gather_selected_bank(
@@ -404,17 +433,29 @@ def _gather_selected_bank(
     """
     b_layout, nb = block_table.shape
     block_size = cache.shape[2]
+    width = cache.shape[-1]
     s = nb * block_size
     total = b_layout * s
     safe = cells.to(torch.long).clamp(0, max(total - 1, 0))
     req_idx = safe // s
     ctx_pos = safe % s
-    block_ids = block_table.to(torch.long)[req_idx, ctx_pos // block_size]
+    # Leading-dim index_select on flat cache rows keeps this lowering to the
+    # compact gather op (no multi-index advanced indexing).
+    table = block_table.to(torch.long).reshape(-1)
+    block_ids = table.index_select(
+        0, (req_idx * nb + ctx_pos // block_size).reshape(-1)
+    ).reshape_as(ctx_pos)
     offsets = ctx_pos % block_size
+    row_ids = (block_ids * block_size + offsets).reshape(-1)
+    cache_rows = cache.reshape(cache.shape[0] * cache.shape[1] * block_size, width)
     if cache.dtype in _FP8_CACHE_DTYPES:
-        rows = cache.view(torch.uint8)[block_ids, 0, offsets]
-        return rows.view(cache.dtype)
-    return cache[block_ids, 0, offsets]
+        # Byte gather for FP8 (CPU torch has no float8 index_select; the view
+        # is also the simplest graph op for the device compiler).
+        rows = cache_rows.view(torch.uint8)
+        return rows.index_select(0, row_ids).reshape(
+            *ctx_pos.shape, width
+        ).view(cache.dtype)
+    return cache_rows.index_select(0, row_ids).reshape(*ctx_pos.shape, width)
 
 
 def _gather_window_bank(
@@ -426,21 +467,28 @@ def _gather_window_bank(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gather each token's causal local window from its own request cache."""
     block_size = cache.shape[2]
+    width = cache.shape[-1]
     nb = block_table.shape[1]
     s = nb * block_size
     offsets = torch.arange(1 - window, 1, device=positions.device)
     win_pos = positions.to(torch.int64).unsqueeze(1) + offsets.unsqueeze(0)
     valid = (win_pos >= 0) & (win_pos < s)
     safe = win_pos.clamp(0, s - 1)
-    table_rows = block_table.to(torch.long)[req_idx]
-    block_ids = table_rows.gather(1, safe // block_size)
+    table = block_table.to(torch.long).reshape(-1)
+    req = req_idx.to(torch.long).unsqueeze(1)
+    block_ids = table.index_select(
+        0, (req * nb + safe // block_size).reshape(-1)
+    ).reshape_as(safe)
     offsets_in_block = safe % block_size
+    row_ids = (block_ids * block_size + offsets_in_block).reshape(-1)
+    cache_rows = cache.reshape(cache.shape[0] * cache.shape[1] * block_size, width)
     if cache.dtype in _FP8_CACHE_DTYPES:
-        bank = cache.view(torch.uint8)[block_ids, 0, offsets_in_block].view(
-            cache.dtype
-        )
+        rows = cache_rows.view(torch.uint8)
+        bank = rows.index_select(0, row_ids).reshape(
+            *safe.shape, width
+        ).view(cache.dtype)
     else:
-        bank = cache[block_ids, 0, offsets_in_block]
+        bank = cache_rows.index_select(0, row_ids).reshape(*safe.shape, width)
     return bank, win_pos, valid
 
 
@@ -860,7 +908,9 @@ class GlmLoopNeuronIndexer(nn.Module):
             (t, k_sel), float("-inf"), dtype=torch.float32, device=x.device
         )
         run_idx = torch.full((t, k_sel), -1, dtype=torch.long, device=x.device)
-        chunk_blocks = max(1, _INDEXER_CHUNK_TOKENS // block_size)
+        chunk_blocks = _indexer_chunk_blocks(
+            nb, block_size, t, b, self.heads
+        )
         p = pos.view(t, 1, 1)
         req = token_req.unsqueeze(-1)
         req_ids = torch.arange(b, device=x.device)
@@ -901,17 +951,37 @@ class GlmLoopNeuronIndexer(nn.Module):
             combined_idx = torch.cat(
                 (run_idx, global_idx.unsqueeze(0).expand(t, -1)), dim=1
             )
-            # Deterministic tie-break: lower global cell index wins, matching
-            # the dense torch.topk order on CPU for equal scores (ReLU zeros).
-            by_index = torch.argsort(combined_idx, dim=1, stable=True)
-            vals_by_index = combined_vals.gather(1, by_index)
-            idx_by_index = combined_idx.gather(1, by_index)
-            by_value = torch.argsort(
-                vals_by_index, dim=1, descending=True, stable=True
+            # Merge the running top-k with this chunk without sort/argsort so
+            # the whole scan lowers to Neuron topk/compare/cumsum/scatter ops.
+            # ``combined_idx`` is ascending per row (previous chunks hold only
+            # smaller cells, the current chunk appends ascending cells), so
+            # breaking threshold ties by column order prefers the lower cell.
+            top_vals, _ = torch.topk(
+                combined_vals, k_sel, dim=1, sorted=False
             )
-            picked = by_value[:, :k_sel]
-            run_vals = vals_by_index.gather(1, picked)
-            run_idx = idx_by_index.gather(1, picked)
+            threshold = top_vals.amin(dim=1, keepdim=True)
+            greater = combined_vals > threshold
+            equal = combined_vals == threshold
+            need = k_sel - greater.sum(dim=1, keepdim=True).to(torch.float32)
+            equal_rank = torch.cumsum(equal.to(torch.float32), dim=1)
+            selected = greater | (equal & (equal_rank <= need))
+            rank = torch.cumsum(selected.to(torch.float32), dim=1) - 1
+            out_pos = torch.where(
+                selected, rank, torch.full_like(rank, float(k_sel))
+            ).to(torch.long)
+            buf_vals = torch.full(
+                (t, k_sel + 1),
+                float("-inf"),
+                dtype=torch.float32,
+                device=x.device,
+            )
+            buf_idx = torch.full(
+                (t, k_sel + 1), -1, dtype=torch.long, device=x.device
+            )
+            buf_vals.scatter_(1, out_pos, combined_vals)
+            buf_idx.scatter_(1, out_pos, combined_idx)
+            run_vals = buf_vals[:, :k_sel]
+            run_idx = buf_idx[:, :k_sel]
         return run_idx.to(torch.long)
 
 class GlmLoopNeuronMLA(nn.Module):
@@ -1154,16 +1224,27 @@ class GlmLoopNeuronMLA(nn.Module):
         ``q`` is ``[T, H, D]``; ``keys`` ``[T, K, H, D]``; ``vals``
         ``[T, K, H, Dv]``; ``mask`` ``[T, K]``.
         """
-        t = q.shape[0]
-        qf = q.float().unsqueeze(2)  # [T, H, 1, D]
-        kf = keys.float().permute(0, 2, 3, 1)  # [T, H, D, K]
-        scores = torch.matmul(qf, kf).squeeze(2) * self.scaling  # [T, H, K]
+        t, heads, k_sel = keys.shape[0], keys.shape[2], keys.shape[1]
+        # 3D batched matmuls over (token, head) pairs, matching the dense P4
+        # lowering; avoids 4D broadcast matmul in the compiled graph.
+        qf = q.float().reshape(t * heads, 1, q.shape[-1])
+        kf = (
+            keys.float()
+            .permute(0, 2, 3, 1)
+            .reshape(t * heads, q.shape[-1], k_sel)
+        )
+        scores = torch.matmul(qf, kf).reshape(t, heads, k_sel) * self.scaling
         scores = torch.where(
             mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf"))
         )
         probs = torch.softmax(scores, dim=-1)
-        vf = vals.float().permute(0, 2, 1, 3)  # [T, H, K, Dv]
-        attn = torch.matmul(probs.unsqueeze(2), vf).squeeze(2)
+        vf = (
+            vals.float()
+            .permute(0, 2, 1, 3)
+            .reshape(t * heads, k_sel, self.v_head)
+        )
+        attn = torch.matmul(probs.reshape(t * heads, 1, k_sel), vf)
+        attn = attn.reshape(t, heads, self.v_head)
         return attn.to(q.dtype).reshape(t, self.heads * self.v_head)
 
 class GlmLoopNeuronDecoderLayer(nn.Module):
