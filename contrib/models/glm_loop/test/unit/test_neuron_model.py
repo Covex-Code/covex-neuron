@@ -479,6 +479,45 @@ def test_long_context_chunked_indexer_and_sparse_attention(monkeypatch):
     assert torch.allclose(dec, full[19:20], atol=3e-4, rtol=3e-4)
 
 
+def test_fp8_kv_cache_path_and_clamp():
+    cfg = _tiny_cfg()
+    state = full_tests._make_full_state(cfg, seed=61)
+    ids = torch.tensor([2, 8, 1, 6, 4, 9, 3, 7, 5, 0, 2])
+    positions = torch.arange(ids.shape[0])
+
+    ref_model = model_mod.GlmLoopForConditionalGeneration(cfg, dtype=torch.float32)
+    ref_model.load_weights(state.items())
+    full = ref_model(ids, positions)
+
+    model = neuron_model.GlmLoopForCausalLM(cfg, dtype=torch.float32)
+    model._load_from_tensor_map(state)
+    caches = _make_caches(cfg, num_blocks=4, dtype=torch.float8_e4m3fn)
+    assert next(iter(caches.values()))[0].dtype == torch.float8_e4m3fn
+    model.bind_kv_cache(caches)
+    meta = _meta_for(11, [[1, 2, 3]])
+    logits = model(ids, positions, attn_metadata=_metadata(cfg, meta))
+    assert torch.isfinite(logits).all()
+    # Static unit-scale FP8 KV cache: close to the fp32 reference (tiny model).
+    diff = (logits - full).abs()
+    assert diff.max() < 0.05
+    assert diff.mean() < 0.01
+
+    # Writes clamp to the TRN2 e4m3 finite range and round-trip through uint8.
+    cache = torch.zeros(2, 1, 4, 4, dtype=torch.float8_e4m3fn)
+    meta_one = {
+        "slot_mapping": torch.tensor([0], dtype=torch.long),
+        "block_size": 4,
+        "block_table_tensor": torch.tensor([[0]], dtype=torch.long),
+    }
+    neuron_model._write_cache(
+        cache, torch.tensor([[300.0, -300.0, 1.5, -0.25]]), meta_one
+    )
+    stored = cache.view(torch.uint8)[0, 0, 0].view(torch.float8_e4m3fn).float()
+    assert torch.isfinite(stored).all()
+    assert stored.abs().max() <= neuron_model._FP8_CLAMP_MAX
+    assert torch.allclose(stored, torch.tensor([[240.0, -240.0, 1.5, -0.25]]), atol=0.2)
+
+
 def test_sharded_indexer_tp2_matches_full():
     import threading
 

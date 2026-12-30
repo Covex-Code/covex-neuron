@@ -165,6 +165,13 @@ except Exception:  # pragma: no cover - CPU unit tests without vllm-neuron
 _NULL_BLOCK_ID = 0
 _SLOT_CACHE_PREFIX = "slots."
 _INDEXER_CACHE_PREFIX = "indexer."
+_FP8_CACHE_DTYPES = tuple(
+    getattr(torch, name)
+    for name in ("float8_e4m3fn", "float8_e5m2")
+    if hasattr(torch, name)
+)
+# TRN2 e4m3fn with inf: max finite is 240 (vllm_neuron.utils.dtype_utils).
+_FP8_CLAMP_MAX = 240.0
 
 
 def _slot_cache_name(slot: int) -> str:
@@ -324,7 +331,27 @@ def _write_cache(cache: torch.Tensor, values: torch.Tensor, meta: dict) -> None:
         meta["slot_mapping"], block_size, cache.shape[0]
     )
     heads = torch.zeros_like(blocks)
-    cache.index_put_((blocks, heads, offsets), values.to(cache.dtype))
+    if cache.dtype in _FP8_CACHE_DTYPES:
+        # Static unit-scale FP8 KV cache: clamp to the TRN2 e4m3 finite range
+        # before the cast. Write through a uint8 view: float8 index_put_ is not
+        # implemented on CPU torch. Read paths cast back to the model dtype.
+        stored = (
+            values.float()
+            .clamp(-_FP8_CLAMP_MAX, _FP8_CLAMP_MAX)
+            .to(cache.dtype)
+            .contiguous()
+        )
+        width = cache.shape[-1]
+        slots = blocks * block_size + offsets
+        flat_idx = (
+            slots[:, None] * width + torch.arange(width, device=values.device)[None, :]
+        ).reshape(-1)
+        cache.view(torch.uint8).view(-1)[flat_idx] = stored.view(torch.uint8).reshape(-1)
+    else:
+        cache.index_put_(
+            (blocks, heads, offsets),
+            values.to(cache.dtype),
+        )
 
 
 def _gather_cache(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
@@ -384,6 +411,9 @@ def _gather_selected_bank(
     ctx_pos = safe % s
     block_ids = block_table.to(torch.long)[req_idx, ctx_pos // block_size]
     offsets = ctx_pos % block_size
+    if cache.dtype in _FP8_CACHE_DTYPES:
+        rows = cache.view(torch.uint8)[block_ids, 0, offsets]
+        return rows.view(cache.dtype)
     return cache[block_ids, 0, offsets]
 
 
@@ -405,7 +435,12 @@ def _gather_window_bank(
     table_rows = block_table.to(torch.long)[req_idx]
     block_ids = table_rows.gather(1, safe // block_size)
     offsets_in_block = safe % block_size
-    bank = cache[block_ids, 0, offsets_in_block]
+    if cache.dtype in _FP8_CACHE_DTYPES:
+        bank = cache.view(torch.uint8)[block_ids, 0, offsets_in_block].view(
+            cache.dtype
+        )
+    else:
+        bank = cache[block_ids, 0, offsets_in_block]
     return bank, win_pos, valid
 
 
@@ -837,7 +872,14 @@ class GlmLoopNeuronIndexer(nn.Module):
             chunk_nb = block_end - block_start
             chunk_len = chunk_nb * block_size
             blocks = block_table[:, block_start:block_end]
-            k_chunk = cache[blocks].reshape(b, chunk_len, self.head_dim)
+            if cache.dtype in _FP8_CACHE_DTYPES:
+                k_chunk = (
+                    cache.view(torch.uint8)[blocks]
+                    .view(cache.dtype)
+                    .reshape(b, chunk_len, self.head_dim)
+                )
+            else:
+                k_chunk = cache[blocks].reshape(b, chunk_len, self.head_dim)
             k_flat = k_chunk.reshape(b * chunk_len, self.head_dim).float()
             per_head = torch.matmul(q_by_head, k_flat.transpose(0, 1))
             per_head = torch.relu(per_head * self.softmax_scale)
@@ -1058,7 +1100,9 @@ class GlmLoopNeuronMLA(nn.Module):
                 )
             s_pre = pre_table.shape[1] * prefix_cache.shape[2]
             total_pre = b * s_pre
-            bank_pre = _gather_selected_bank(prefix_cache, pre_table, topk_long)
+            bank_pre = _gather_selected_bank(
+                prefix_cache, pre_table, topk_long
+            ).to(dtype)
             safe_pre = topk_long.clamp(0, total_pre - 1)
             b_pre = safe_pre // s_pre
             c_pre = safe_pre % s_pre
@@ -1077,10 +1121,10 @@ class GlmLoopNeuronMLA(nn.Module):
                 cache, block_table, req_idx, pos, win
             )
             mask_win = win_valid & has_req.unsqueeze(1)
-            bank = torch.cat((bank_pre, bank_win), dim=1)
+            bank = torch.cat((bank_pre, bank_win.to(dtype)), dim=1)
             mask = torch.cat((mask_pre, mask_win), dim=1)
         else:
-            bank = _gather_selected_bank(cache, block_table, topk_long)
+            bank = _gather_selected_bank(cache, block_table, topk_long).to(dtype)
             safe = topk_long.clamp(0, total_cur - 1)
             b_idx = safe // s_cur
             c_idx = safe % s_cur
