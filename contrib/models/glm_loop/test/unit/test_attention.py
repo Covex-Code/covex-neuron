@@ -299,7 +299,11 @@ def test_indexer_scores_and_topk_match_reference():
     assert topk.shape == (tokens, cfg.index_topk)
     # Rows with at least index_topk causal keys select exactly the reference top-k.
     for t in range(cfg.index_topk - 1, tokens):
-        expected = set(ref_scores[t].topk(cfg.index_topk).indices.tolist())
+        expected = set(
+            torch.argsort(
+                ref_scores[t], descending=True, stable=True
+            )[: cfg.index_topk].tolist()
+        )
         assert set(topk[t].tolist()) == expected
         assert all(0 <= i <= t for i in topk[t].tolist())
 

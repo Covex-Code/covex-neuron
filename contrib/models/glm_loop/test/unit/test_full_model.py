@@ -134,7 +134,7 @@ def _ref_indexer_topk(state, cfg, prefix, x, q_resid, cos, sin, layer_idx):
             per_head = torch.einsum("hd,d->h", q[t], k[s]) * dim**-0.5
             scores[t, s] = (weights[t] * per_head.relu()).sum()
     k_top = min(cfg.index_topk, tokens)
-    return scores.topk(k_top, dim=-1).indices
+    return torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :k_top]
 
 
 def _ref_expand_bank(kv_b_weight, cfg, bank):

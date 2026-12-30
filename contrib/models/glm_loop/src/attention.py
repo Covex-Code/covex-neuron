@@ -202,7 +202,10 @@ class GlmLoopIndexer(nn.Module):
         """Return ``[tokens, min(index_topk, tokens)]`` selected key indices."""
         scores = self.scores(x, q_resid, cos, sin, causal=causal)
         k = min(self.topk, scores.shape[-1])
-        return scores.topk(k, dim=-1).indices
+        # Deterministic tie-break: equal scores prefer the lower key index.
+        # torch.topk tie order is not stable across PyTorch versions (the
+        # neuron path lowers to a deterministic topk/cumsum merge).
+        return torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :k]
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], prefix: str = ""
