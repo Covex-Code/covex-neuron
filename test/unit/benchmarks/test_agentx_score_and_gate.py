@@ -299,7 +299,8 @@ def _stage_valid_six_point_workspace(
         )
         + " |"
     )
-    target_line = "| [Decode buckets 2, 4](benchmarks/results/2026-12-10-ergo-decode-buckets.md) *(preliminary)* | **19.9** (+42%) | **12.8** (+11%) | — | — | — | — |"
+    target_line = "| [Dec 5–6, 2026 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) (`buckets 1, 8, 16, 32`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |"
+    assert target_line in base_readme, "baseline row missing from README.md"
     head_readme = base_readme.replace(target_line, target_line + "\n" + new_readme_row)
     (root / "README.md").write_text(head_readme)
     body = _build_checked_promotion_body(template, pts, base_points=base_pts)
@@ -469,7 +470,13 @@ class TestAgentXScorerAndPRGate(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_11_readme_ergo_row_only_split_pr_blocked_even_with_no_perf_change(self) -> None:
-        head_readme = self.base_readme.replace("**19.9** (+42%)", "**24.7** (+77%)")
+        target_line = "| [Dec 5–6, 2026 baseline](benchmarks/results/2026-12-05-ergo-agentx-baseline.md) (`buckets 1, 8, 16, 32`) | 14.0 | 11.5 | 4.34 | 0.97 | 0.57 | 0.46 |"
+        self.assertIn(target_line, self.base_readme)
+        head_readme = self.base_readme.replace(
+            target_line,
+            target_line
+            + "\n| [Unverified update](benchmarks/results/fake.md) *(preliminary)* | **24.7** (+77%) | — | — | — | — | — |",
+        )
         ok, errs, _ = gate_mod.validate_gate(
             REPO_ROOT,
             ["README.md"],

@@ -10,47 +10,39 @@
     .tick-x { font-size: 13px; font-weight: 600; fill: #F0F6FC; text-anchor: middle; }
     .tick-sub { font-size: 11.5px; font-weight: 400; fill: #7D8590; text-anchor: middle; }
     .val-active { font-size: 13px; font-weight: 700; fill: #F0F6FC; paint-order: stroke; stroke: #11161F; stroke-width: 4.5px; stroke-linejoin: round; }
-    .val-delta { font-size: 12px; font-weight: 600; fill: #A5B4FC; }
-    .val-delta-teal { font-size: 12px; font-weight: 600; fill: #5EEAD4; }
-    .val-delta-amber { font-size: 11.5px; font-weight: 600; fill: #FBBF24; }
-    .val-base { font-size: 12.5px; font-weight: 500; fill: #94A3B8; paint-order: stroke; stroke: #11161F; stroke-width: 4px; stroke-linejoin: round; }
+    .val-delta-em { font-size: 12px; font-weight: 600; fill: #6EE7B7; }
+    .val-base { font-size: 12px; font-weight: 500; fill: #94A3B8; paint-order: stroke; stroke: #11161F; stroke-width: 4px; stroke-linejoin: round; }
   </style>
 
   <rect x="0.5" y="0.5" width="999" height="371" rx="10" fill="#11161F" stroke="#28303D" stroke-width="1"/>
 
   <!-- Top Legend & Unit Strip -->
-  <line x1="28" y1="34" x2="48" y2="34" stroke="#818CF8" stroke-width="2.75"/>
-  <circle cx="38" cy="34" r="3.8" fill="#818CF8" stroke="#11161F" stroke-width="1.5"/>
-  <text x="56" y="38.2" class="f leg-active">Buckets 2, 4 (C1, C4)</text>
+  <line x1="28" y1="32" x2="48" y2="32" stroke="#34D399" stroke-width="2.8"/>
+  <circle cx="38" cy="32" r="4.4" fill="#34D399" stroke="#11161F" stroke-width="1.5"/>
+  <text x="55" y="36" class="f leg-active">Current best: MXFP4 + DSpark + Pipe (prelim. C16, C32)</text>
 
-  <circle cx="206" cy="34" r="4.6" fill="#2DD4BF" stroke="#11161F" stroke-width="1.5"/>
-  <text x="218" y="38.2" class="f leg-active">D-Stack (prelim. C24)</text>
+  <line x1="418" y1="32" x2="438" y2="32" stroke="#64748B" stroke-width="1.85" stroke-dasharray="4 3"/>
+  <circle cx="428" cy="32" r="3.4" fill="#11161F" stroke="#94A3B8" stroke-width="1.5"/>
+  <text x="445" y="36" class="f leg-base">Dec 5–6 baseline</text>
 
-  <circle cx="378" cy="34" r="4.4" fill="#F59E0B" stroke="#11161F" stroke-width="1.5"/>
-  <text x="390" y="38.2" class="f leg-active">MXFP4 SA-2 (prelim. C24)</text>
+  <text x="960" y="36" class="f meta">P90 tok/s/user (1 / P90 ITL) · higher is better</text>
 
-  <line x1="572" y1="34" x2="592" y2="34" stroke="#64748B" stroke-width="1.8" stroke-dasharray="5 3.5"/>
-  <circle cx="582" cy="34" r="3.4" fill="#11161F" stroke="#94A3B8" stroke-width="1.6"/>
-  <text x="600" y="38.2" class="f leg-base">Dec 5–6 baseline</text>
-
-  <text x="964" y="38.2" class="f meta">P90 tok/s/user · higher is better</text>
-
-  <!-- Minimal Horizontal Gridlines -->
-  <line x1="84" y1="94.0" x2="960" y2="94.0" stroke="#1E2633" stroke-width="1"/>
-  <text x="72" y="98.5" class="f tick-y">20</text>
-  <line x1="84" y1="146.5" x2="960" y2="146.5" stroke="#1E2633" stroke-width="1"/>
-  <text x="72" y="151.0" class="f tick-y">15</text>
-  <line x1="84" y1="199.0" x2="960" y2="199.0" stroke="#1E2633" stroke-width="1"/>
-  <text x="72" y="203.5" class="f tick-y">10</text>
-  <line x1="84" y1="251.5" x2="960" y2="251.5" stroke="#1E2633" stroke-width="1"/>
-  <text x="72" y="256.0" class="f tick-y">5</text>
+  <!-- Horizontal Gridlines -->
+  <line x1="84" y1="249.5" x2="960" y2="249.5" stroke="#1E2633" stroke-width="1"/>
+  <text x="72" y="254.0" class="f tick-y">4</text>
+  <line x1="84" y1="195.0" x2="960" y2="195.0" stroke="#1E2633" stroke-width="1"/>
+  <text x="72" y="199.5" class="f tick-y">8</text>
+  <line x1="84" y1="140.5" x2="960" y2="140.5" stroke="#1E2633" stroke-width="1"/>
+  <text x="72" y="145.0" class="f tick-y">12</text>
+  <line x1="84" y1="86.0" x2="960" y2="86.0" stroke="#1E2633" stroke-width="1"/>
+  <text x="72" y="90.5" class="f tick-y">16</text>
   <text x="72" y="308.5" class="f tick-y">0</text>
 
   <!-- Y-Axis Label -->
-  <text x="26" y="192" transform="rotate(-90 26 192)" class="f axis-y">P90 tok/s/user</text>
+  <text x="26" y="195" transform="rotate(-90 26 195)" class="f axis-y">P90 tok/s/user</text>
 
-  <!-- Subtle Lift Tint on Measured Segment (C1 -> C4) -->
-  <polygon points="114.0,95.35 193.35,169.98 193.35,183.51 114.0,157.35" fill="#818CF8" fill-opacity="0.08"/>
+  <!-- Subtle Lift Tint on Measured Segment (C16 -> C32) -->
+  <polygon points="510.77,212.49 934.0,234.38 934.0,297.73 510.77,290.78" fill="#34D399" fill-opacity="0.10"/>
 
   <!-- Zero Baseline & X Ticks -->
   <line x1="84" y1="304" x2="960" y2="304" stroke="#334155" stroke-width="1.25"/>
@@ -74,33 +66,26 @@
   <text x="934.0" y="344" class="f tick-sub">32 users</text>
 
   <!-- Dec 5-6 Baseline Curve -->
-  <polyline points="114.0,157.35 193.35,183.51 299.16,258.47 510.77,293.87 722.39,298.05 934.0,299.16" fill="none" stroke="#64748B" stroke-width="1.85" stroke-dasharray="5 4" stroke-linejoin="round"/>
-  <circle cx="114.0" cy="157.35" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="114.0" y="175.35" text-anchor="middle" class="f val-base">14.0</text>
-  <circle cx="193.35" cy="183.51" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="193.35" y="201.51" text-anchor="middle" class="f val-base">11.5</text>
-  <circle cx="299.16" cy="258.47" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="299.16" y="247.47" text-anchor="middle" class="f val-base">4.34</text>
-  <circle cx="510.77" cy="293.87" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="510.77" y="282.87" text-anchor="middle" class="f val-base">0.96</text>
-  <circle cx="722.39" cy="298.05" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="712.39" y="296.05" text-anchor="end" class="f val-base">0.57</text>
-  <circle cx="934.0" cy="299.16" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
-  <text x="934.0" y="288.16" text-anchor="middle" class="f val-base">0.46</text>
+  <polyline points="114.0,113.66 193.35,147.59 299.16,244.87 510.77,290.78 722.39,296.23 934.0,297.73" fill="none" stroke="#64748B" stroke-width="1.85" stroke-dasharray="5 4" stroke-linejoin="round"/>
+  <circle cx="114.0" cy="113.66" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="114.0" y="101.66" text-anchor="middle" class="f val-base">14.0</text>
+  <circle cx="193.35" cy="147.59" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="201.35" y="137.59" text-anchor="start" class="f val-base">11.5</text>
+  <circle cx="299.16" cy="244.87" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="299.16" y="232.87" text-anchor="middle" class="f val-base">4.34</text>
+  <circle cx="510.77" cy="290.78" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="501.77" y="283.78" text-anchor="end" class="f val-base">0.97</text>
+  <circle cx="722.39" cy="296.23" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="722.39" y="285.23" text-anchor="middle" class="f val-base">0.57</text>
+  <circle cx="934.0" cy="297.73" r="3.8" fill="#11161F" stroke="#94A3B8" stroke-width="1.75"/>
+  <text x="924.0" y="294.73" text-anchor="end" class="f val-base">0.46</text>
 
-  <!-- Measured Decode Buckets 2, 4 Curve (C1, C4) -->
-  <polyline points="114.0,95.35 193.35,169.98" fill="none" stroke="#818CF8" stroke-width="2.85" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="114.0" y1="152.35" x2="114.0" y2="101.35" stroke="#3730A3" stroke-width="1.5"/>
-  <circle cx="114.0" cy="95.35" r="4.6" fill="#818CF8" stroke="#11161F" stroke-width="1.8"/>
-  <circle cx="193.35" cy="169.98" r="4.6" fill="#818CF8" stroke="#11161F" stroke-width="1.8"/>
-  <text x="114.0" y="83.35" text-anchor="middle" class="f val-active">19.9 <tspan class="val-delta">(+42%)</tspan></text>
-  <text x="201.35" y="157.98" text-anchor="start" class="f val-active">12.8 <tspan class="val-delta">(+11%)</tspan></text>
-
-  <!-- Preliminary C24 Merged Milestones: D-Stack (#25/#26/#46) & Native MXFP4 SA-2 (#42) -->
-  <line x1="722.39" y1="293.55" x2="722.39" y2="244.53" stroke="#115E59" stroke-width="1.6" stroke-dasharray="3 2.5"/>
-  <circle cx="722.39" cy="272.15" r="4.6" fill="#F59E0B" stroke="#11161F" stroke-width="1.7"/>
-  <text x="733.39" y="276.65" text-anchor="start" class="f val-active">3.03 <tspan class="val-delta-amber">(925 tok/s/chip)</tspan></text>
-
-  <circle cx="722.39" cy="238.03" r="5.2" fill="#2DD4BF" stroke="#11161F" stroke-width="1.8"/>
-  <text x="722.39" y="225.03" text-anchor="middle" class="f val-active">6.28 <tspan class="val-delta-teal">(11.1× base)</tspan></text>
+  <!-- Current Best (Preliminary): Native MXFP4 + DSpark + Async Prefill Pipeline (#65) -->
+  <line x1="510.77" y1="285.78" x2="510.77" y2="218.49" stroke="#065F46" stroke-width="1.6" stroke-dasharray="3 2.5"/>
+  <line x1="934.0" y1="292.73" x2="934.0" y2="240.38" stroke="#065F46" stroke-width="1.6" stroke-dasharray="3 2.5"/>
+  <line x1="510.77" y1="212.49" x2="934.0" y2="234.38" stroke="#34D399" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="510.77" cy="212.49" r="5.4" fill="#34D399" stroke="#11161F" stroke-width="1.9"/>
+  <text x="510.77" y="198.49" text-anchor="middle" class="f val-active" data-conc="C16" data-metric="p90_decode">6.72 <tspan class="val-delta-em">(6.9× base)</tspan></text>
+  <circle cx="934.0" cy="234.38" r="5.4" fill="#34D399" stroke="#11161F" stroke-width="1.9"/>
+  <text x="942.0" y="220.38" text-anchor="end" class="f val-active" data-conc="C32" data-metric="p90_decode">5.11 <tspan class="val-delta-em">(11.1× base)</tspan></text>
 </svg>
