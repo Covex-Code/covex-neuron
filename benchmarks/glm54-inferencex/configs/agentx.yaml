@@ -1,0 +1,15 @@
+# AgentX (agentic-coding) config for GLM-5.4.
+# The harness/traces are external and licensed; do not commit them.
+scenario: agentic-coding
+harness: agentx-harness==1.1.3          # pinned by GLM-5.4 NVIDIA PRs (verify configs/agentx-harness-versions.yaml)
+traces: semianalysis_cc_traces_weka_062126
+window_s: 3600
+warmup_s: 60
+concurrency: [1, 4, 8, 16]              # add 24/32 if KV memory allows
+prefix_cache: reset-between-points
+# 1M context, FP8 KV, native MXFP8, MTP K=3 on the NVIDIA reference; Trainium2
+# community/unofficial and (as of this harness) BF16/no-MTP/no-1M-context.
+runner:
+  program: run_agentx.py
+  args: >
+    --harness-cmd "<agentx-harness ... --output-dir <OUT>/c16>" --chips 16 --output-dir <OUT>

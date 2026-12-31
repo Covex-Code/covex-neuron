@@ -1,0 +1,24 @@
+# InferenceX fixed-seq-len: 1024/1024 (PR-sweep pair) mapped onto run_fixed_seq.py.
+# The first block mirrors InferenceX's scenario/search-space keys for provenance;
+# the `runner` block is the exact command this repo's client-side runner uses.
+scenario: fixed-seq-len
+isl: 1024
+osl: 1024
+# InferenceX search-space keys (documented for parity; our runner uses `runner` below):
+#   gpus-per-worker, tp, ep, dp-attn, pp, dcp-size, pcp-size, conc-start, conc-end,
+#   srt-recipe, precision, framework, runner
+gpus-per-worker: 1          # one trn2.48xlarge = 16 chips
+tp: 64
+ep: 64
+pp: 1
+dcp-size: 1
+pcp-size: 1
+conc-start: 1
+conc-end: 16
+precision: bf16             # Trainium2 bring-up uses BF16-dequantized weights (native MXFP8/FP8 pending)
+framework: vllm
+runner:
+  program: run_fixed_seq.py
+  args: >
+    --isl 1024 --osl 1024 --conc-start 1 --conc-end 16 --chips 16
+    --base-url http://127.0.0.1:8000 --model glm-5.4 --output-dir <OUT>
