@@ -1,0 +1,3 @@
+# The harness runs on the Python standard library only (urllib, threading, http.server).
+# Optional, for downloading GSM8K/GPQA from Hugging Face into the JSONL format run_accuracy.py reads:
+#   datasets>=2.19
